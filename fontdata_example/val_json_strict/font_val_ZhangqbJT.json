@@ -1,0 +1,74 @@
+[
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/仁.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/仁.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/仁.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/俗.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/俗.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/俗.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/於.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/於.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/於.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/昆.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/昆.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/昆.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/棠.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/棠.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/棠.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/社.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/社.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/社.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/荒.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/荒.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/荒.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/詩.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/詩.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/詩.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/鄉.png",
+    "target_path": "font/train/new/ZhangqbJT/images_text_denoised/鄉.png",
+    "type": "font_ZhangqbJT",
+    "font_folder": "ZhangqbJT",
+    "annotation_path": "font/train/new/ZhangqbJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/ZhangqbJT/semantic_masks/鄉.npy"
+  }
+]

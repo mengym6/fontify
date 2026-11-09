@@ -1,0 +1,82 @@
+[
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/何.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/何.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/何.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/我.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/我.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/我.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/春.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/春.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/春.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/春.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/春1.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/春1.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/濛.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/濛.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/濛.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/真.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/真.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/真.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/雨.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/雨.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/雨.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/雨.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/雨1.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/雨1.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/食.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/食.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/食.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/食.png",
+    "target_path": "font/train/new/SushiBF/images_text_denoised/食1.png",
+    "type": "font_SushiBF",
+    "font_folder": "SushiBF",
+    "annotation_path": "font/train/new/SushiBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/SushiBF/semantic_masks/食1.npy"
+  }
+]

@@ -1,0 +1,122 @@
+[
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/字.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/字.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/字.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/宙.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/宙.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/宙.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/寒.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/寒.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/寒.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/文.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/文.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/文.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/李.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/李.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/李.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/殷.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/殷.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/殷.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/潛.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/潛.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/潛.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/玉.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/玉.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/玉.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/皇.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/皇.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/皇.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/芥.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/芥.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/芥.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/藏.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/藏.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/藏.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/虞.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/虞.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/虞.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/衣.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/衣.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/衣.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/重.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/重.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/重.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/黄.png",
+    "target_path": "font/train/new/OuyxBF/images_text_denoised/黄.png",
+    "type": "font_OuyxBF",
+    "font_folder": "OuyxBF",
+    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/黄.npy"
+  }
+]

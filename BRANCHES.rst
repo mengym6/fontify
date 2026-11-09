@@ -1,7 +1,9 @@
-Fontify 保留分支（2026-10-28）
+Fontify 保留分支（2026-11-09）
 ================================
 
 main
+    维护 Fontify 共享 bug 修复、数据更新和全解冻 baseline。
+    独立 AAAI 补实验、整笔候选／阶段遮盖对照不再归入 main。
     全解冻 baseline。默认入口 finetune_font.sh 与原 baseline-vggfix
     的 1c8206e 配置一致：no_gan、no_jt、style_weight=14.73、lr=0.001、
     两卡 batch_size=2 / accum_iter=32、51 epoch、warmup=5。
@@ -20,10 +22,19 @@ codex/runc
     包含最初 Run C 的提交历史和实现，保留 v2 的 GT 泄漏修复及实验记录。
     保留该实验分支不代表其结构验收成功。
 
+codex/whole-stoke-comparison
+    用户命名“whole stoke comparison”的独立补实验分支。
+    保留 aaai_rebuttal_source/、整笔候选／阶段像素预算对照、white musk、
+    BF 数量搜索和相应构建／测评／发布工具。它们共享一套历史封存依赖，
+    因此整体放在实验分支；strict 数据更新也保留在 main。
+    本地工作区：.claude/worktrees/whole-stoke-comparison/。
+    2026-11-09 从 ecd10a5 建立；本次没有推送 GitHub 或执行训练。
+
 清理与恢复
 ------------
 
-本地与 origin 仅保留以上三条分支；远程删除范围已由用户明确确认。
+2026-11-09 本地保留以上四条分支；origin 尚保留原三条分支。
+以下是 2026-10-28 的历史整理记录，其远程删除范围当时已获用户明确确认。
 其余实验和修复分支删除前，已保存：
 
 * outputs/git_cleanup_20261028/repository-before.bundle：完整 Git 历史备份；

@@ -1,0 +1,114 @@
+[
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/令.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/令.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/令.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/伍.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/伍.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/伍.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/元.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/元.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/元.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/先.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/先.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/先.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/四.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/四.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/四.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/娑.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/娑.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/娑.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/孝.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/孝.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/孝.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/洽.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/洽.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/洽.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/澤.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/澤.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/澤.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/盱.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/盱.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/盱.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/窈.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/窈.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/窈.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/虞.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/虞.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/虞.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/辛.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/辛.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/辛.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/適.png",
+    "target_path": "font/train/new/DongqcBF/images_text_denoised/適.png",
+    "type": "font_DongqcBF",
+    "font_folder": "DongqcBF",
+    "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/適.npy"
+  }
+]

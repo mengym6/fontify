@@ -1,0 +1,122 @@
+[
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/世.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/世.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/世.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/世.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/世2.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/世2.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/以.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/以.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/以.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/副.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/副.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/副.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/好.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/好.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/好.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/子.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/子.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/子.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/學.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/學.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/學.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/室.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/室.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/室.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/少.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/少.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/少.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/居.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/居.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/居.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/文.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/文.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/文.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/根.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/根.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/根.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/涼.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/涼.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/涼.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/謬.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/謬.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/謬.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/金.png",
+    "target_path": "font/train/new/CaoqbBF/images_text_denoised/金.png",
+    "type": "font_CaoqbBF",
+    "font_folder": "CaoqbBF",
+    "annotation_path": "font/train/new/CaoqbBF/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/CaoqbBF/semantic_masks/金.npy"
+  }
+]
