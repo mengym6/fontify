@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from calliphase_io import export_result, inputs, preview
-from calliphase_model_io import PairPipeline
+from calliphase_specialist import load_pipeline
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
     else:
         row = json.loads(a.input.read_text())
     s = inputs(a.data, row.get("inputs", row))
-    pipeline = PairPipeline(a.upstream, a.weights, a.device)
+    pipeline = load_pipeline(a.upstream, a.weights, a.device)
     result = pipeline.predict(s)
     if a.local_missing:
         result["missing_segments"] = pipeline.missing_segments(s)

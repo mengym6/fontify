@@ -1,0 +1,163 @@
+"""Reference presence and dense extra-ink prediction for paired CalliPhase glyphs."""
+
+import cv2
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from calliphase_io import SIZE, decode, extra_target_masks, supervision
+from calliphase_model_io import PairPipeline
+
+
+FORMAT = "calliphase_presence_extra_v1"
+HEAD_NAMES = ("extra_head", "presence_head")
+
+
+def load_pipeline(upstream, weights, device, *, initialize_heads=False):
+    """Old weights keep the original prediction path. A trained pair of heads loads together."""
+    checkpoints = [torch.load(weights / name, map_location="cpu")
+                   for name in ("model.pth", "model_extract.pth")]
+    formats = [ckpt.get("calliphase_format") for ckpt in checkpoints]
+    if formats == [None, None] and not initialize_heads:
+        return PairPipeline(upstream, weights, device)
+    if formats not in ([None, None], [FORMAT, FORMAT]):
+        raise ValueError(f"Incompatible SegNet and ExtractNet checkpoint formats: {formats}")
+    pipe = SpecialistPipeline(upstream, weights, device)
+    if formats[0] == FORMAT:
+        for model, name, ckpt in zip(pipe.models[1:], HEAD_NAMES, checkpoints):
+            getattr(model, name).load_state_dict(ckpt[name], strict=True)
+    return pipe
+
+
+def extra_components(logits, visible):
+    mask = (logits.detach().cpu().numpy() > 0) & visible
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    return [dict(gt_region_id=None, status="extra", target_mask=labels == i)
+            for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= 5]
+
+
+class SpecialistPipeline(PairPipeline):
+    def __init__(self, upstream, weights, device):
+        super().__init__(upstream, weights, device)
+        # Decode at full canvas resolution using shared 128px features plus both raw
+        # glyphs. The full GT is observable even when its BF list is incomplete or empty.
+        extra_head = nn.Sequential(
+            nn.Conv2d(18, 24, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(24, 16, 3, padding=2, dilation=2), nn.ReLU(),
+            nn.Conv2d(16, 1, 1),
+        )
+        nn.init.constant_(extra_head[-1].bias, -3.0)
+        self.net.seg_net.extra_head = extra_head.to(self.device)
+        presence_head = nn.Sequential(nn.Linear(512, 64), nn.ReLU(), nn.Linear(64, 1))
+        nn.init.constant_(presence_head[-1].bias, 2.0)
+        self.net.extract_net.presence_head = presence_head.to(self.device)
+        self.stage(-1)
+
+    def checkpoint(self, stage, stage_epoch):
+        name = HEAD_NAMES[stage - 1]
+        model = self.models[stage]
+        original = {k: v for k, v in model.state_dict().items() if not k.startswith(name + ".")}
+        return {"net": original, "start_epoch": stage_epoch - 1, "calliphase_format": FORMAT,
+                name: getattr(model, name).state_dict()}
+
+    def extra_logits(self, features, gt, gen):
+        context = F.interpolate(features["out_128_16"], size=gen.shape[-2:],
+                                mode="bilinear", align_corners=False)
+        return self.net.seg_net.extra_head(torch.cat((context, gt, gen), dim=1))
+
+    def segmentation_loss(self, batch):
+        images, colors, gt, targets, weights, positive, negative = [], [], [], [], [], [], []
+        for s, labels, warped in batch:
+            rgb, color = self.seg_inputs(s, warped, s["bf_types"])
+            images.append(rgb)
+            colors.append(color)
+            gt.append(s["gt"])
+            target, weight = self.category_targets(s, labels)
+            targets.append(target)
+            weights.append(weight)
+            extra = np.zeros((SIZE, SIZE), np.uint8)
+            for region in extra_target_masks(s, labels):
+                extra |= region
+            positive.append(extra)
+            # A verified edit owns the visible insertion. In partial real labels only
+            # the annotated positives are known; all other ink is excluded here.
+            negative.append((s["gen"] > 0.5) & (extra == 0) &
+                            (labels["extra_negatives"] != "ignore_unverified"))
+        gen = torch.cat(images)
+        category, features = self.net.seg_net(gen, torch.cat(colors))
+        weight = self.tensor(np.stack(weights))
+        category_loss = F.binary_cross_entropy_with_logits(
+            category, self.tensor(np.stack(targets)), weight=weight, reduction="sum"
+        ) / weight.sum().clamp_min(1)
+        extra = self.extra_logits(features, self.tensor(np.stack(gt))[:, None], gen[:, :1])[:, 0]
+        pos, neg = self.tensor(np.stack(positive)), self.tensor(np.stack(negative))
+        # Average each sign over its known pixels per glyph; sparse insertions receive
+        # supervision even when the canvas contains tens of thousands of background pixels.
+        pos_count, neg_count = pos.sum((1, 2)), neg.sum((1, 2))
+        pos_loss = (F.softplus(-extra) * pos).sum((1, 2)) / pos_count.clamp_min(1)
+        neg_loss = (F.softplus(extra) * neg).sum((1, 2)) / neg_count.clamp_min(1)
+        extra_loss = (pos_loss + neg_loss).sum() / ((pos_count + neg_count) > 0).sum().clamp_min(1)
+        return category_loss + extra_loss
+
+    def extract(self, packed):
+        mask, fused = self.net.extract_net(*packed, return_fused=True)
+        pooled = torch.cat((fused.mean((2, 3)), fused.amax((2, 3))), dim=1)
+        return mask, self.net.extract_net.presence_head(pooled).flatten()
+
+    def reference_losses(self, s, labels, warped):
+        if labels["coverage"]["BF"] == "absent" or not len(warped):
+            return
+        by_id = {v["gt_region_id"]: v for v in labels["by_ref"]}
+        queries = [by_id[s["refs"][i]["id"]] for i in s["bf_indices"]]
+        known = [k for k, v in enumerate(queries)
+                 if v["state_valid"] and v["status"] in ("matched", "missing")]
+        if not known:
+            return
+        packed, cuts = self.extraction_inputs(s, warped, [])
+        masks, mask_valid = supervision(s, labels)
+        for start in range(0, len(known), 8):
+            ids = known[start:start + 8]
+            logits, exists = self.extract(tuple(v[ids] for v in packed))
+            missing = self.tensor([queries[k]["status"] == "missing" for k in ids])
+            # Missing queries are rare. The target comes from the status label, even
+            # when a matched instance has no usable mask or falls outside its crop.
+            state_loss = F.binary_cross_entropy_with_logits(-exists, missing, pos_weight=exists.new_tensor(8.0))
+            mask_targets, mask_indices = [], []
+            for j, k in enumerate(ids):
+                ref = s["bf_indices"][k]
+                if mask_valid[ref]:
+                    y0, y1, x0, x1 = cuts[k]
+                    target = self.tensor(masks[ref, y0:y1, x0:x1])[None, None]
+                    mask_targets.append(F.interpolate(target, (SIZE, SIZE), mode="nearest"))
+                    mask_indices.append(j)
+            loss = 0.1 * state_loss
+            if mask_targets:
+                loss = loss + F.binary_cross_entropy_with_logits(logits[mask_indices], torch.cat(mask_targets))
+            yield loss, len(ids)
+
+    @torch.no_grad()
+    def predict(self, s, warped=None):
+        indices = s["bf_indices"]
+        field = self.registration_grid(s) if s["refs"] else None
+        if warped is None:
+            warped = self.priors(s, field) if len(indices) else s["anchors"][:0]
+        rgb, color = self.seg_inputs(s, warped, s["bf_types"])
+        category, features = self.net.seg_net(rgb, color)
+        extra = self.extra_logits(features, self.tensor(s["gt"])[None, None], rgb[:, :1])
+        masks = np.zeros_like(s["anchors"], dtype=bool)
+        presence = [None] * len(s["refs"])
+        if len(indices):
+            packed, cuts = self.crop_queries(warped, s["bf_types"], rgb, category, features)
+            for start in range(0, len(cuts), 8):
+                selection = slice(start, start + 8)
+                logits, exists = self.extract(tuple(v[selection] for v in packed))
+                masks[indices[selection]] = self.net._ExtractStroke__to_original_stroke(
+                    logits > 0, cuts[selection]
+                )
+                for i, prob in zip(indices[selection], exists.sigmoid().cpu().tolist()):
+                    presence[i] = prob
+        polygons = self.jt_polygons(s, field[0]) if field is not None else {}
+        result = decode(s, masks, [], [], polygons, presence)
+        result["extras"] = extra_components(extra[0, 0], s["gen"] > 0.5)
+        return result

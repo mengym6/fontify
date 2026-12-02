@@ -52,6 +52,22 @@ python calliphase_adapter/predict_calliphase.py --data calliphase_v9_pairs --ups
 
 新模型从正式基线最终权重初始化。服务器代码目录 `local_edit_adapter/`，输出 `runs/calliphase_local_edits_ft/`。推理时可向 `predict_calliphase.py` 加 `--local-missing`，从 GT 方向返回缺损候选的 `expected_mask` 和 `expected_polygons`。原整阶段缺失结果位于 `by_ref`。本地续训结果及交接入口位于 `task_md/20261202_095617_calliphase_local_stroke_edits.md`。
 
+## 多笔、少笔特调
+
+从第一版 RHSEDB 的 `weights/` 初始化，固定 SDNet，依次训练 SegNet 2 轮、ExtractNet 3 轮。输入沿用 GT、GEN 和部分 GT 标注。新权重通过 `predict_calliphase.py` 或 `calliphase_specialist.load_pipeline` 自动载入。每个可查询的 BF 在 `by_ref` 给出 `presence_probability`，判为缺失时保留 GT 的 `expected_polygon`、GEN 掩膜为空。整字额外墨迹头输出的可见连通区域在 `extras`；`--local-missing` 可反向查询局部缺损。
+
+在模块目录生成混合集后训练，末轮自动评测原测试两域。专项命令同时测量编辑前后 SDNet 的采样坐标变化。
+
+```bash
+python make_specialist_dataset.py --base calliphase_v9_pairs --edits calliphase_local_edits --output calliphase_stroke_mix
+python train_calliphase.py --stroke-specialist --upstream upstream --weights weights --data calliphase_stroke_mix \
+  --output runs/calliphase_stroke_specialist --tb runs/tensorboard/calliphase_stroke_specialist
+python evaluate_local_edits.py --upstream upstream --weights runs/calliphase_stroke_specialist/weights \
+  --data calliphase_stroke_mix --registration-drift --out runs/calliphase_stroke_specialist/local_challenge.json
+```
+
+真实 GEN 上，第 70 轮基线与本次特调的已标多笔命中分别为 4/9、5/9，阶段少笔为 6/9、3/9（误报 4、18 处），BF 对应为 397/440、352/440。100 对合成专项上本次命中多笔 45/60、局部缺损 40/40；另 60 对无增删对照上的两类误报分别为 316、276 处。正式比较保留第 70 轮基线。手册及漂移诊断见[本地任务记录](../../task_md/20261202_154759_多笔少笔双头特调.md)。
+
 ## 最终结果
 
 SDNet、SegNet、ExtractNet 完成 40 / 10 / 20 轮。最终权重在 RHSEDB 官方测试集 2,808 张字图、31,259 笔上取得固定 ID mIoU **0.8148**、忽略 ID mIoU **0.8260**。固定 ID 指标距离论文报告值 0.917 为 **10.2 个百分点**。 本地指标位于 `verification/test/metrics.json`，对应权重位于 `weights/`。

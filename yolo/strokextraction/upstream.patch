@@ -634,3 +634,33 @@ index eeceeb8..34bd015 100644
      mBIou = np.mean(np.array(mean_box_iou))
      return mDis, mBIou
  
+diff --git a/model/model_of_ExtractNet.py b/model/model_of_ExtractNet.py
+index 136ba7c..c1e99af 100644
+--- a/model/model_of_ExtractNet.py
++++ b/model/model_of_ExtractNet.py
+@@ -90,7 +90,7 @@ class ExtractNet(nn.Module):
+         self.stn_block = stn(32)
+
+
+-    def forward(self, trans_single, kaiti_seg_tran, seg_out, style_original, feature_64):
++    def forward(self, trans_single, kaiti_seg_tran, seg_out, style_original, feature_64, return_fused=False):
+
+         x1 = torch.cat([seg_out, style_original], dim=1)  # 1+3
+         x2 = torch.cat([trans_single, kaiti_seg_tran], dim=1)  # 3+1
+@@ -109,6 +109,7 @@ class ExtractNet(nn.Module):
+         out = self.conv3(out)# size=16, channel=128
+         out_16 = out
+         out = self.conv4(out)# size=8, channel=256
++        fused = out
+
+         out = self.deconv5(out)  # 16,channel=128
+         out = self.deconv4(torch.cat([out, out_16], dim=1))  # 32,channel=64
+@@ -117,7 +118,7 @@ class ExtractNet(nn.Module):
+
+         out = self.deconv1(out)
+
+-        return out
++        return (out, fused) if return_fused else out
+
+
+ class stn(nn.Module):

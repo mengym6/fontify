@@ -19,6 +19,7 @@ from torch.utils.tensorboard import SummaryWriter
 from calliphase_io import inputs, novel_ink, preview, rows
 from calliphase_metrics import accumulate, fixed_monitor, metrics
 from calliphase_model_io import PairPipeline
+from calliphase_specialist import FORMAT, SpecialistPipeline, load_pipeline
 
 STAGES = ("SDNet", "SegNet", "ExtractNet")
 FILES = ("sdnet_model.pth", "model.pth", "model_extract.pth")
@@ -55,6 +56,8 @@ def groups(items, size):
 
 
 def get_prior(pipe, sample, row, cache):
+    if not len(sample["bf_indices"]):
+        return sample["anchors"][:0].astype(np.float32)
     if cache is None:
         return pipe.priors(sample)
     path = cache / (row["pair_id"] + ".npz")
@@ -84,6 +87,9 @@ def losses(pipe, data, batch, stage, content, cache):
         for r in batch:
             s = inputs(data, r["inputs"])
             warped = get_prior(pipe, s, r, cache)
+            if isinstance(pipe, SpecialistPipeline):
+                yield from pipe.reference_losses(s, r["supervision"], warped)
+                continue
             props = novel_ink(s)
             packed, cuts = pipe.extraction_inputs(s, warped, props)
             if packed is None:
@@ -129,12 +135,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("upstream", "weights", "data", "output", "tb"):
         p.add_argument("--" + key, type=Path, required=True)
-    p.add_argument("--epochs", nargs=3, type=int, default=[40, 10, 20])
+    p.add_argument("--epochs", nargs=3, type=int)
+    p.add_argument("--stroke-specialist", action="store_true",
+                   help="Freeze SDNet, train a whole-glyph extra-ink head and per-BF presence head")
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true")
     a = p.parse_args()
+    if a.epochs is None:
+        a.epochs = [0, 2, 3] if a.stroke_specialist else [40, 10, 20]
+    if a.stroke_specialist and (a.epochs[0] or min(a.epochs[1:]) < 1):
+        p.error("Specialist training requires frozen SDNet and at least one epoch for each new head")
     if min(a.epochs) < 0 or sum(a.epochs) < 1 or a.batch < 2 or a.lr <= 0:
         p.error(
             "provide at least one training epoch, nonnegative stage budgets, positive learning rate and batch >= 2"
@@ -154,6 +166,7 @@ def main():
             "calliphase_model_io.py",
             "calliphase_metrics.py",
             "train_calliphase.py",
+            "calliphase_specialist.py",
         )
     ]
     sources += sorted((a.upstream / "model").glob("*.py"))
@@ -180,6 +193,11 @@ def main():
         },
         charnet_sha256=digest(aux[-1]),
     )
+    if a.stroke_specialist:
+        cfg.update(architecture=FORMAT, sdnet="frozen including BatchNorm",
+                   prompts="partial BF priors; dense extra head also sees the complete GT and GEN",
+                   loss="category BCE + balanced dense extra BCE; mask BCE + 0.1 presence BCE (missing weight 8)",
+                   presence_threshold=0.5, extra_threshold=0.5, extra_min_pixels=5)
     train = rows(a.data / "train.jsonl")
     test = rows(a.data / "test.jsonl")
     if any(r["split"] != "train" for r in train) or any(r["split"] != "test" for r in test):
@@ -205,10 +223,18 @@ def main():
         for path in files:
             shutil.copyfile(path, weights / path.name)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
-    pipe = PairPipeline(a.upstream, a.weights, "cuda")
-    from utils_loss_val import ContentLoss
+    if a.stroke_specialist:
+        pipe = load_pipeline(a.upstream, a.weights, "cuda", initialize_heads=True)
+        if not a.resume:
+            for stage in (1, 2):
+                save_atomic(pipe.checkpoint(stage, 0), weights / FILES[stage])
+    else:
+        pipe = PairPipeline(a.upstream, a.weights, "cuda")
+    content = None
+    if a.epochs[0]:
+        from utils_loss_val import ContentLoss
 
-    content = ContentLoss().eval().requires_grad_(False).cuda()
+        content = ContentLoss().eval().requires_grad_(False).cuda()
     state = None
     completed = updates = 0
     if a.resume:
@@ -292,10 +318,9 @@ def main():
                     writer.add_scalar(f"loss/{STAGES[stage]}_{tag}", value, epoch)
                 writer.add_scalar(f"learning_rate/{STAGES[stage]}", lr, epoch)
                 writer.flush()
-                save_atomic(
-                    dict(net=pipe.models[stage].state_dict(), start_epoch=local - 1),
-                    weights / FILES[stage],
-                )
+                checkpoint = (pipe.checkpoint(stage, local) if a.stroke_specialist else
+                              dict(net=pipe.models[stage].state_dict(), start_epoch=local - 1))
+                save_atomic(checkpoint, weights / FILES[stage])
                 save_atomic(
                     dict(
                         epoch=epoch,

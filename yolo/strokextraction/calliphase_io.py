@@ -184,16 +184,19 @@ def decode_jt(sample, ref, polygon, anchor):
     return item
 
 
-def decode(sample, masks, proposals, extra_masks, jt_polygons):
+def decode(sample, masks, proposals, extra_masks, jt_polygons, presence=None):
     result = []
     explained = np.zeros((SIZE, SIZE), bool)
-    for ref, anchor, mask in zip(sample["refs"], sample["anchors"], masks):
+    for i, (ref, anchor, mask) in enumerate(zip(sample["refs"], sample["anchors"], masks)):
         if ref["level"] == "JT":
             result.append(decode_jt(sample, ref, jt_polygons[ref["id"]], anchor))
             continue
         mask = np.asarray(mask, dtype=bool)
         ink = mask & (sample["gen"] > 0.5)
-        found = ink.sum() >= max(2, 0.035 * anchor.sum())
+        if presence is None:
+            found = ink.sum() >= max(2, 0.035 * anchor.sum())
+        else:
+            found = presence[i] is not None and presence[i] >= 0.5 and ink.any()
         item = dict(
             gt_region_id=ref["id"],
             level=ref["level"],
@@ -201,6 +204,10 @@ def decode(sample, masks, proposals, extra_masks, jt_polygons):
             status="matched" if found else "missing",
             target_mask=None,
         )
+        if presence is not None:
+            item["presence_probability"] = presence[i]
+            if presence[i] is None:
+                item["status"] = "unknown"
         if found:
             item["target_mask"] = mask
             y, x = np.nonzero(mask)

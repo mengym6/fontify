@@ -34,6 +34,7 @@ def accumulate(stats, sample, expected, pred):
             continue
         missing = target["status"] == "missing"
         rejected = value["status"] == "missing"
+        matched = value["status"] == "matched"
         stats[f"{key}/missing_truth"] += int(missing)
         stats[f"{key}/missing_pred"] += int(rejected)
         stats[f"{key}/missing_tp"] += int(missing and rejected)
@@ -47,16 +48,16 @@ def accumulate(stats, sample, expected, pred):
                 wh = sample["wh"]
                 region = polygon_mask(annotation_polygons(target), wh, wh)
                 anchor = polygon_mask([ref["polygon"]], wh, wh)
-                if not rejected:
+                if matched:
                     overlap = mask_iou(polygon_mask(value["target_polygons"], wh, wh), region)
             else:
                 region = target_ink(sample, target)
-                if not rejected:
+                if matched:
                     overlap = mask_iou(value["target_mask"], region)
             if not region.any():
                 continue
         stats[f"{key}/matched_truth"] += int(not missing)
-        stats[f"{key}/matched_pred"] += int(not rejected)
+        stats[f"{key}/matched_pred"] += int(matched)
         stats[f"{key}/matched_tp"] += int(overlap >= 0.5)
         stats[f"{key}/sum_{geometry}_iou"] += overlap
         if missing:

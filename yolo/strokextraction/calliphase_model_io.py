@@ -163,20 +163,21 @@ class PairPipeline:
         gen_rgb = self.tensor(s["gen"])[None, None].repeat(1, 3, 1, 1)
         return gen_rgb, color
 
+    def category_targets(self, s, labels):
+        masks, valid = supervision(s, labels)
+        target = np.zeros((7, SIZE, SIZE), np.uint8)
+        for k, stroke_type in zip(s["bf_indices"], s["bf_types"]):
+            if valid[k]:
+                target[self.channel(stroke_type)] |= masks[k]
+        # Unannotated ink in a partially labeled glyph has no known category.
+        weight = ((target > 0) | (s["gen"] <= 0.5)) & valid[s["bf_indices"]].any()
+        return target, weight
+
     def segmentation_loss(self, batch):
         images, colors, targets, weights = [], [], [], []
         extra_channel = self.channel(EXTRA_PROMPT)
         for s, labels, warped in batch:
-            masks, valid = supervision(s, labels)
-            target = np.zeros((7, SIZE, SIZE), np.uint8)
-            supervised = False
-            for k, stroke_type in zip(s["bf_indices"], s["bf_types"]):
-                if valid[k]:
-                    target[self.channel(stroke_type)] |= masks[k]
-                    supervised = True
-            # Keep one normal view per image for batch normalization. A JT-only view
-            # contributes zero pixel loss; partial BF annotation leaves other ink unknown.
-            weight = ((target > 0) | (s["gen"] <= 0.5)) & supervised
+            target, weight = self.category_targets(s, labels)
             rgb, color = self.seg_inputs(s, warped, s["bf_types"])
             images.append(rgb)
             colors.append(color)
@@ -224,22 +225,21 @@ class PairPipeline:
         if proposals:
             batches.append((np.asarray(proposals), np.full(len(proposals), EXTRA_PROMPT, np.int64)))
         packed, cuts = [], []
-        crop = self.net._ExtractStroke__get_training_data_of_ExtarctNet
         for masks, ids in batches:
             rgb, color = self.seg_inputs(s, masks, ids)
             logits, features = self.net.seg_net(rgb, color)
-            groups = self.net.get_seg_image(masks, ids)
-            target, prompt, seg, prior, feat, windows = crop(
-                self.tensor(masks),
-                torch.as_tensor(ids, device=self.device),
-                logits,
-                self.tensor(groups)[None],
-                rgb,
-                features,
-            )
-            packed.append((prompt, prior, seg, target, feat))
+            batch_inputs, windows = self.crop_queries(masks, ids, rgb, logits, features)
+            packed.append(batch_inputs)
             cuts.extend(windows)
         return (tuple(torch.cat(v) for v in zip(*packed)) if packed else None), cuts
+
+    def crop_queries(self, masks, ids, rgb, logits, features):
+        groups = self.net.get_seg_image(masks, ids)
+        target, prompt, seg, prior, feat, windows = self.net._ExtractStroke__get_training_data_of_ExtarctNet(
+            self.tensor(masks), torch.as_tensor(ids, device=self.device),
+            logits, self.tensor(groups)[None], rgb, features,
+        )
+        return (prompt, prior, seg, target, feat), windows
 
     def extraction_targets(self, s, labels, cuts, proposals):
         masks, valid = supervision(s, labels)
