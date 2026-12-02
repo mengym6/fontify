@@ -184,6 +184,18 @@ def decode_jt(sample, ref, polygon, anchor):
     return item
 
 
+def matched_ink_geometry(mask, anchor, wh):
+    item = {"target_mask": mask}
+    y, x = np.nonzero(mask)
+    gy, gx = np.nonzero(anchor)
+    if len(gx) and len(x):
+        item["center_shift_xy"] = [
+            float((x.mean() - gx.mean()) * wh[0] / SIZE),
+            float((y.mean() - gy.mean()) * wh[1] / SIZE),
+        ]
+    return item
+
+
 def decode(sample, masks, proposals, extra_masks, jt_polygons, presence=None):
     result = []
     explained = np.zeros((SIZE, SIZE), bool)
@@ -209,14 +221,7 @@ def decode(sample, masks, proposals, extra_masks, jt_polygons, presence=None):
             if presence[i] is None:
                 item["status"] = "unknown"
         if found:
-            item["target_mask"] = mask
-            y, x = np.nonzero(mask)
-            gy, gx = np.nonzero(anchor)
-            if len(gx) and len(x):
-                item["center_shift_xy"] = [
-                    float((x.mean() - gx.mean()) * sample["wh"][0] / SIZE),
-                    float((y.mean() - gy.mean()) * sample["wh"][1] / SIZE),
-                ]
+            item.update(matched_ink_geometry(mask, anchor, sample["wh"]))
             if ref["level"] == "BF":
                 explained |= ink
         else:
@@ -245,7 +250,7 @@ def export_result(result, wh):
 
     def export(item):
         record = dict(item)
-        if record.get("level") == "JT":
+        if record.get("level") == "JT" and "target_mask" not in record:
             return record
         mask = record.pop("target_mask")
         record.update(target_mask=None, target_polygons=[], target_polygon_parents=[])
@@ -273,6 +278,8 @@ def export_result(result, wh):
         "target_size_wh": list(wh),
         "by_ref": [export(item) for item in result["by_ref"]],
         "extras": [export(item) for item in result["extras"]],
+        **({"registered_regions": [export(v) for v in result["registered_regions"]]}
+           if "registered_regions" in result else {}),
         **(
             {"missing_segments": [export(v) for v in result["missing_segments"]]}
             if "missing_segments" in result
@@ -292,6 +299,7 @@ def preview(sample, result, truth=None):
     head = 20
     canvas = Image.new("RGB", (SIZE * len(columns), 2 * (SIZE + head)), "white")
     pred_by_id = {v["gt_region_id"]: v for v in result["by_ref"]}
+    ref_numbers = {ref["id"]: i for i, ref in enumerate(sample["refs"], start=1)}
     true_by_id = {v["gt_region_id"]: v for v in truth["by_ref"]} if truth else {}
     true_extras = extra_target_masks(sample, truth) if truth else []
 
@@ -350,6 +358,12 @@ def preview(sample, result, truth=None):
                 )
                 for mask in extras:
                     outline(mask, (220, 23, 71))
+            if title == "GEN prediction":
+                for part in result.get("registered_regions", []):
+                    if level == "JT" and part["level"] == "JT":
+                        outline(part["target_mask"], (54, 110, 186), ref_numbers[part["gt_region_id"]])
+                    elif level == "BF" and part["status"] == "unresolved":
+                        outline(part["target_mask"], (100, 100, 100), "?", dashed=True)
             if col == 0 and level == "BF":
                 for segment in result.get("missing_segments", []):
                     outline(segment["target_mask"], (195, 75, 0), dashed=True)

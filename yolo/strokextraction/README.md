@@ -66,6 +66,16 @@ python train_calliphase.py --stroke-specialist --weights weights --epochs 40 10 
 
 中断后以上述相同参数加 `--resume` 恢复最近一个完整轮次。末轮权重目录为 `runs/calliphase_stroke_specialist_70/weights/`。
 
+### v2 对应定位
+
+本地双头模型默认返回 `prediction_version="v2"`，推理命令与权重布局沿用原接口。读入已训练的双头权重后，先按 GT 参考提取 BF 和 JT，再用 SDNet 的 GT→GEN 坐标核对额外墨迹。一个候选至少有 80% 的像素距离映射后的 GT 墨迹不超过 2 个网络像素时，逐像素判断归属。BF 的补回要求唯一的参考阶段支持，并与同 ID 已提取的 GEN 墨迹重叠或相接。有 JT 证据时只赋予构件身份。未解释的凸出部分仍可作为额外墨迹，分离后的短尾也保留。
+
+- `by_ref` 给出 GT ID 和对应的 GEN 区域，BF 包含实际补回的像素。
+- `registered_regions` 给出本次重分的候选像素、来源序号及 BF/JT 归属。`status="unresolved"` 表示有整字配准支持但语义身份待定，其 `gt_region_id` 为空。
+- `extras` 保留独立新增或剩余墨迹。反向局部缺损查询沿用其空参考列表的推理路径。评测同时报告有标签可核对的归属像素落入同 ID 真值的比例。
+
+运行 `python -m unittest test_calliphase_correspondence` 可检查身份、局部补回和像素保留。当前服务器 70 轮训练和随附评测仍按开跑时的版本执行。
+
 ## 最终结果
 
 SDNet、SegNet、ExtractNet 完成 40 / 10 / 20 轮。最终权重在 RHSEDB 官方测试集 2,808 张字图、31,259 笔上取得固定 ID mIoU **0.8148**、忽略 ID mIoU **0.8260**。固定 ID 指标距离论文报告值 0.917 为 **10.2 个百分点**。 本地指标位于 `verification/test/metrics.json`，对应权重位于 `weights/`。

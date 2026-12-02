@@ -68,6 +68,25 @@ def accumulate(stats, sample, expected, pred):
             stats[f"{key}/sum_changed_copy_iou"] += copy_iou
             stats[f"{key}/sum_changed_model_iou"] += overlap
             stats[f"{key}/changed_{geometry}_truth"] += 1
+    for item in pred.get("registered_regions", []):
+        level = item["level"]
+        prefix = "registration/" + (level or "unresolved")
+        patch = item["target_mask"]
+        pixels = int(patch.sum())
+        stats[prefix + "_pixels"] += pixels
+        if level is None or expected["coverage"][level] == "absent":
+            continue
+        label = by_id[item["gt_region_id"]]
+        if not label["state_valid"]:
+            continue
+        if label["status"] == "missing":
+            stats[prefix + "_verified_pixels"] += pixels
+        elif label["status"] == "matched" and label["box_valid"]:
+            truth_mask = (target_ink(sample, label) if level == "BF" else
+                          polygon_mask(annotation_polygons(label), sample["wh"]))
+            if truth_mask.any():
+                stats[prefix + "_verified_pixels"] += pixels
+                stats[prefix + "_correct_id_pixels"] += int(np.count_nonzero(patch & truth_mask))
             stats[f"{key}/changed_{geometry}_tp"] += int(overlap >= 0.5)
     truth = extra_target_masks(sample, expected)
     guesses = [e["target_mask"] for e in pred["extras"]]
@@ -112,4 +131,7 @@ def metrics(stats):
             )
     ratio("extra/recall", "extra/tp", "extra/truth")
     ratio("extra/precision", "extra/verified_tp", "extra/verified_pred")
+    for level in ("BF", "JT"):
+        prefix = "registration/" + level
+        ratio(prefix + "_same_id_coverage", prefix + "_correct_id_pixels", prefix + "_verified_pixels")
     return out

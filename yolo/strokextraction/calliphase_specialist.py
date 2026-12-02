@@ -6,11 +6,14 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from calliphase_io import SIZE, decode, extra_target_masks, supervision
+from calliphase_correspondence import reconcile_registered_ink
+from calliphase_io import SIZE, decode, extra_target_masks, matched_ink_geometry, supervision
 from calliphase_model_io import PairPipeline
 
 
+# State dict layout is shared by both inference versions.
 FORMAT = "calliphase_presence_extra_v1"
+PREDICTION_VERSION = "v2"
 HEAD_NAMES = ("extra_head", "presence_head")
 PRESENCE_LOSS_WEIGHT = 0.1
 POSITIVE_MASK_LOSS_WEIGHT = 1.0
@@ -64,6 +67,7 @@ class SpecialistPipeline(PairPipeline):
         name = HEAD_NAMES[stage - 1]
         original = {k: v for k, v in model.state_dict().items() if not k.startswith(name + ".")}
         return {"net": original, "start_epoch": stage_epoch - 1, "calliphase_format": FORMAT,
+                "prediction_version": PREDICTION_VERSION,
                 name: getattr(model, name).state_dict()}
 
     def extra_logits(self, features, gt, gen):
@@ -170,5 +174,18 @@ class SpecialistPipeline(PairPipeline):
                     presence[i] = prob
         polygons = self.jt_polygons(s, field[0]) if field is not None else {}
         result = decode(s, masks, [], [], polygons, presence)
-        result["extras"] = extra_components(extra[0, 0], s["gen"] > 0.5)
+        extras = extra_components(extra[0, 0], s["gen"] > 0.5)
+        registered = []
+        if field is not None and extras:
+            # SDNet's grid is indexed by GT. Its values are sampling positions in GEN.
+            grid_xy = ((field[0][0] + 1) * ((SIZE - 1) / 2)).cpu().numpy()
+            matched_jt = {v["gt_region_id"]: v["target_polygons"][0] for v in result["by_ref"]
+                          if v["level"] == "JT" and v["status"] == "matched"}
+            updated, extras, registered = reconcile_registered_ink(s, grid_xy, masks, presence, extras, matched_jt)
+            repaired_ids = {v["gt_region_id"] for v in registered if v["level"] == "BF"}
+            for i in indices:
+                item = result["by_ref"][i]
+                if item["gt_region_id"] in repaired_ids:
+                    item.update(matched_ink_geometry(updated[i], s["anchors"][i], s["wh"]))
+        result.update(prediction_version=PREDICTION_VERSION, extras=extras, registered_regions=registered)
         return result

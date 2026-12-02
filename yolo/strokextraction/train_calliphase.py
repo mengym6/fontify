@@ -20,7 +20,7 @@ from calliphase_io import inputs, novel_ink, preview, rows
 from calliphase_metrics import accumulate, fixed_monitor, metrics
 from calliphase_model_io import PairPipeline
 from calliphase_specialist import (
-    FORMAT, MISSING_STATE_WEIGHT, POSITIVE_MASK_LOSS_WEIGHT, PRESENCE_LOSS_WEIGHT,
+    FORMAT, MISSING_STATE_WEIGHT, POSITIVE_MASK_LOSS_WEIGHT, PREDICTION_VERSION, PRESENCE_LOSS_WEIGHT,
     SpecialistPipeline, load_pipeline,
 )
 
@@ -169,6 +169,7 @@ def main():
             "calliphase_metrics.py",
             "train_calliphase.py",
             "calliphase_specialist.py",
+            "calliphase_correspondence.py",
         )
     ]
     sources += sorted((a.upstream / "model").glob("*.py"))
@@ -196,7 +197,7 @@ def main():
         charnet_sha256=digest(aux[-1]),
     )
     if a.stroke_specialist:
-        cfg.update(architecture=FORMAT, stage_order=list(STAGES), lr_half_every=list(DECAY),
+        cfg.update(architecture=FORMAT, prediction_version=PREDICTION_VERSION, stage_order=list(STAGES), lr_half_every=list(DECAY),
                    adam_betas=[0.5, 0.999], sdnet="baseline registration objective; fixed CharNet",
                    prompts="partial BF priors; dense extra head also sees the complete GT and GEN",
                    loss="category BCE + balanced dense extra BCE; mask BCE on matched visible targets only; presence BCE on all known states",
