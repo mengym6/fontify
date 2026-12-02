@@ -145,14 +145,24 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true")
     a = p.parse_args()
-    if a.extend_from:
+    cfg_path = a.output / "config.json"
+    saved = json.loads(cfg_path.read_text()) if a.resume else {}
+    lineage = saved.get("continuation")
+    independent = bool(lineage and (not a.extend_from or not a.extend_from.exists()))
+    if independent:
+        if a.weights or not a.stroke_specialist:
+            p.error("Resume this specialist run using its own output weights and --stroke-specialist")
+        if a.extend_from and str(a.extend_from.resolve()) != lineage["run"]:
+            p.error("Requested parent differs from the recorded continuation")
+        a.weights = a.output / "weights"
+    elif a.extend_from:
         if a.weights or not a.stroke_specialist or not a.epochs:
             p.error("--extend-from supplies its own weights and requires --stroke-specialist and cumulative --epochs")
         a.weights = a.extend_from / "weights"
     if not a.weights:
         p.error("Supply --weights or --extend-from")
     if a.epochs is None:
-        a.epochs = [0, 2, 3] if a.stroke_specialist else [40, 10, 20]
+        a.epochs = saved.get("epochs") or ([0, 2, 3] if a.stroke_specialist else [40, 10, 20])
     if a.stroke_specialist and (a.epochs[0] or min(a.epochs[1:]) < 1):
         p.error("Specialist training requires frozen SDNet and at least one epoch for each new head")
     if min(a.epochs) < 0 or sum(a.epochs) < 1 or a.batch < 2 or a.lr <= 0:
@@ -222,7 +232,21 @@ def main():
     parent_updates = 0
     parent_optimizer = None
     parent_stage = None
-    if a.extend_from:
+    state = None
+    if independent:
+        previous = lineage["epochs"]
+        parent_updates = lineage["updates"]
+        inherited = STAGES.index(lineage["restored_adam_stage"])
+        state = torch.load(a.output / "last.pt", map_location="cpu")
+        boundary = sum(previous) + sum(a.epochs[:inherited]) - sum(previous[:inherited])
+        if a.epochs[inherited] > previous[inherited] and state["epoch"] <= boundary:
+            p.error("The inherited Adam state is still needed; supply the original --extend-from directory")
+        cfg["continuation"] = lineage
+        # These are provenance hashes for step zero. The current models will be
+        # restored strictly from last.pt. The frozen SDNet file still matches step zero.
+        for name in FILES[1:]:
+            cfg["sha256"][name] = saved["sha256"][name]
+    elif a.extend_from:
         parent = json.loads((a.extend_from / "config.json").read_text())
         finished = json.loads((a.extend_from / "progress.json").read_text())
         previous = parent["epochs"]
@@ -247,11 +271,15 @@ def main():
     remaining = [target - done for target, done in zip(a.epochs, previous)]
     first_epoch = sum(previous)
     a.output.mkdir(parents=True, exist_ok=a.resume)
-    cfg_path = a.output / "config.json"
     weights = a.output / "weights"
     cache = a.output / "registration_cache"
     if a.resume:
-        if json.loads(cfg_path.read_text()) != cfg:
+        # A running job can retain its original source identity and record the
+        # exact verified recovery executable separately when retiring its parent.
+        recovery_sha = saved.pop("resume_trainer_sha256", None)
+        if recovery_sha == cfg["sha256"]["train_calliphase.py"]:
+            saved["sha256"]["train_calliphase.py"] = recovery_sha
+        if saved != cfg:
             raise ValueError("Cannot resume: training code, inputs or settings differ")
     else:
         weights.mkdir()
@@ -273,10 +301,10 @@ def main():
         from utils_loss_val import ContentLoss
 
         content = ContentLoss().eval().requires_grad_(False).cuda()
-    state = None
     completed, updates = first_epoch, parent_updates
     if a.resume:
-        state = torch.load(a.output / "last.pt", map_location="cpu")
+        if state is None:
+            state = torch.load(a.output / "last.pt", map_location="cpu")
         completed, updates = state["epoch"], state["updates"]
         for model, params in zip(pipe.models, state.pop("models")):
             model.load_state_dict(params)

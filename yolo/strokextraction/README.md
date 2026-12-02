@@ -54,21 +54,15 @@ python calliphase_adapter/predict_calliphase.py --data calliphase_v9_pairs --ups
 
 ## 多笔、少笔特调
 
-从第一版 RHSEDB 的 `weights/` 初始化，固定 SDNet，依次训练 SegNet 2 轮、ExtractNet 3 轮。输入沿用 GT、GEN 和部分 GT 标注。新权重通过 `predict_calliphase.py` 或 `calliphase_specialist.load_pipeline` 自动载入。每个可查询的 BF 在 `by_ref` 给出 `presence_probability`，判为缺失时保留 GT 的 `expected_polygon`、GEN 掩膜为空。整字额外墨迹头输出的可见连通区域在 `extras`；`--local-missing` 可反向查询局部缺损。
+`calliphase_stroke_specialist_30` 从第一版 RHSEDB 的 `weights/` 出发，冻结 SDNet，累计训练 SegNet 10 轮、ExtractNet 20 轮。前 5 轮小测（2＋3）已计入，之后补训 8＋17。每轮遍历 5,975 对。BF 的 `by_ref` 输出含 `presence_probability`，缺失时保留 `expected_polygon`。整字额外墨迹输出在 `extras`，局部缺损可用 `--local-missing` 反向查询。
 
-在模块目录生成混合集后训练，末轮自动评测原测试两域。专项命令同时测量编辑前后 SDNet 的采样坐标变化。
+现有数据与运行目录下，用 `predict_calliphase.py` 读取 `runs/calliphase_stroke_specialist_30/weights`。训练中断后，若已有本次 ExtractNet 阶段的完整断点，可用以下命令恢复。服务器使用的代码、上游及解释器路径见[任务手册](../../task_md/20261202_154759_多笔少笔双头特调.md#累计-30-轮后台续训)。
 
 ```bash
-python make_specialist_dataset.py --base calliphase_v9_pairs --edits calliphase_local_edits --output calliphase_stroke_mix
-python train_calliphase.py --stroke-specialist --upstream upstream --weights weights --data calliphase_stroke_mix \
-  --output runs/calliphase_stroke_specialist --tb runs/tensorboard/calliphase_stroke_specialist
-python evaluate_local_edits.py --upstream upstream --weights runs/calliphase_stroke_specialist/weights \
-  --data calliphase_stroke_mix --registration-drift --out runs/calliphase_stroke_specialist/local_challenge.json
+python train_calliphase.py --stroke-specialist --resume --epochs 0 10 20 --upstream upstream \
+  --data calliphase_stroke_mix --output runs/calliphase_stroke_specialist_30 \
+  --tb runs/tensorboard/calliphase_stroke_specialist_30
 ```
-
-真实 GEN 上，第 70 轮基线与本次特调的已标多笔命中分别为 4/9、5/9，阶段少笔为 6/9、3/9（误报 4、18 处），BF 对应为 397/440、352/440。100 对合成专项上本次命中多笔 45/60、局部缺损 40/40；另 60 对无增删对照上的两类误报分别为 316、276 处。正式比较保留第 70 轮基线。手册及漂移诊断见[本地任务记录](../../task_md/20261202_154759_多笔少笔双头特调.md)。
-
-从上述第 5 轮继续时，将训练命令的 `--weights weights` 换为 `--extend-from runs/calliphase_stroke_specialist --epochs 0 10 20`，并给新运行单独的输出和 TensorBoard 目录。这组参数补训 SegNet 8 轮、ExtractNet 17 轮，学习率沿各网络的累计轮数衰减。父断点保留了 ExtractNet 的 Adam 状态，SegNet 从已有权重重建 Adam。
 
 ## 最终结果
 
