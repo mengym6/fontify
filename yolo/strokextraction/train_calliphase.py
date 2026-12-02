@@ -133,8 +133,10 @@ def mean_loss(pipe, data, subset, stage, content, cache, batch):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for key in ("upstream", "weights", "data", "output", "tb"):
+    for key in ("upstream", "data", "output", "tb"):
         p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--weights", type=Path)
+    p.add_argument("--extend-from", type=Path, help="Continue a completed specialist run in a new output directory; --epochs sets cumulative stage totals")
     p.add_argument("--epochs", nargs=3, type=int)
     p.add_argument("--stroke-specialist", action="store_true",
                    help="Freeze SDNet, train a whole-glyph extra-ink head and per-BF presence head")
@@ -143,6 +145,12 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true")
     a = p.parse_args()
+    if a.extend_from:
+        if a.weights or not a.stroke_specialist or not a.epochs:
+            p.error("--extend-from supplies its own weights and requires --stroke-specialist and cumulative --epochs")
+        a.weights = a.extend_from / "weights"
+    if not a.weights:
+        p.error("Supply --weights or --extend-from")
     if a.epochs is None:
         a.epochs = [0, 2, 3] if a.stroke_specialist else [40, 10, 20]
     if a.stroke_specialist and (a.epochs[0] or min(a.epochs[1:]) < 1):
@@ -210,6 +218,34 @@ def main():
     cfg["monitor_pair_ids"] = [r["pair_id"] for r in monitor]
     cfg["train_pairs"] = len(train)
     cfg["test_pairs"] = len(test)
+    previous = [0, 0, 0]
+    parent_updates = 0
+    parent_optimizer = None
+    parent_stage = None
+    if a.extend_from:
+        parent = json.loads((a.extend_from / "config.json").read_text())
+        finished = json.loads((a.extend_from / "progress.json").read_text())
+        previous = parent["epochs"]
+        if (parent.get("architecture") != FORMAT or finished["stage"] != "complete"
+                or finished["epoch"] != sum(previous) or sum(previous) >= sum(a.epochs)
+                or any(target < done for target, done in zip(a.epochs, previous))):
+            p.error("A completed specialist run and increasing cumulative stage budgets are required")
+        for key in ("train.jsonl", "test.jsonl", "sdnet_model.pth", "model_of_SDNet.py",
+                    "calliphase_io.py", "calliphase_model_io.py", "calliphase_specialist.py"):
+            if parent["sha256"][key] != cfg["sha256"][key]:
+                p.error(f"Parent data, frozen registration or model definition differs: {key}")
+        parent_file = a.extend_from / "last.pt"
+        parent_state = torch.load(parent_file, map_location="cpu")
+        if (parent_state["epoch"], parent_state["updates"]) != (finished["epoch"], finished["updates"]):
+            p.error("Parent checkpoint does not match its completion record")
+        parent_updates = parent_state["updates"]
+        parent_optimizer = parent_state["optimizer"]
+        del parent_state
+        parent_stage = STAGES.index(rows(a.extend_from / "epochs.jsonl")[-1]["stage"])
+        cfg["continuation"] = dict(run=str(a.extend_from.resolve()), epochs=previous, updates=parent_updates,
+                                   checkpoint_sha256=digest(parent_file), restored_adam_stage=STAGES[parent_stage])
+    remaining = [target - done for target, done in zip(a.epochs, previous)]
+    first_epoch = sum(previous)
     a.output.mkdir(parents=True, exist_ok=a.resume)
     cfg_path = a.output / "config.json"
     weights = a.output / "weights"
@@ -220,12 +256,14 @@ def main():
     else:
         weights.mkdir()
         cache.mkdir()
+        if a.extend_from and (a.extend_from / "registration_cache").is_dir():
+            shutil.copytree(a.extend_from / "registration_cache", cache, dirs_exist_ok=True)
         for path in files:
             shutil.copyfile(path, weights / path.name)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     if a.stroke_specialist:
         pipe = load_pipeline(a.upstream, a.weights, "cuda", initialize_heads=True)
-        if not a.resume:
+        if not a.resume and not a.extend_from:
             for stage in (1, 2):
                 save_atomic(pipe.checkpoint(stage, 0), weights / FILES[stage])
     else:
@@ -236,7 +274,7 @@ def main():
 
         content = ContentLoss().eval().requires_grad_(False).cuda()
     state = None
-    completed = updates = 0
+    completed, updates = first_epoch, parent_updates
     if a.resume:
         state = torch.load(a.output / "last.pt", map_location="cpu")
         completed, updates = state["epoch"], state["updates"]
@@ -250,17 +288,17 @@ def main():
         tmp.replace(status)
 
     with SummaryWriter(str(a.tb), flush_secs=5) as writer:
-        if not completed:
-            progress(stage="initial weights", epoch=0, updates=0)
+        if not a.resume:
+            progress(stage="initial weights", epoch=first_epoch, updates=updates)
             writer.add_text(
                 "protocol/monitor",
                 "BF/extra native Mask IoU; JT polygon area IoU at 448x448, including whitespace. 60 fixed synthetic pairs. Real GEN evaluated at the final epoch.",
-                0,
+                first_epoch,
             )
-            start_metrics = evaluate(pipe, a.data, monitor, writer, 0, "synthetic_monitor", 60)
-            print("Initialized three networks; measured epoch 0:", json.dumps(start_metrics), flush=True)
-        for stage, count in enumerate(a.epochs):
-            stage_start = sum(a.epochs[:stage])
+            start_metrics = evaluate(pipe, a.data, monitor, writer, first_epoch, "synthetic_monitor", 60)
+            print(f"Initialized three networks; measured epoch {first_epoch}:", json.dumps(start_metrics), flush=True)
+        for stage, count in enumerate(remaining):
+            stage_start = first_epoch + sum(remaining[:stage])
             if completed >= stage_start + count:
                 continue
             pipe.stage(stage)
@@ -271,9 +309,12 @@ def main():
             )
             if state and completed > stage_start:
                 optim.load_state_dict(state["optimizer"])
+            elif stage == parent_stage:
+                optim.load_state_dict(parent_optimizer)
             state = None
-            for local in range(max(1, completed - stage_start + 1), count + 1):
-                epoch = stage_start + local
+            for step in range(max(1, completed - stage_start + 1), count + 1):
+                epoch = stage_start + step
+                local = previous[stage] + step
                 lr = a.lr * (0.5 ** ((local - 1) // DECAY[stage]))
                 for group in optim.param_groups:
                     group["lr"] = lr
@@ -308,7 +349,7 @@ def main():
                             train_loss=current,
                         )
                         print(
-                            f"{STAGES[stage]} {local}/{count} | {pairs}/{len(order)} pairs | "
+                            f"{STAGES[stage]} {local}/{a.epochs[stage]} | {pairs}/{len(order)} pairs | "
                             f"updates={updates} loss={current:.6f}",
                             flush=True,
                         )

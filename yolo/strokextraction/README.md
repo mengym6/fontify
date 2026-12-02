@@ -68,6 +68,8 @@ python evaluate_local_edits.py --upstream upstream --weights runs/calliphase_str
 
 真实 GEN 上，第 70 轮基线与本次特调的已标多笔命中分别为 4/9、5/9，阶段少笔为 6/9、3/9（误报 4、18 处），BF 对应为 397/440、352/440。100 对合成专项上本次命中多笔 45/60、局部缺损 40/40；另 60 对无增删对照上的两类误报分别为 316、276 处。正式比较保留第 70 轮基线。手册及漂移诊断见[本地任务记录](../../task_md/20261202_154759_多笔少笔双头特调.md)。
 
+从上述第 5 轮继续时，将训练命令的 `--weights weights` 换为 `--extend-from runs/calliphase_stroke_specialist --epochs 0 10 20`，并给新运行单独的输出和 TensorBoard 目录。这组参数补训 SegNet 8 轮、ExtractNet 17 轮，学习率沿各网络的累计轮数衰减。父断点保留了 ExtractNet 的 Adam 状态，SegNet 从已有权重重建 Adam。
+
 ## 最终结果
 
 SDNet、SegNet、ExtractNet 完成 40 / 10 / 20 轮。最终权重在 RHSEDB 官方测试集 2,808 张字图、31,259 笔上取得固定 ID mIoU **0.8148**、忽略 ID mIoU **0.8260**。固定 ID 指标距离论文报告值 0.917 为 **10.2 个百分点**。 本地指标位于 `verification/test/metrics.json`，对应权重位于 `weights/`。
