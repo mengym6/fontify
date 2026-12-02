@@ -1,0 +1,636 @@
+diff --git a/extraction_stroke_application_for_single_character_.py b/extraction_stroke_application_for_single_character_.py
+index 8dc3d4b..5a58f6e 100644
+--- a/extraction_stroke_application_for_single_character_.py
++++ b/extraction_stroke_application_for_single_character_.py
+@@ -25,7 +25,6 @@ Introduce:
+ #   SDNet输入所需要的数据处理类
+ ###################################################
+ 
+-device = torch.device("cuda")
+ 
+ def apply_stroke(image, mask, color, t=False):
+     """Apply the given mask to the image.
+@@ -51,26 +50,29 @@ def random_colors( N, bright=True):
+ 
+ class ExtractStroke():
+     # Net
+-    def __init__(self):
++    def __init__(self, sdnet_path='model/sdnet_model.pth',
++                 segnet_path='model/model.pth',
++                 extractnet_path='model/model_extract.pth', device='cuda'):
++        self.device = torch.device(device)
+         # 加载sdnet
+         self.sd_net = SDNet()
+-        model_path = 'model/sdnet_model.pth'
++        model_path = sdnet_path
+         self.sd_net.load_state_dict(torch.load(model_path, map_location='cpu')['net'])
+-        self.sd_net.eval().requires_grad_(False).to(device)
++        self.sd_net.eval().requires_grad_(False).to(self.device)
+         print('SDNet模型加载成功')
+ 
+         self.seg_net = SegNet(out_feature=True)
+-        seg_model_path = r'model/model.pth'
++        seg_model_path = segnet_path
+         state = torch.load(seg_model_path, map_location='cpu')
+         self.seg_net.load_state_dict(state['net'])
+-        self.seg_net.eval().requires_grad_(False).to(device)
++        self.seg_net.eval().requires_grad_(False).to(self.device)
+         print('SegNet模型加载成功')
+ 
+         self.extract_net = ExtractNet()
+-        extract_model = r'model/model_extract.pth'
++        extract_model = extractnet_path
+         state = torch.load(extract_model, map_location='cpu')
+         self.extract_net.load_state_dict(state['net'])
+-        self.extract_net.to(device).eval().requires_grad_(False)
++        self.extract_net.to(self.device).eval().requires_grad_(False)
+         print('ExtractNet模型加载成功')
+ 
+     def __get_color_image(self, single_image, seg_label):
+@@ -79,7 +81,7 @@ class ExtractStroke():
+             color_kaiti = apply_stroke(color_kaiti, single_image[i], seg_colors[seg_label[i]])
+ 
+         color_kaiti = np.transpose(color_kaiti, [2, 0, 1])
+-        return torch.from_numpy(color_kaiti).float().to(device).unsqueeze(0)
++        return torch.from_numpy(color_kaiti).float().to(self.device).unsqueeze(0)
+ 
+ 
+     def __calculate_linear_transformation_inference(self, reference_single_stroke,
+@@ -113,8 +115,8 @@ class ExtractStroke():
+         return transformed_reference_color, transformed_single_reference_stroke
+ 
+     def __get_cut_region(self, kaiti_imagae):
+-        if np.sum(kaiti_imagae) > 5:
+-            points = np.where(kaiti_imagae > 0.5)
++        points = np.where(kaiti_imagae > 0.5)
++        if points[0].size and np.sum(kaiti_imagae) > 5:
+             x_l = np.min(points[1])
+             x_r = np.max(points[1])
+             y_t = np.min(points[0])
+@@ -162,7 +164,7 @@ class ExtractStroke():
+ 
+     def __create_color_image(self, image, id):
+         image = image.repeat(1, 3, 1, 1)
+-        color = torch.from_numpy(np.array(seg_colors[id]).reshape(1, 3, 1, 1)).cuda()
++        color = torch.from_numpy(np.array(seg_colors[id]).reshape(1, 3, 1, 1)).to(self.device)
+         return image * color
+ 
+     def __get_training_data_of_ExtarctNet(self, reference_transformed_single, seg_index,
+@@ -188,7 +190,7 @@ class ExtractStroke():
+             # get cut region：
+             kaiti_image__ = np.squeeze(kaiti_single_image_trans.to('cpu').numpy())
+             cut_box = self.__get_cut_region(kaiti_image__)
+-            torch_resize = Resize([256, 256])
++            torch_resize = Resize([256, 256], antialias=False)
+             y_t, y_b, x_l, x_r = cut_box
+             cut_box_list.append(cut_box)
+ 
+@@ -229,14 +231,15 @@ class ExtractStroke():
+             reference_image[id_7] += reference_single[i]
+         return np.clip(reference_image, 0, 1)
+ 
++    @torch.inference_mode()
+     def get_extract_strokes(self, input_data):
+ 
+-        reference_single_stroke = torch.from_numpy(input_data['reference_single_image']).unsqueeze(0).to(device).float()
+-        target_data = torch.from_numpy(input_data['target_image']).unsqueeze(0).to(device).float()
+-        reference_color = torch.from_numpy(input_data['reference_color_image']).unsqueeze(0).to(device).float()
++        reference_single_stroke = torch.from_numpy(input_data['reference_single_image']).unsqueeze(0).to(self.device).float()
++        target_data = torch.from_numpy(input_data['target_image']).unsqueeze(0).to(self.device).float()
++        reference_color = torch.from_numpy(input_data['reference_color_image']).unsqueeze(0).to(self.device).float()
+         stroke_num = input_data['stroke_label'].shape[0]
+-        reference_single_stroke_centroid = torch.from_numpy(input_data['reference_single_centroid']).unsqueeze(0).to(device).float()
+-        seg_id = torch.from_numpy(input_data['stroke_label']).unsqueeze(0).to(device).long()
++        reference_single_stroke_centroid = torch.from_numpy(input_data['reference_single_centroid']).unsqueeze(0).to(self.device).float()
++        seg_id = torch.from_numpy(input_data['stroke_label']).unsqueeze(0).to(self.device).long()
+ 
+ 
+         transformed_target_data, flow_global, grid_for_linear = self.sd_net.get_two_registration_field(reference_color,
+@@ -250,7 +253,7 @@ class ExtractStroke():
+         # 构建数据 for SegNet和ExtractNet
+         style_original = target_data.repeat([1,3,1,1])
+         reference_segment_transformation_data = self.get_seg_image(transformed_single_reference_stroke[0].detach().to('cpu').numpy(), seg_id[0][:stroke_num].detach().to('cpu').numpy())
+-        reference_segment_transformation_data = torch.from_numpy(reference_segment_transformation_data).unsqueeze(0).float().to(device)
++        reference_segment_transformation_data = torch.from_numpy(reference_segment_transformation_data).unsqueeze(0).float().to(self.device)
+         # SegNet result
+         seg_out, seg_out_feature = self.seg_net(style_original, transformed_reference_color)
+ 
+@@ -261,9 +264,14 @@ class ExtractStroke():
+             seg_out, reference_segment_transformation_data,
+             style_original, seg_out_feature)
+ 
+-        extract_out = self.extract_net(reference_stroke_transformation_data,
+-                                       reference_segment_transformation_data, segment_data,
+-                                       target_data, segNet_feature)
++        extract_out = torch.cat([
++            self.extract_net(reference_stroke_transformation_data[start:end],
++                             reference_segment_transformation_data[start:end],
++                             segment_data[start:end], target_data[start:end],
++                             segNet_feature[start:end])
++            for start in range(0, stroke_num, 8)
++            for end in (start + 8,)
++        ])
+         extract_result = F.sigmoid(extract_out).detach() > 0.5
+         extract_result = self.__to_original_stroke(extract_result, cut_box_list)
+         extract_result = np.array(extract_result)
+@@ -293,7 +301,7 @@ class ExtractStroke():
+ 
+         # reference single stroke centroid
+         reference_single_centroid = []
+-        for i in range(30):
++        for i in range(max(30, len(stroke_labels))):
+             if i >= stroke_labels.shape[0]:
+                 reference_single_centroid.append(np.array([127.5, 127.5]))
+             else:
+diff --git a/load_data_for_SDNet.py b/load_data_for_SDNet.py
+index 04ea713..2fae030 100644
+--- a/load_data_for_SDNet.py
++++ b/load_data_for_SDNet.py
+@@ -1,3 +1,7 @@
++from io import BytesIO
++import json
++from pathlib import Path
++from zipfile import ZipFile
+ import os.path
+ import torch.utils.data as data
+ import pickle
+@@ -15,38 +19,35 @@ Load input data for SDNet
+ class SDNetLoader(data.Dataset):
+     def __init__(self, is_training, dataset_path, is_inference=False):
+         self.is_inference = is_inference
+-        if is_training:
+-            self.path = [os.path.join(dataset_path, 'train', each) for each in os.listdir(os.path.join(dataset_path, 'train'))]
++        self.archive = None
++        split = "train" if is_training else "test"
++        if Path(dataset_path).suffix == ".json":
++            manifest = json.loads(Path(dataset_path).read_text())
++            self.archive = ZipFile(manifest["archive_path"])
++            self.path = manifest["splits"][split]
+         else:
+-            self.path = [os.path.join(dataset_path, 'test', each) for each in os.listdir(os.path.join(dataset_path, 'test'))]
++            folder = Path(dataset_path) / split
++            self.path = sorted(folder.glob("*.npz"))
+         print("number of dataset：%d" % len(self.path))
+ 
+     def get_data(self, item):
+-        """
+-        """
+-        data_frame = np.load(self.path[item])
+-        reference_color_image = data_frame['reference_color_image']  # (3, 256, 256)
+-        reference_single_image = data_frame['reference_single_image']  # (N, 256 256)
+-        reference_single_centroid = data_frame['reference_single_centroid']
+-        target_image = data_frame['target_image']  # # (1, 256, 256)
+-        target_single_image = data_frame['target_single_image']  # (N, 256 256)
+-        stroke_label = data_frame['stroke_label']  # (N)
+-
+-        stroke_num = reference_single_image.shape[0]
+-        expand_zeros = []
+-        expand_single_centroid = []
+-
+-        for i in range(30):
+-            if i >= reference_single_image.shape[0]:
+-                expand_zeros.append(np.zeros(shape=(256, 256), dtype=float))
+-                expand_single_centroid.append(np.array([127.5, 127.5]))
+-
+-        expand_zeros = np.array(expand_zeros)
+-        reference_single_image = np.concatenate([reference_single_image, expand_zeros], axis=0)
+-        target_single_image = np.concatenate([target_single_image, expand_zeros], axis=0)
+-
+-        expand_single_centroid = np.array(expand_single_centroid)
+-        reference_single_centroid = np.concatenate([reference_single_centroid, expand_single_centroid], axis=0)
++        source = self.path[item]
++        if self.archive is not None:
++            source = BytesIO(self.archive.read(source))
++        with np.load(source) as sample:
++            reference_color_image = sample["reference_color_image"]
++            reference_single_image = sample["reference_single_image"]
++            reference_single_centroid = sample["reference_single_centroid"]
++            target_image = sample["target_image"]
++            target_single_image = sample["target_single_image"]
++            stroke_label = sample["stroke_label"]
++
++        stroke_num = len(reference_single_image)
++        pad = max(0, 30 - stroke_num)
++        reference_single_image = np.pad(reference_single_image, ((0, pad), (0, 0), (0, 0)))
++        target_single_image = np.pad(target_single_image, ((0, pad), (0, 0), (0, 0)))
++        reference_single_centroid = np.pad(reference_single_centroid, ((0, pad), (0, 0)),
++                                           constant_values=127.5)
+ 
+         if not self.is_inference:
+             return {
+diff --git a/load_data_for_SegNetExtractNet.py b/load_data_for_SegNetExtractNet.py
+index 69a967f..80aec83 100644
+--- a/load_data_for_SegNetExtractNet.py
++++ b/load_data_for_SegNetExtractNet.py
+@@ -1,10 +1,10 @@
++from pathlib import Path
+ import os.path
+ import torch.utils.data as data
+ import pickle
+ import time
+ import torch
+ import scipy.ndimage as pyimg
+-import pandas as pd
+ import os
+ import os.path
+ import glob
+@@ -22,27 +22,17 @@ class SegNetExtractNetLoader(data.Dataset):
+     def __init__(self, is_training, dataset_path, is_single=False):
+         self.is_training = is_training
+         self.is_single = is_single
++        split = "train" if is_training else "test"
++        root = Path(dataset_path) / split
++        packed = list(root.glob("*.npz"))
+         if is_training:
+-            self.path = [[os.path.join(dataset_path, 'train', each),
+-                          os.path.join(dataset_path, 'train', each[:-16] + '_style.npy'),
+-                          os.path.join(dataset_path, 'train', each[:-16] + '_seg.npy'),
+-                          os.path.join(dataset_path, 'train', each[:-16] + '_single.npy'),
+-                          os.path.join(dataset_path, 'train', each[:-16] + '_style_single.npy')]
+-                           for each in os.listdir(os.path.join(dataset_path, 'train')) if 'color' in each]
++            self.path = sorted(packed, key=lambda path: path.stem)
+         else:
+-            self.path = [[os.path.join(dataset_path, 'test', each),
+-                          os.path.join(dataset_path, 'test', each[:-16] + '_style.npy'),
+-                          os.path.join(dataset_path, 'test', each[:-16] + '_seg.npy'),
+-                          os.path.join(dataset_path, 'test', each[:-16] + '_single.npy'),
+-                          os.path.join(dataset_path, 'test', each[:-16] + '_style_single.npy'), int(each[:-16])]
+-                           for each in os.listdir(os.path.join(dataset_path, 'test')) if
+-                         'color' in each]
+-
+-        self.path = sorted(self.path, key=lambda x: x[-1])
++            self.path = sorted(packed, key=lambda path: int(path.stem))
+         print("number of dataset：%d"%len(self.path))
+ 
+     def get_seg_image(self, reference_single, seg_label):
+-        reference_image = np.zeros(shape=(7, 256, 256), dtype=np.float)
++        reference_image = np.zeros(shape=(7, 256, 256), dtype=np.float64)
+         for i in range(seg_label.shape[0]):
+             id_7 = seg_label_to7(seg_label[i])
+             reference_image[id_7] += reference_single[i]
+@@ -51,13 +41,13 @@ class SegNetExtractNetLoader(data.Dataset):
+     def get_data(self, item):
+         """
+         """
+-        reference_color = np.load(self.path[item][0])  # (3, 256, 256)
+-        label_seg = np.load(self.path[item][1])[1:]  # (7, 256, 256)
+-        target_image = np.load(self.path[item][1])[:1]  # (1, 256, 256)
+-        seg_id = np.load(self.path[item][2])     # (N)
+-        reference_transformed_single = np.load(self.path[item][3])  # (N, 256 256)
+-        target_single_stroke = np.load(self.path[item][4])  # (N, 256 256)
+-        target_data = np.repeat(target_image, 3, axis=0).astype(np.float)
++        with np.load(self.path[item]) as sample:
++            reference_color = sample["reference_color"]
++            target_image = sample["target_image"]
++            seg_id = sample["stroke_labels"]
++            reference_transformed_single = sample["reference_strokes"]
++            target_single_stroke = sample["target_strokes"]
++        target_data = np.repeat(target_image, 3, axis=0).astype(np.float64)
+         reference_segment_transformation_data = self.get_seg_image(reference_transformed_single, seg_id)
+         label_seg = self.get_seg_image(target_single_stroke, seg_id)
+ 
+diff --git a/model/model_of_SDNet.py b/model/model_of_SDNet.py
+index 5c5ca93..325981c 100644
+--- a/model/model_of_SDNet.py
++++ b/model/model_of_SDNet.py
+@@ -5,7 +5,7 @@ from torch.distributions.normal import Normal
+ import os
+ from char_recognise.model import CharRecognise
+ import numpy as np
+-char_model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), r'../char_recognise/out_vgg_bn/model/model.th')
++char_model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), r'../char_recognise/out_vgg_bn/model/model.pth')
+ 
+ 
+ #######################################################################
+@@ -55,17 +55,17 @@ class SDNet(nn.Module):
+         @return:
+         '''
+         grid_ = (grid.detach().to('cpu').numpy()+1)*127.5
+-        x = np.array([grid_[0, :, 0, 0], grid_[0, :, 0, 255], grid_[0, :, 255, 0]], dtype=np.float)
+-        y = np.array([[0, 0], [255, 0], [0, 255]], dtype=np.float)
+-        expand = np.ones(shape=(3, 1), dtype=np.float)
++        x = np.array([grid_[0, :, 0, 0], grid_[0, :, 0, 255], grid_[0, :, 255, 0]], dtype=np.float64)
++        y = np.array([[0, 0], [255, 0], [0, 255]], dtype=np.float64)
++        expand = np.ones(shape=(3, 1), dtype=np.float64)
+         x = np.concatenate([x, expand], axis=1)
+         map = np.dot(np.linalg.inv(x), y)
+-        grid_base = self.coordinate.reshape((2, -1)).transpose((1, 0)).astype(np.float)
+-        grid_base = np.concatenate([grid_base, np.ones(shape=(256*256, 1), dtype=np.float)], axis=1)
+-        d_grid = np.round(np.dot(grid_base, map)).astype(np.int)
+-        d_grid = np.clip(d_grid[:, ], 0, 255).reshape((1, 256, 256, 2)).transpose((0, 3, 1, 2 )).astype(np.float)
++        grid_base = self.coordinate.reshape((2, -1)).transpose((1, 0)).astype(np.float64)
++        grid_base = np.concatenate([grid_base, np.ones(shape=(256*256, 1), dtype=np.float64)], axis=1)
++        d_grid = np.round(np.dot(grid_base, map)).astype(np.int64)
++        d_grid = np.clip(d_grid[:, ], 0, 255).reshape((1, 256, 256, 2)).transpose((0, 3, 1, 2 )).astype(np.float64)
+         d_grid = d_grid / 127.5 - 1
+-        return torch.from_numpy(d_grid).float().cuda()
++        return torch.from_numpy(d_grid).to(grid)
+ 
+     def get_linear_estimation(self, reference_single_stroke, grids, reference_single_stroke_centroid, inverse=False):
+         '''
+@@ -77,7 +77,7 @@ class SDNet(nn.Module):
+         '''
+         grid_ = torch.transpose(grids, 2, 3)
+         grid_ = torch.transpose(grid_, 1, 2)
+-        mark = (reference_single_stroke > 0.5).float().cuda()  # （N, 1, 256, 256)
++        mark = (reference_single_stroke > 0.5).float()  # （N, 1, 256, 256)
+ 
+         # Mean value of local marked region
+         mean_xy = torch.sum(mark * grid_, dim=[2, 3], keepdim=True) / (
+@@ -86,18 +86,18 @@ class SDNet(nn.Module):
+         # Centroid of single reference stroke image
+         # X-Px; Y-Py
+         center_refer = torch.reshape(reference_single_stroke_centroid, (-1, 2, 1, 1))
+-        grid = torch.from_numpy(self.coordinate).cuda().float().unsqueeze(0)
++        grid = torch.from_numpy(self.coordinate).to(grids).unsqueeze(0)
+         grid = grid.repeat(center_refer.size(0), 1, 1, 1)
+         center = center_refer
+         grid -= center  # (N,2,256,256)
+ 
+         # Mean value of the first derivative
+-        x_drive = torch.zeros(size=(1, 1, 1, 5)).float().cuda()
++        x_drive = grids.new_zeros(1, 1, 1, 5)
+         x_drive[0, 0, 0, 0] = -1
+         x_drive[0, 0, 0, 4] = 1
+         x_drive /= 4
+         x_drive = x_drive.repeat((2, 1, 1, 1))
+-        y_drive = torch.zeros(size=(1, 1, 5, 1)).float().cuda()
++        y_drive = grids.new_zeros(1, 1, 5, 1)
+         y_drive[0, 0, 0, 0] = -1
+         y_drive[0, 0, 4, 0] = 1
+         y_drive /= 4
+@@ -264,7 +264,7 @@ class UNetWithFeature(nn.Module):
+             self.char_net.out_feature = True
+ 
+             if os.path.exists(char_model_path):
+-                state = torch.load(char_model_path)
++                state = torch.load(char_model_path, map_location='cpu')
+                 self.char_net.load_state_dict(state['state'])
+                 print("Successful to load parameters of CharNet in SDNet!")
+             else:
+diff --git a/train_ExtractNet.py b/train_ExtractNet.py
+index 11317f0..dcc7a63 100644
+--- a/train_ExtractNet.py
++++ b/train_ExtractNet.py
+@@ -112,6 +112,7 @@ class TrainExtractNet():
+ 
+     def __init__(self,  save_path=None, segNet_save_path=None):
+         super().__init__()
++        self.save_previews = False
+         self.segNet_save_path = segNet_save_path
+         self.Out_path_train = os.path.join(save_path, 'train')
+         self.Model_path = os.path.join(save_path, 'model')
+@@ -137,6 +138,9 @@ class TrainExtractNet():
+         # Data Pool
+         self.data_pool = DataPool()
+ 
++    def pixel_loss(self, logits, label):
++        return F.binary_cross_entropy(torch.sigmoid(logits), label)
++
+     def save_model_parameter(self, epoch):
+         # save models
+         state_stn = {'net': self.extract_net.state_dict(), 'start_epoch': epoch}
+@@ -277,7 +281,7 @@ class TrainExtractNet():
+             # get cut region：
+             kaiti_image__ = np.squeeze(kaiti_single_image_trans.to('cpu').numpy())
+             cut_box = self.__get_cut_region(kaiti_image__)
+-            torch_resize = Resize([256, 256])
++            torch_resize = Resize([256, 256], antialias=False)
+             y_t, y_b, x_l, x_r = cut_box
+             cut_box_list.append(cut_box)
+ 
+@@ -375,7 +379,7 @@ class TrainExtractNet():
+                                                        target_data_batch, segNet_feature_batch)
+ 
+                 # calculate loss
+-                loss = F.binary_cross_entropy(F.sigmoid(extract_out), label_batch)
++                loss = self.pixel_loss(extract_out, label_batch)
+                 extract_result = F.sigmoid(extract_out).detach() > 0.5
+ 
+                 #  Restore strokes to their original size
+@@ -391,7 +395,6 @@ class TrainExtractNet():
+                 optim_opWhole.step()
+                 optim_opWhole.zero_grad()
+ 
+-                torch.cuda.empty_cache()
+                 loss_list.append([loss.item(),  mIOUm.item(), 0])
+ 
+ 
+@@ -406,6 +409,7 @@ class TrainExtractNet():
+ 
+         return loss_value, loss_name
+ 
++    @torch.no_grad()
+     def __val_epoch(self, epoch, test_loader):
+         epoch += 1
+         self.extract_net.eval()
+@@ -436,7 +440,7 @@ class TrainExtractNet():
+                                            target_data, segNet_feature)
+ 
+             # calculate loss
+-            loss = F.binary_cross_entropy(F.sigmoid(extract_out), label)
++            loss = self.pixel_loss(extract_out, label)
+             extract_result = F.sigmoid(extract_out).detach() > 0.5
+ 
+             #  Restore strokes to their original size
+@@ -446,15 +450,13 @@ class TrainExtractNet():
+             mIOUm = get_iou_with_matching(extract_result, label)
+             mIOUum = get_iou_without_matching(extract_result, label)
+ 
+-            loss.backward()
+-            torch.cuda.empty_cache()
+             loss_list.append([loss.item(), mIOUm.item(), mIOUum.item()])
+-            if (i+1)%5==0 and (epoch+1)%1==0:
++            if self.save_previews and (i+1)%5==0 and (epoch+1)%1==0:
+                 # save data
+-                extract_result_show = np.zeros(shape=(256, 256, 3), dtype=np.float) + target_data_o.squeeze().detach().to(
++                extract_result_show = np.zeros(shape=(256, 256, 3), dtype=np.float64) + target_data_o.squeeze().detach().to(
+                                                     'cpu').numpy().transpose(1, 2, 0)
+ 
+-                label_result_show = np.zeros(shape=(256, 256, 3),dtype=np.float) + target_data_o.squeeze().detach().to(
++                label_result_show = np.zeros(shape=(256, 256, 3),dtype=np.float64) + target_data_o.squeeze().detach().to(
+                                                         'cpu').numpy().transpose(1, 2, 0)
+ 
+                 r_colors = random_colors(len(extract_result))
+diff --git a/train_SDNet.py b/train_SDNet.py
+index 3e83dc4..a102785 100644
+--- a/train_SDNet.py
++++ b/train_SDNet.py
+@@ -22,6 +22,7 @@ class TrainSDNet():
+ 
+     def __init__(self, save_path=None, dataset=None):
+         super().__init__()
++        self.save_previews = False
+         self.Out_path_train = os.path.join(save_path+'_'+dataset, 'train')
+         self.Out_path_val = os.path.join(save_path + '_' + dataset, 'val')
+         self.Model_path = os.path.join(save_path+'_'+dataset, 'model')
+@@ -186,11 +187,12 @@ class TrainSDNet():
+             loss_sum = 0.5*content_loss_single_linear + content_loss_global + 5*smooth_loss_global
+             loss_sum.backward()
+             optim_op.step()
++            if (i + 1) % 250 == 0:
++                print(f"SDNet epoch {epoch}: batch {i + 1}/{len(train_loader)}", flush=True)
+             optim_op.zero_grad()
+-            torch.cuda.empty_cache()
+             loss_list.append([loss_sum.item(),  content_loss_global.item(), content_loss_single_linear.item(), smooth_loss_global.item()])
+ 
+-            if (i+1)%100==0 :
++            if self.save_previews and (i+1)%100==0 :
+                 save_list = []
+                 title_list = []
+                 title_list.append('reference_color')
+@@ -215,6 +217,7 @@ class TrainSDNet():
+         loss_name = ['loss_sum', 'content_loss_global', 'content_loss_single_linear', 'smooth_loss_global']
+         return loss_value, loss_name
+ 
++    @torch.no_grad()
+     def __val_epoch(self, epoch, test_loader):
+         epoch += 1
+         self.sd_net.eval()
+@@ -253,7 +256,7 @@ class TrainSDNet():
+             loss_list.append([loss_sum.item(), content_loss_global.item(), content_loss_single_linear.item(),
+                               smooth_loss_global.item()])
+ 
+-            if (i+1) % 2 == 0 and epoch%10==0:
++            if self.save_previews and (i+1) % 2 == 0 and epoch%10==0:
+                 save_list = []
+                 title_list = []
+                 title_list.append('reference_color')
+@@ -289,24 +292,16 @@ class TrainSDNet():
+         '''
+         save prior information and other data for training SegNet and ExtractNet
+         '''
+-        style_image_save = torch.zeros(size=(7, 256, 256)).cuda().float()
+-        tran_kaiti_color_save = transformed_reference_color[0].detach().to('cpu').numpy()
+-        style_original_image_save = target_data[0]
+-        save_data = torch.cat([style_original_image_save, style_image_save], dim=0).detach().to(
+-            'cpu').numpy()
+-        np.save(os.path.join(save_path, str(save_num) + '_kaiti_color.npy'),
+-                tran_kaiti_color_save)
+-        np.save(os.path.join(save_path, str(save_num) + '_style.npy'), save_data > 0.5)
+-
+-        single_tran_save = transformed_reference_single_stroke[0].detach().to('cpu').numpy()
+-        stroke_label_save = stroke_label.detach().to('cpu').numpy()
+-        np.save(os.path.join(save_path, str(save_num) + '_single.npy'),
+-                single_tran_save > 0.5)
+-        np.save(os.path.join(save_path, str(save_num) + '_seg.npy'), stroke_label_save)
+-        style_single_image_save = target_single_stroke.detach().to('cpu').numpy()
+-        np.save(os.path.join(save_path, str(save_num) + '_style_single.npy'),
+-                style_single_image_save > 0.5)
+-
++        reference_color = transformed_reference_color[0].detach().cpu().numpy()
++        target_image = target_data[0].detach().cpu().numpy() > 0.5
++        strokes = transformed_reference_single_stroke[0].detach().cpu().numpy() > 0.5
++        targets = target_single_stroke.detach().cpu().numpy() > 0.5
++        labels = stroke_label.detach().cpu().numpy()
++        np.savez_compressed(os.path.join(save_path, str(save_num) + ".npz"),
++                            reference_color=reference_color, target_image=target_image,
++                            reference_strokes=strokes, target_strokes=targets, stroke_labels=labels)
++
++    @torch.no_grad()
+     def calculate_prior_information_and_qualitative(self, save_path):
+         '''
+         In Model Inference,
+@@ -366,7 +361,7 @@ class TrainSDNet():
+                              stroke_label[0, :stroke_num])
+ 
+         # save qualitative result
+-        loss_value = np.mean(np.array(qualitative_result_list), axis=0)
++        loss_value = np.nanmean(np.array(qualitative_result_list), axis=0)
+         loss_str = "[Train], mDis={:.7f},  mBIou={:.7f}".format(loss_value[0], loss_value[1])
+         with open(save_qualitative_result_path, 'a+') as f:
+             f.write(loss_str)
+@@ -406,7 +401,7 @@ class TrainSDNet():
+                              target_data, transformed_single_reference_stroke, target_single_stroke_, stroke_label[0, :stroke_num])
+ 
+         # save qualitative result
+-        loss_value = np.mean(np.array(qualitative_result_list), axis=0)
++        loss_value = np.nanmean(np.array(qualitative_result_list), axis=0)
+         loss_str = "[TEST], mDis={:.7f},  mBIou={:.7f}".format(loss_value[0], loss_value[1])
+         with open(save_qualitative_result_path, 'a+') as f:
+             f.write(loss_str)
+diff --git a/train_SegNet.py b/train_SegNet.py
+index c03d587..a74cd0c 100644
+--- a/train_SegNet.py
++++ b/train_SegNet.py
+@@ -24,6 +24,7 @@ class TrainSegNet():
+ 
+     def __init__(self,  save_path=None):
+         super().__init__()
++        self.save_previews = False
+         self.Out_path_train = os.path.join(save_path, 'train')
+         self.Model_path = os.path.join(save_path, 'model')
+         self.Out_path_val = os.path.join(save_path, 'val')
+@@ -119,10 +120,9 @@ class TrainSegNet():
+             optim_opWhole.zero_grad()
+             seg_loss.backward()
+             optim_opWhole.step()
+-            torch.cuda.empty_cache()
+             loss_list.append([seg_loss.item(), mean_iou.item()])
+ 
+-            if i%50==0:
++            if self.save_previews and i%50==0:
+                 save_list = []
+                 title_list = []
+                 title_list.append('reference_color')
+@@ -148,6 +148,7 @@ class TrainSegNet():
+ 
+         return loss_value, loss_name
+ 
++    @torch.no_grad()
+     def __val_epoch(self, epoch, test_loader):
+         epoch += 1
+         self.seg_net.eval()
+@@ -169,10 +170,9 @@ class TrainSegNet():
+             seg_result_ = (F.sigmoid(seg_out).detach() > 0.5)
+             mean_iou = get_mean_IOU(seg_result_, label_seg)
+ 
+-            torch.cuda.empty_cache()
+             loss_list.append([seg_loss.item(), mean_iou.item()])
+ 
+-            if (i+1)%5==0 and epoch%5==0:
++            if self.save_previews and (i+1)%5==0 and epoch%5==0:
+                 save_list = []
+                 title_list = []
+                 title_list.append('reference_color')
+@@ -203,7 +203,7 @@ class TrainSegNet():
+         '''
+         images = []
+         for i in range(self.batch_size):
+-            image = np.zeros(shape=(256, 256, 3) ,dtype=np.float)
++            image = np.zeros(shape=(256, 256, 3) ,dtype=np.float64)
+             for j in range(7):
+                 image = apply_stroke(image, seg_result[i, j].detach().to('cpu').numpy()>0.5, seg_colors[j])
+             images.append(image.transpose((2,0,1)))
+diff --git a/utils_loss_val.py b/utils_loss_val.py
+index eeceeb8..34bd015 100644
+--- a/utils_loss_val.py
++++ b/utils_loss_val.py
+@@ -41,7 +41,7 @@ class ContentLoss(nn.Module):
+ 
+     def __load_model(self, path):
+         if os.path.exists(path):
+-            state = torch.load(path)
++            state = torch.load(path, map_location='cpu')
+             self.model.load_state_dict(state['net'])
+             print('Successful to load model parameters of ContentNet')
+         else:
+@@ -102,6 +102,9 @@ def get_centroid_box_qualitative_result(kaiti, style):
+     mean_box_iou = []
+ 
+     for i in range(kaiti.shape[0]):
++        if not np.any(kaiti[i] > 0.5) or not np.any(style[i] > 0.5):
++            mean_box_iou.append(0.0)
++            continue
+         kaiti_center, kaiti_box = centroid_box(kaiti[i])
+         style_center, style_box = centroid_box(style[i])
+         distance = np.sqrt(np.sum((kaiti_center-style_center)**2))
+@@ -122,7 +125,7 @@ def get_centroid_box_qualitative_result(kaiti, style):
+         iou = area / (s1 + s2 - area)
+         mean_distance.append(distance)
+         mean_box_iou.append(iou)
+-    mDis = np.mean(np.array(mean_distance))
++    mDis = np.mean(mean_distance) if mean_distance else np.nan
+     mBIou = np.mean(np.array(mean_box_iou))
+     return mDis, mBIou
+ 

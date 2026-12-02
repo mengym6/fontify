@@ -1,0 +1,10 @@
+/upstream/
+/assets/
+/weights/
+/verification/
+/baseline/
+/.full_delivery/
+/weight_auth/
+/calliphase_v9_pairs/
+/calliphase_local_edits/
+!/README.md
