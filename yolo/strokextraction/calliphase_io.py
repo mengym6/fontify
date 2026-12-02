@@ -196,7 +196,7 @@ def decode(sample, masks, proposals, extra_masks, jt_polygons, presence=None):
         if presence is None:
             found = ink.sum() >= max(2, 0.035 * anchor.sum())
         else:
-            found = presence[i] is not None and presence[i] >= 0.5 and ink.any()
+            found = presence[i] is not None and presence[i] >= 0.5
         item = dict(
             gt_region_id=ref["id"],
             level=ref["level"],
@@ -212,7 +212,7 @@ def decode(sample, masks, proposals, extra_masks, jt_polygons, presence=None):
             item["target_mask"] = mask
             y, x = np.nonzero(mask)
             gy, gx = np.nonzero(anchor)
-            if len(gx):
+            if len(gx) and len(x):
                 item["center_shift_xy"] = [
                     float((x.mean() - gx.mean()) * sample["wh"][0] / SIZE),
                     float((y.mean() - gy.mean()) * sample["wh"][1] / SIZE),
@@ -253,6 +253,9 @@ def export_result(result, wh):
             return record
         encoded = coco_mask.encode(np.asfortranarray(mask, dtype=np.uint8))
         record["target_mask"] = dict(size=encoded["size"], counts=encoded["counts"].decode("ascii"))
+        if not np.any(mask):
+            # A positive state can have an empty predicted mask and zero localization IoU.
+            return record
         # Trace at double resolution to give isolated pixels a polygon with four corners.
         doubled = cv2.resize(mask.astype(np.uint8), None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
         contours, tree = cv2.findContours(doubled, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)

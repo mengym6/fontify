@@ -19,7 +19,10 @@ from torch.utils.tensorboard import SummaryWriter
 from calliphase_io import inputs, novel_ink, preview, rows
 from calliphase_metrics import accumulate, fixed_monitor, metrics
 from calliphase_model_io import PairPipeline
-from calliphase_specialist import FORMAT, SpecialistPipeline, load_pipeline
+from calliphase_specialist import (
+    FORMAT, MISSING_STATE_WEIGHT, POSITIVE_MASK_LOSS_WEIGHT, PRESENCE_LOSS_WEIGHT,
+    SpecialistPipeline, load_pipeline,
+)
 
 STAGES = ("SDNet", "SegNet", "ExtractNet")
 FILES = ("sdnet_model.pth", "model.pth", "model_extract.pth")
@@ -133,38 +136,19 @@ def mean_loss(pipe, data, subset, stage, content, cache, batch):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for key in ("upstream", "data", "output", "tb"):
+    for key in ("upstream", "weights", "data", "output", "tb"):
         p.add_argument("--" + key, type=Path, required=True)
-    p.add_argument("--weights", type=Path)
-    p.add_argument("--extend-from", type=Path, help="Continue a completed specialist run in a new output directory; --epochs sets cumulative stage totals")
-    p.add_argument("--epochs", nargs=3, type=int)
+    p.add_argument("--epochs", nargs=3, type=int, default=[40, 10, 20],
+                   metavar=("SD", "SEG", "EXTRACT"))
     p.add_argument("--stroke-specialist", action="store_true",
-                   help="Freeze SDNet, train a whole-glyph extra-ink head and per-BF presence head")
+                   help="Train SDNet, then SegNet with extra ink, then ExtractNet with presence")
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true")
     a = p.parse_args()
-    cfg_path = a.output / "config.json"
-    saved = json.loads(cfg_path.read_text()) if a.resume else {}
-    lineage = saved.get("continuation")
-    independent = bool(lineage and (not a.extend_from or not a.extend_from.exists()))
-    if independent:
-        if a.weights or not a.stroke_specialist:
-            p.error("Resume this specialist run using its own output weights and --stroke-specialist")
-        if a.extend_from and str(a.extend_from.resolve()) != lineage["run"]:
-            p.error("Requested parent differs from the recorded continuation")
-        a.weights = a.output / "weights"
-    elif a.extend_from:
-        if a.weights or not a.stroke_specialist or not a.epochs:
-            p.error("--extend-from supplies its own weights and requires --stroke-specialist and cumulative --epochs")
-        a.weights = a.extend_from / "weights"
-    if not a.weights:
-        p.error("Supply --weights or --extend-from")
-    if a.epochs is None:
-        a.epochs = saved.get("epochs") or ([0, 2, 3] if a.stroke_specialist else [40, 10, 20])
-    if a.stroke_specialist and (a.epochs[0] or min(a.epochs[1:]) < 1):
-        p.error("Specialist training requires frozen SDNet and at least one epoch for each new head")
+    if a.stroke_specialist and min(a.epochs) < 1:
+        p.error("The specialist protocol trains all three stages in SDNet, SegNet, ExtractNet order")
     if min(a.epochs) < 0 or sum(a.epochs) < 1 or a.batch < 2 or a.lr <= 0:
         p.error(
             "provide at least one training epoch, nonnegative stage budgets, positive learning rate and batch >= 2"
@@ -212,10 +196,13 @@ def main():
         charnet_sha256=digest(aux[-1]),
     )
     if a.stroke_specialist:
-        cfg.update(architecture=FORMAT, sdnet="frozen including BatchNorm",
+        cfg.update(architecture=FORMAT, stage_order=list(STAGES), lr_half_every=list(DECAY),
+                   adam_betas=[0.5, 0.999], sdnet="baseline registration objective; fixed CharNet",
                    prompts="partial BF priors; dense extra head also sees the complete GT and GEN",
-                   loss="category BCE + balanced dense extra BCE; mask BCE + 0.1 presence BCE (missing weight 8)",
-                   presence_threshold=0.5, extra_threshold=0.5, extra_min_pixels=5)
+                   loss="category BCE + balanced dense extra BCE; mask BCE on matched visible targets only; presence BCE on all known states",
+                   extract_loss_weights=dict(presence=PRESENCE_LOSS_WEIGHT, positive_mask=POSITIVE_MASK_LOSS_WEIGHT,
+                                             missing_class=MISSING_STATE_WEIGHT),
+                   presence_threshold=0.5, presence_gate="state head", extra_threshold=0.5, extra_min_pixels=5)
     train = rows(a.data / "train.jsonl")
     test = rows(a.data / "test.jsonl")
     if any(r["split"] != "train" for r in train) or any(r["split"] != "test" for r in test):
@@ -228,70 +215,22 @@ def main():
     cfg["monitor_pair_ids"] = [r["pair_id"] for r in monitor]
     cfg["train_pairs"] = len(train)
     cfg["test_pairs"] = len(test)
-    previous = [0, 0, 0]
-    parent_updates = 0
-    parent_optimizer = None
-    parent_stage = None
-    state = None
-    if independent:
-        previous = lineage["epochs"]
-        parent_updates = lineage["updates"]
-        inherited = STAGES.index(lineage["restored_adam_stage"])
-        state = torch.load(a.output / "last.pt", map_location="cpu")
-        boundary = sum(previous) + sum(a.epochs[:inherited]) - sum(previous[:inherited])
-        if a.epochs[inherited] > previous[inherited] and state["epoch"] <= boundary:
-            p.error("The inherited Adam state is still needed; supply the original --extend-from directory")
-        cfg["continuation"] = lineage
-        # These are provenance hashes for step zero. The current models will be
-        # restored strictly from last.pt. The frozen SDNet file still matches step zero.
-        for name in FILES[1:]:
-            cfg["sha256"][name] = saved["sha256"][name]
-    elif a.extend_from:
-        parent = json.loads((a.extend_from / "config.json").read_text())
-        finished = json.loads((a.extend_from / "progress.json").read_text())
-        previous = parent["epochs"]
-        if (parent.get("architecture") != FORMAT or finished["stage"] != "complete"
-                or finished["epoch"] != sum(previous) or sum(previous) >= sum(a.epochs)
-                or any(target < done for target, done in zip(a.epochs, previous))):
-            p.error("A completed specialist run and increasing cumulative stage budgets are required")
-        for key in ("train.jsonl", "test.jsonl", "sdnet_model.pth", "model_of_SDNet.py",
-                    "calliphase_io.py", "calliphase_model_io.py", "calliphase_specialist.py"):
-            if parent["sha256"][key] != cfg["sha256"][key]:
-                p.error(f"Parent data, frozen registration or model definition differs: {key}")
-        parent_file = a.extend_from / "last.pt"
-        parent_state = torch.load(parent_file, map_location="cpu")
-        if (parent_state["epoch"], parent_state["updates"]) != (finished["epoch"], finished["updates"]):
-            p.error("Parent checkpoint does not match its completion record")
-        parent_updates = parent_state["updates"]
-        parent_optimizer = parent_state["optimizer"]
-        del parent_state
-        parent_stage = STAGES.index(rows(a.extend_from / "epochs.jsonl")[-1]["stage"])
-        cfg["continuation"] = dict(run=str(a.extend_from.resolve()), epochs=previous, updates=parent_updates,
-                                   checkpoint_sha256=digest(parent_file), restored_adam_stage=STAGES[parent_stage])
-    remaining = [target - done for target, done in zip(a.epochs, previous)]
-    first_epoch = sum(previous)
     a.output.mkdir(parents=True, exist_ok=a.resume)
+    cfg_path = a.output / "config.json"
     weights = a.output / "weights"
     cache = a.output / "registration_cache"
     if a.resume:
-        # A running job can retain its original source identity and record the
-        # exact verified recovery executable separately when retiring its parent.
-        recovery_sha = saved.pop("resume_trainer_sha256", None)
-        if recovery_sha == cfg["sha256"]["train_calliphase.py"]:
-            saved["sha256"]["train_calliphase.py"] = recovery_sha
-        if saved != cfg:
+        if json.loads(cfg_path.read_text()) != cfg:
             raise ValueError("Cannot resume: training code, inputs or settings differ")
     else:
         weights.mkdir()
         cache.mkdir()
-        if a.extend_from and (a.extend_from / "registration_cache").is_dir():
-            shutil.copytree(a.extend_from / "registration_cache", cache, dirs_exist_ok=True)
         for path in files:
             shutil.copyfile(path, weights / path.name)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     if a.stroke_specialist:
         pipe = load_pipeline(a.upstream, a.weights, "cuda", initialize_heads=True)
-        if not a.resume and not a.extend_from:
+        if not a.resume:
             for stage in (1, 2):
                 save_atomic(pipe.checkpoint(stage, 0), weights / FILES[stage])
     else:
@@ -301,10 +240,10 @@ def main():
         from utils_loss_val import ContentLoss
 
         content = ContentLoss().eval().requires_grad_(False).cuda()
-    completed, updates = first_epoch, parent_updates
+    state = None
+    completed = updates = 0
     if a.resume:
-        if state is None:
-            state = torch.load(a.output / "last.pt", map_location="cpu")
+        state = torch.load(a.output / "last.pt", map_location="cpu")
         completed, updates = state["epoch"], state["updates"]
         for model, params in zip(pipe.models, state.pop("models")):
             model.load_state_dict(params)
@@ -316,17 +255,17 @@ def main():
         tmp.replace(status)
 
     with SummaryWriter(str(a.tb), flush_secs=5) as writer:
-        if not a.resume:
-            progress(stage="initial weights", epoch=first_epoch, updates=updates)
+        if not completed:
+            progress(stage="initial weights", epoch=0, updates=0)
             writer.add_text(
                 "protocol/monitor",
                 "BF/extra native Mask IoU; JT polygon area IoU at 448x448, including whitespace. 60 fixed synthetic pairs. Real GEN evaluated at the final epoch.",
-                first_epoch,
+                0,
             )
-            start_metrics = evaluate(pipe, a.data, monitor, writer, first_epoch, "synthetic_monitor", 60)
-            print(f"Initialized three networks; measured epoch {first_epoch}:", json.dumps(start_metrics), flush=True)
-        for stage, count in enumerate(remaining):
-            stage_start = first_epoch + sum(remaining[:stage])
+            start_metrics = evaluate(pipe, a.data, monitor, writer, 0, "synthetic_monitor", 60)
+            print("Initialized three networks; measured epoch 0:", json.dumps(start_metrics), flush=True)
+        for stage, count in enumerate(a.epochs):
+            stage_start = sum(a.epochs[:stage])
             if completed >= stage_start + count:
                 continue
             pipe.stage(stage)
@@ -337,12 +276,9 @@ def main():
             )
             if state and completed > stage_start:
                 optim.load_state_dict(state["optimizer"])
-            elif stage == parent_stage:
-                optim.load_state_dict(parent_optimizer)
             state = None
-            for step in range(max(1, completed - stage_start + 1), count + 1):
-                epoch = stage_start + step
-                local = previous[stage] + step
+            for local in range(max(1, completed - stage_start + 1), count + 1):
+                epoch = stage_start + local
                 lr = a.lr * (0.5 ** ((local - 1) // DECAY[stage]))
                 for group in optim.param_groups:
                     group["lr"] = lr
@@ -377,7 +313,7 @@ def main():
                             train_loss=current,
                         )
                         print(
-                            f"{STAGES[stage]} {local}/{a.epochs[stage]} | {pairs}/{len(order)} pairs | "
+                            f"{STAGES[stage]} {local}/{count} | {pairs}/{len(order)} pairs | "
                             f"updates={updates} loss={current:.6f}",
                             flush=True,
                         )

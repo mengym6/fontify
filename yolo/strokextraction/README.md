@@ -54,15 +54,17 @@ python calliphase_adapter/predict_calliphase.py --data calliphase_v9_pairs --ups
 
 ## 多笔、少笔特调
 
-`calliphase_stroke_specialist_30` 从第一版 RHSEDB 的 `weights/` 出发，冻结 SDNet，累计训练 SegNet 10 轮、ExtractNet 20 轮。前 5 轮小测（2＋3）已计入，之后补训 8＋17。每轮遍历 5,975 对。BF 的 `by_ref` 输出含 `presence_probability`，缺失时保留 `expected_polygon`。整字额外墨迹输出在 `extras`，局部缺损可用 `--local-missing` 反向查询。
+`calliphase_stroke_specialist_70` 使用第一版 RHSEDB 三份复现权重和 5,975 对混合训练数据。先训练 SDNet 40 轮，再固定配准模型，连续训练 SegNet 10 轮；最后固定前两网，连续训练 ExtractNet 20 轮。各阶段的 Adam、学习率衰减、固定监测样本与末轮分域评测沿用 CalliPhase 第 70 轮基线协议。
 
-现有数据与运行目录下，用 `predict_calliphase.py` 读取 `runs/calliphase_stroke_specialist_30/weights`。训练中断后，若已有本次 ExtractNet 阶段的完整断点，可用以下命令恢复。服务器使用的代码、上游及解释器路径见[任务手册](../../task_md/20261202_154759_多笔少笔双头特调.md#累计-30-轮后台续训)。
+SegNet 的整字分支预测额外墨迹。ExtractNet 用全部状态已知的 BF 查询训练存在性头，只有有对应且带可见真值的查询参与掩膜 BCE。掩膜 BCE 按参与的正例求均值，权重为 1；存在性 BCE 权重为 0.1，缺失类权重为 8。推理保留存在分数达到 0.5 的查询掩膜；缺失查询返回空观测和 GT 预期位置。输出接口和字段见上文，服务器路径见[任务手册](../../task_md/20261202_154759_多笔少笔双头特调.md)。
 
 ```bash
-python train_calliphase.py --stroke-specialist --resume --epochs 0 10 20 --upstream upstream \
-  --data calliphase_stroke_mix --output runs/calliphase_stroke_specialist_30 \
-  --tb runs/tensorboard/calliphase_stroke_specialist_30
+python train_calliphase.py --stroke-specialist --weights weights --epochs 40 10 20 --upstream upstream \
+  --data calliphase_stroke_mix --output runs/calliphase_stroke_specialist_70 \
+  --tb runs/tensorboard/calliphase_stroke_specialist_70
 ```
+
+中断后以上述相同参数加 `--resume` 恢复最近一个完整轮次。末轮权重目录为 `runs/calliphase_stroke_specialist_70/weights/`。
 
 ## 最终结果
 

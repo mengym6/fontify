@@ -12,6 +12,9 @@ from calliphase_model_io import PairPipeline
 
 FORMAT = "calliphase_presence_extra_v1"
 HEAD_NAMES = ("extra_head", "presence_head")
+PRESENCE_LOSS_WEIGHT = 0.1
+POSITIVE_MASK_LOSS_WEIGHT = 1.0
+MISSING_STATE_WEIGHT = 8.0
 
 
 def load_pipeline(upstream, weights, device, *, initialize_heads=False):
@@ -55,8 +58,10 @@ class SpecialistPipeline(PairPipeline):
         self.stage(-1)
 
     def checkpoint(self, stage, stage_epoch):
-        name = HEAD_NAMES[stage - 1]
         model = self.models[stage]
+        if stage == 0:
+            return {"net": model.state_dict(), "start_epoch": stage_epoch - 1}
+        name = HEAD_NAMES[stage - 1]
         original = {k: v for k, v in model.state_dict().items() if not k.startswith(name + ".")}
         return {"net": original, "start_epoch": stage_epoch - 1, "calliphase_format": FORMAT,
                 name: getattr(model, name).state_dict()}
@@ -122,18 +127,24 @@ class SpecialistPipeline(PairPipeline):
             missing = self.tensor([queries[k]["status"] == "missing" for k in ids])
             # Missing queries are rare. The target comes from the status label, even
             # when a matched instance has no usable mask or falls outside its crop.
-            state_loss = F.binary_cross_entropy_with_logits(-exists, missing, pos_weight=exists.new_tensor(8.0))
+            state_loss = F.binary_cross_entropy_with_logits(
+                -exists, missing, pos_weight=exists.new_tensor(MISSING_STATE_WEIGHT)
+            )
             mask_targets, mask_indices = [], []
             for j, k in enumerate(ids):
                 ref = s["bf_indices"][k]
-                if mask_valid[ref]:
+                if queries[k]["status"] == "matched" and mask_valid[ref]:
                     y0, y1, x0, x1 = cuts[k]
-                    target = self.tensor(masks[ref, y0:y1, x0:x1])[None, None]
+                    visible = masks[ref, y0:y1, x0:x1]
+                    if not visible.any():
+                        continue
+                    target = self.tensor(visible)[None, None]
                     mask_targets.append(F.interpolate(target, (SIZE, SIZE), mode="nearest"))
                     mask_indices.append(j)
-            loss = 0.1 * state_loss
+            loss = PRESENCE_LOSS_WEIGHT * state_loss
             if mask_targets:
-                loss = loss + F.binary_cross_entropy_with_logits(logits[mask_indices], torch.cat(mask_targets))
+                mask_loss = F.binary_cross_entropy_with_logits(logits[mask_indices], torch.cat(mask_targets))
+                loss = loss + POSITIVE_MASK_LOSS_WEIGHT * mask_loss
             yield loss, len(ids)
 
     @torch.no_grad()
