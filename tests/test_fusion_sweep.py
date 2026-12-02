@@ -125,9 +125,16 @@ def _numpy_encoder():
         def __mul__(self, o):
             return self.a * o
 
-    class Mask:  # 模拟 bool_masked_pos 的 unsqueeze/type_as/reshape
+    class Mask:  # Patch-mask tensor interface used by the encoder.
         def __init__(self, a):
             self.a = a
+            self.shape = a.shape
+
+        def __getitem__(self, index):
+            return Mask(self.a[index])
+
+        def numel(self):
+            return self.a.size
 
         def unsqueeze(self, d):
             return Mask(np.expand_dims(self.a, d))
@@ -141,7 +148,7 @@ def _numpy_encoder():
     rng = np.random.default_rng(0)
     ws = [rng.standard_normal((3, 3)).astype(np.float32) for _ in range(12)]
     m = types.SimpleNamespace(
-        patch_embed=lambda im: Emb(im.transpose(0, 2, 3, 1)), depth=12,
+        patch_embed=lambda im: Emb(im[:, :, ::2, ::2].transpose(0, 2, 3, 1)), depth=12,
         blocks=[(lambda w: (lambda x: np.tanh(x @ w)))(w) for w in ws], norm=lambda x: x,
         mask_token=types.SimpleNamespace(
             expand=lambda b, h, w, _: np.full((b, h, w, 3), 0.1, np.float32)),
@@ -152,12 +159,17 @@ def _numpy_encoder():
     bm = np.zeros((2, 32), bool)
     bm[:, 16:] = True
 
+    # A real patch grid is smaller than its image. Keep the same oracle
+    # embeddings and make the input pixels explicit for pixel/patch dispatch.
+    source_pixels = imgs.repeat(2, axis=2).repeat(2, axis=3)
+    target_pixels = tgts.repeat(2, axis=2).repeat(2, axis=3)
+
     def run(lam=None):
         if lam is None:
             m.__dict__.pop("fusion_lambda", None)
         else:
             m.fusion_lambda = lam
-        return ns["forward_encoder"](m, imgs, tgts, Mask(bm))
+        return ns["forward_encoder"](m, source_pixels, target_pixels, Mask(bm))
 
     def reference(lam):
         """按改动前的数据流手写：block idx 2 之后融合，λ=0.5 用原式。"""

@@ -123,6 +123,8 @@ def get_args_parser():
                         help='启用双视图 run B；默认沿用原模型和数据路径')
     parser.add_argument('--dual_pixel_mask', action='store_true',
                         help='BF polygon pixels union background; pixel reconstruction')
+    parser.add_argument('--stroke-region-weights', '--stroke_region_weights', default=None,
+                        help='Frozen CalliPhase teacher weights for regional Run B supervision')
     parser.add_argument('--dual_target_cache', default=None,
                         help='448 JT 实例/text 层缓存目录')
     parser.add_argument('--dual_calibration_json', default=None,
@@ -402,10 +404,14 @@ def main(args, ds_init):
     cudnn.benchmark = True
 
     # define the model
+    if args.stroke_region_weights and not args.dual_view:
+        raise ValueError("--stroke-region-weights requires --dual_view")
     if args.dual_view:
         from tools.dual_view_protocol import validate_training_inputs
         validate_training_inputs(args)
         model = models_train.__dict__[args.model](dual_view=True)
+        if args.stroke_region_weights:
+            model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
         calibration = json.loads(Path(args.dual_calibration_json).read_text())
         coefficients = calibration['coef']
         args.dual_lambda_full = calibration['lambda_full']
@@ -525,6 +531,7 @@ def main(args, ds_init):
     if args.dual_view:
         from data.dual_dataset import DualDataset
         dual_kwargs = dict(
+            stroke_references=bool(args.stroke_region_weights),
             target_cache_dir=args.dual_target_cache,
             masked_position_generator=masked_position_generator,
             image_size=args.input_size[1], patch_size=patch_size,

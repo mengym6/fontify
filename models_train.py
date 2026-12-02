@@ -637,6 +637,10 @@ class Fontify(nn.Module):
         x = self.decoder_pred(x) # Bx3xHxW
         return x
 
+    def enable_stroke_regions(self, weights, data_root):
+        from stroke_extraction.regions import FrozenStrokeRegions
+        self.stroke_regions = FrozenStrokeRegions(weights, data_root)
+
     def forward_loss(self, imgs, pred, tgts, mask, valid, epoch=0, no_gan=False,
                      voro=None, valid_parts=None, is_jt=None):
         """
@@ -673,14 +677,8 @@ class Fontify(nn.Module):
         mask = mask * valid
 
         target = tgts
-        if self.loss_func == "l1l2":
-            loss = ((pred - target).abs() + (pred - target) ** 2.) * 0.5
-        elif self.loss_func == "l1":
-            loss = (pred - target).abs()
-        elif self.loss_func == "l2":
-            loss = (pred - target) ** 2.
-        elif self.loss_func == "smoothl1":
-            loss = F.smooth_l1_loss(pred, target, reduction="none", beta=0.01)
+        from util.pen_loss import pixel_error
+        loss = pixel_error(self.loss_func, pred, target)
 
         if jieti_on:
             # 按样本加权：JT 样本原 loss 乘 α_jt，BF 保持 1。分母沿用原 mask.sum()，
@@ -881,10 +879,12 @@ class Fontify(nn.Module):
         """Two shared forwards and four losses with static parameter routing."""
         if not no_gan:
             raise ValueError("Run B requires no_gan=True")
-        required = {
-            "has_jt", "instance_occupancy", "instance_valid",
-            "instance_classes", "voro", "valid_parts",
-        }
+        region_teacher = getattr(self, "stroke_regions", None)
+        required = {"has_jt", "instance_occupancy", "instance_valid", "instance_classes"}
+        if region_teacher is None:
+            required.update(("voro", "valid_parts"))
+        else:
+            required.add("stroke_reference")
         if dual_targets is None or required.difference(dual_targets):
             raise ValueError("Dual-view forward requires all instance targets")
         has_jt = dual_targets["has_jt"].to(
@@ -902,18 +902,32 @@ class Fontify(nn.Module):
         # The legacy loss changes its valid argument in place for ignored
         # samples. Independent copies keep both views' loss masks consistent.
         pen_valid, full_valid = valid.clone(), valid.clone()
-        pen = self.forward_loss(
-            imgs, pen_prediction, tgts, mask, pen_valid,
-            epoch=epoch, no_gan=True,
-        )
-        full = self.forward_loss(
-            imgs, full_prediction, tgts, full_mask, full_valid,
-            epoch=epoch, no_gan=True,
-        )
-        jieti, jparts, shield = self.dual_jieti_loss(
-            full_prediction, tgts, dual_targets["voro"],
-            dual_targets["valid_parts"], has_jt,
-        )
+        if region_teacher is not None:
+            from util.pen_loss import pixel_domain, region_pen_loss
+            pen_support = pixel_domain(mask, tgts, self.patch_size)
+            pen = region_pen_loss(self, pen_prediction, tgts, pen_support, pen_valid, epoch)
+            domains = region_teacher(full_prediction, tgts, dual_targets)
+            full_support = torch.zeros_like(pen_support)
+            full_support[:, :, -domains.bf.shape[-2]:] = domains.bf
+            full = region_pen_loss(self, full_prediction, tgts, full_support, full_valid, epoch)
+            jieti, jparts, shield = self.dual_jieti_loss(
+                full_prediction, tgts, None,
+                dual_targets["instance_valid"] & domains.matched, has_jt,
+                region_masks=(domains.gen_parts, domains.gt_parts),
+            )
+        else:
+            pen = self.forward_loss(
+                imgs, pen_prediction, tgts, mask, pen_valid,
+                epoch=epoch, no_gan=True,
+            )
+            full = self.forward_loss(
+                imgs, full_prediction, tgts, full_mask, full_valid,
+                epoch=epoch, no_gan=True,
+            )
+            jieti, jparts, shield = self.dual_jieti_loss(
+                full_prediction, tgts, dual_targets["voro"],
+                dual_targets["valid_parts"], has_jt,
+            )
         head_loss, head_parts = self.dual_head_loss(
             head, dual_targets["instance_occupancy"],
             dual_targets["instance_valid"], dual_targets["instance_classes"],

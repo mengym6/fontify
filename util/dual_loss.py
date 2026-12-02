@@ -112,30 +112,57 @@ class DualJietiLoss(JietiLoss):
     definitions; only the spatial domain and reduction contract differ.
     """
 
-    def forward(self, prediction, target, voro, valid, has_jt):
+    def forward(self, prediction, target, voro, valid, has_jt, *, region_masks=None):
         batch, _, height, _ = prediction.shape
         if height != 2 * prediction.shape[-1]:
             raise ValueError("J requires the vertical two-character canvas")
-        if voro.shape != (batch, self.pool, self.pool):
+        if region_masks is None and (voro is None or voro.shape != (batch, self.pool, self.pool)):
             raise ValueError("Dual J partition must have shape (B, pool, pool)")
         if valid.shape != (batch, self.k_max):
             raise ValueError("Dual J valid parts must have shape (B, 4)")
+        selected = None
+        original_batch = batch
+        if region_masks is not None:
+            # Unannotated glyphs and glyphs without a matched, valid component
+            # do not enter J feature or geometry computations.
+            valid = valid.to(prediction.device, torch.bool)
+            has_jt = has_jt.to(prediction.device, torch.bool)
+            selected = (has_jt & valid.any(1)).nonzero(as_tuple=True)[0]
+            empty = prediction[:, 0, height // 2, 0].float() * 0
+            if not selected.numel():
+                zero = empty.mean()
+                return zero, dict(centroid=zero, logsigma=zero, shape=zero, per_sample=empty), zero.detach()
+            if selected.numel() != batch:
+                prediction, target = prediction[selected], target[selected]
+                valid, has_jt = valid[selected], has_jt[selected]
+                region_masks = tuple(part[selected] for part in region_masks)
+                batch = selected.numel()
         pred = prediction[:, :, height // 2:].float()
         tgt = target[:, :, height // 2:].float()
-        a_pred = F.adaptive_avg_pool2d(
-            self._soft_fg(pred).unsqueeze(1), (self.pool, self.pool)
-        ).squeeze(1)
-        a_gt = F.adaptive_avg_pool2d(
-            self._soft_fg(tgt).unsqueeze(1), (self.pool, self.pool)
-        ).squeeze(1)
-        voro = voro.to(device=prediction.device, dtype=torch.long)
+        pred_ink = self._soft_fg(pred).unsqueeze(1)
+        gt_ink = self._soft_fg(tgt).unsqueeze(1)
+        size = (self.pool, self.pool)
         valid = valid.to(device=prediction.device, dtype=torch.bool)
         active = has_jt.to(device=prediction.device, dtype=torch.bool)
-        part = torch.stack([
-            (voro == index + 1).float() for index in range(self.k_max)
-        ], 1)
-        mp, cxp, cyp, sxp, syp = self._part_stats(a_pred, part)
-        mg, cxg, cyg, sxg, syg = self._part_stats(a_gt, part)
+        if region_masks is None:
+            voro = voro.to(device=prediction.device, dtype=torch.long)
+            part = torch.stack([(voro == i + 1).float() for i in range(self.k_max)], 1)
+            pred_mass = F.adaptive_avg_pool2d(pred_ink, size) * part
+            gt_pooled = F.adaptive_avg_pool2d(gt_ink, size)
+            gt_mass = gt_pooled * part
+            character_ink = gt_pooled[:, 0] * (voro > 0)
+        else:
+            pred_part, gt_part = region_masks
+            expected = (batch, self.k_max, *pred.shape[-2:])
+            if pred_part.shape != expected or gt_part.shape != expected:
+                raise ValueError("Expected paired native-resolution [B,K,H,W] JT masks")
+            # Form each instance's ink on its own original canvas before pooling.
+            pred_mass = F.adaptive_avg_pool2d(pred_ink * pred_part, size)
+            gt_mass = F.adaptive_avg_pool2d(gt_ink * gt_part, size)
+            char = gt_ink * gt_part.amax(dim=1, keepdim=True)
+            character_ink = F.adaptive_avg_pool2d(char, size)[:, 0]
+        mp, cxp, cyp, sxp, syp = self._mass_stats(pred_mass)
+        mg, cxg, cyg, sxg, syg = self._mass_stats(gt_mass)
         base_valid = valid & (mg > self.eps) & active[:, None]
         pred_ok = mp >= self.pred_mass_ratio * mg
         shield_count = (base_valid & ~pred_ok).float().sum()
@@ -157,15 +184,14 @@ class DualJietiLoss(JietiLoss):
         dy = ((cyp - center_py[:, None])
               - (cyg - center_gy[:, None]))
         distance = torch.sqrt(dx.square() + dy.square() + self.eps)
-        character = (voro > 0).float()
         xcoord = self.coord.view(1, 1, self.pool)
         ycoord = self.coord.view(1, self.pool, 1)
-        char_mass = (a_gt * character).sum((-1, -2))
-        gcx = (a_gt * character * xcoord).sum((-1, -2))
+        char_mass = (character_ink).sum((-1, -2))
+        gcx = (character_ink * xcoord).sum((-1, -2))
         gcx = gcx / (char_mass + self.eps)
-        gcy = (a_gt * character * ycoord).sum((-1, -2))
+        gcy = (character_ink * ycoord).sum((-1, -2))
         gcy = gcy / (char_mass + self.eps)
-        variance = (a_gt * character
+        variance = (character_ink
                     * ((xcoord - gcx[:, None, None]).square()
                        + (ycoord - gcy[:, None, None]).square()))
         variance = variance.sum((-1, -2)) / (char_mass + self.eps)
@@ -174,12 +200,12 @@ class DualJietiLoss(JietiLoss):
         per_centroid = per_centroid.sum(-1) / count
         per_centroid = per_centroid * (pv.sum(-1) >= 2).float()
 
-        desc_pred = self._descriptor(
-            a_pred, part, cxp.detach(), cyp.detach(),
+        desc_pred = self._mass_descriptor(
+            pred_mass, cxp.detach(), cyp.detach(),
             sxp.detach(), syp.detach(),
         )
-        desc_gt = self._descriptor(
-            a_gt, part, cxg.detach(), cyg.detach(),
+        desc_gt = self._mass_descriptor(
+            gt_mass, cxg.detach(), cyg.detach(),
             sxg.detach(), syg.detach(),
         )
         shape = (desc_pred - desc_gt).abs().sum((-1, -2))
@@ -192,6 +218,10 @@ class DualJietiLoss(JietiLoss):
                            + self.w_logsigma * per_logsigma
                            + self.w_shape * per_shape),
         }
+        if selected is not None and batch != original_batch:
+            for key in ("centroid", "logsigma", "shape"):
+                parts[key] = parts[key] * (batch / original_batch)
+            parts["per_sample"] = empty.index_copy(0, selected, parts["per_sample"])
         loss = parts["per_sample"].mean()
         return loss, parts, shield_count
 

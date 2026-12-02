@@ -1,0 +1,199 @@
+"""Extract domains on the augmented lower glyph. Only the teacher sees detached pixels."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+from data.dual_dataset import MEAN, STD
+from util.calli_labels import BF_CLASSES, JT_CLASSES, normalize_category
+from util.dual_targets import InstanceRenderer, render_segmentation
+from .pair import SIZE, STROKE_IDS, PairPipeline, polygon_mask
+
+
+@dataclass
+class Domains:
+    bf: torch.Tensor
+    gen_parts: torch.Tensor
+    gt_parts: torch.Tensor
+    matched: torch.Tensor
+
+
+def _boundary(segmentation, height, width):
+    """Native floating COCO vertices. Join disjoint rings by retraced bridges."""
+    if isinstance(segmentation, dict):
+        mask = render_segmentation(segmentation, height, width)
+        rings, _ = cv2.findContours(
+            mask.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE
+        )
+        rings = [
+            ring[:, 0].astype(np.float64) + 0.5 for ring in rings if len(ring) >= 3
+        ]
+        rings.sort(
+            key=lambda ring: abs(cv2.contourArea(ring.astype(np.float32))), reverse=True
+        )
+    else:
+        paths = segmentation
+        if paths and isinstance(paths[0], (int, float)):
+            paths = [paths]
+        rings = [np.asarray(path, dtype=np.float64).reshape(-1, 2) for path in paths]
+    if not rings or any(len(ring) < 3 for ring in rings):
+        raise ValueError("Empty or malformed Calli region boundary")
+    outline = rings[0]
+    for ring in rings[1:]:
+        distance = ((outline[:, None] - ring[None]) ** 2).sum(2)
+        i, j = np.unravel_index(distance.argmin(), distance.shape)
+        outline = np.concatenate(
+            (outline[: i + 1], ring[j:], ring[: j + 1], outline[i:])
+        )
+    return outline
+
+
+def _augmented_polygon(annotation, info, geometry, crop, side):
+    h, w = info["height"], info["width"]
+    points = _boundary(annotation["segmentation"], h, w)
+    if geometry == "pad_square":
+        n = max(w, h)
+        points = (points + [(n - w) // 2, (n - h) // 2]) * (side / n)
+    elif geometry == "direct_resize":
+        points = points * [side / w, side / h]
+    else:
+        raise ValueError(f"Unknown Calli geometry {geometry}")
+    top, left, height, width = crop
+    return ((points - [left, top]) * [side / width, side / height]).tolist()
+
+
+def _ink(image):
+    # Undo the normalization of the live Fontify tensor before taking grayscale.
+    rgb = image.detach().float()
+    rgb = (
+        rgb * rgb.new_tensor(STD)[:, None, None] + rgb.new_tensor(MEAN)[:, None, None]
+    ).clamp(0, 1)
+    gray = (rgb * rgb.new_tensor((0.299, 0.587, 0.114))[:, None, None]).sum(0)
+    return np.ascontiguousarray((1 - gray).cpu().numpy())
+
+
+class FrozenStrokeRegions:
+    """Separate per-rank inference object, excluded from Fontify optimizer and checkpoints."""
+
+    def __init__(self, weights, data_root):
+        self.weights = Path(weights)
+        self.annotations = InstanceRenderer(data_root)
+        self.pipeline = None
+
+    def _references(self, meta, index, side):
+        crop = meta["crop"][index].tolist()
+        geometry = meta["geometry"][index]
+        slots = {
+            int(key): i
+            for i, key in enumerate(meta["jt_ids"][index].tolist())
+            if key >= 0
+        }
+        refs = []
+        for level in ("BF", "JT"):
+            source = meta[level + "_annotation"][index]
+            if not source:
+                continue
+            images, by_image, categories = self.annotations._index(source)
+            info = images[Path(meta[level + "_image"][index]).name]
+            for ann in sorted(by_image.get(info["id"], []), key=lambda a: a["id"]):
+                key = ann["id"]
+                name = normalize_category(categories[ann["category_id"]])
+                if name == "text" or (level == "JT" and key not in slots):
+                    continue
+                ref = {
+                    "id": f"{level}:{key}",
+                    "level": level,
+                    "polygon": _augmented_polygon(ann, info, geometry, crop, side),
+                }
+                if level == "BF":
+                    stroke, phase = name.split("-")
+                    ref.update(
+                        stroke_type=stroke, phase=phase, class_id=BF_CLASSES.index(name)
+                    )
+                else:
+                    ref.update(slot=slots[key], class_id=JT_CLASSES.index(name))
+                refs.append(ref)
+        return refs
+
+    @torch.no_grad()
+    def __call__(self, prediction, target, labels):
+        device = prediction.device
+        if self.pipeline is None or self.pipeline.device != device:
+            # Loading the frozen nets must not advance the generator's dropout RNG.
+            with torch.random.fork_rng(devices=[]):
+                self.pipeline = PairPipeline(self.weights, device)
+        batch, _, height, side = prediction.shape
+        if height != 2 * side or side != 448:
+            raise ValueError("StrokeExtraction requires the 896 x 448 Run B canvas")
+        meta = labels["stroke_reference"]
+        k = labels["instance_valid"].shape[1]
+        bf = np.zeros((batch, 1, side, side), dtype=bool)
+        gen_parts = np.zeros((batch, k, side, side), dtype=np.uint8)
+        gt_parts = np.zeros_like(gen_parts)
+        matched = np.zeros((batch, k), dtype=bool)
+        with torch.autocast(device_type=device.type, enabled=False):
+            for i in range(batch):
+                refs = self._references(meta, i, side)
+                original = _ink(target[i, :, side:])
+                generated = _ink(prediction[i, :, side:])
+                gt = cv2.resize(original, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+                gen = cv2.resize(generated, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+                wh = (side, side)
+                regions = np.array(
+                    [polygon_mask([r["polygon"]], wh) for r in refs], dtype=np.uint8
+                ).reshape(-1, SIZE, SIZE)
+                anchors = regions & (gt > 0.5)
+                indices = [
+                    j
+                    for j, r in enumerate(refs)
+                    if r["level"] == "BF" and anchors[j].any()
+                ]
+                sample = dict(
+                    gt=gt,
+                    gen=gen,
+                    refs=refs,
+                    wh=wh,
+                    regions=regions,
+                    anchors=anchors,
+                    bf_indices=np.asarray(indices, dtype=np.int64),
+                    bf_types=np.asarray(
+                        [STROKE_IDS[refs[j]["stroke_type"]] for j in indices],
+                        dtype=np.int64,
+                    ),
+                )
+                result = self.pipeline.predict(sample)
+                by_id = {item["gt_region_id"]: item for item in result["by_ref"]}
+                gen_ink = np.zeros((SIZE, SIZE), dtype=bool)
+                for r in refs:
+                    item = by_id[r["id"]]
+                    expected = polygon_mask([r["polygon"]], wh, wh)
+                    if r["level"] == "BF":
+                        bf[i, 0] |= expected.astype(bool) & (original > 0.5)
+                        if item["status"] == "matched":
+                            gen_ink |= item["target_mask"]
+                    else:
+                        slot = r["slot"]
+                        gt_parts[i, slot] = expected
+                        if item["status"] == "matched":
+                            matched[i, slot] = True
+                            gen_parts[i, slot] = polygon_mask(
+                                item["target_polygons"], wh, wh
+                            )
+                for item in result["extras"]:
+                    gen_ink |= item["target_mask"]
+                # Reverse-query missing fragments are on the GT canvas (same pixel frame).
+                for item in self.pipeline.missing_segments(sample):
+                    gen_ink |= item["target_mask"]
+                bf[i, 0] |= cv2.resize(
+                    gen_ink.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST
+                ).astype(bool)
+
+        return Domains(
+            torch.from_numpy(bf).to(device),
+            torch.from_numpy(gen_parts).to(device, torch.bool),
+            torch.from_numpy(gt_parts).to(device, torch.bool),
+            torch.from_numpy(matched).to(device),
+        )

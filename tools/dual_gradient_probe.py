@@ -288,8 +288,13 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--stroke-region-weights")
+    parser.add_argument("--dual-pixel-mask", action="store_true")
     args = parser.parse_args()
+    from tools.dual_view_protocol import region_protocol
     weights = validate_calibration(args.calibration)
+    if weights.get("stroke_regions") != region_protocol(args):
+        raise ValueError("The probe must use the calibrated StrokeExtraction objective")
     samples = check_samples(args.samples, args)
     if sha256_file(args.samples) != weights["sample_manifest_sha256"]:
         raise ValueError(
@@ -326,6 +331,8 @@ def main():
             "ep2 fusion projection is zero: diagnose the graph "
             "before interpreting probes"
         )
+    if args.stroke_region_weights:
+        model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
     apply_weights(model, weights)
     epoch = 0 if args.point == "warm_end" else int(args.point[2:])
     records = measure_batches(

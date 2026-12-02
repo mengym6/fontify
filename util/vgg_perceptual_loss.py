@@ -41,6 +41,13 @@ class VGG19Feats(torch.nn.Module):
         return out
 
 
+def region_gram(x, mask):
+    weights = torch.nn.functional.adaptive_avg_pool2d(mask.float(), x.shape[-2:]).flatten(2)
+    flat = x.flatten(2)
+    mass = weights.sum(2, keepdim=True).clamp_min(torch.finfo(x.dtype).eps)
+    return (flat * weights).bmm(flat.transpose(1, 2)) / (x.size(1) * mass)
+
+
 def gram(x):
     bs, ch, h, w = x.size()
     f = x.view(bs, ch, w*h)
@@ -62,13 +69,19 @@ class VGGPerceptualLoss(torch.nn.Module):
         # 转向浅层边缘/细节(更服务笔锋), 裸值也降到可与 l1l2 同量级标定
         self.weights = [1.0/2.6, 1.0/4.8, 1.0/3.7, 1.0/5.6, 1.0*1/1.5]
 
-    def forward(self, input_img, target_img, return_components=False, per_sample=False):
+    def forward(self, input_img, target_img, return_components=False, per_sample=False, region_mask=None):
         if input_img.shape[1] != 3:
             input_img = input_img.repeat(1, 3, 1, 1)
         if target_img.shape[1] != 3:
             target_img = target_img.repeat(1, 3, 1, 1)
 
         x_vgg, y_vgg = self.vgg(input_img), self.vgg(target_img)
+        if region_mask is not None:
+            # Compute features in true image context; count only local feature support.
+            style = x_vgg[0].new_zeros(x_vgg[0].shape[0])
+            for xf, yf in zip(x_vgg, y_vgg):
+                style += (region_gram(xf, region_mask) - region_gram(yf, region_mask)).abs().mean((1, 2))
+            return style if per_sample else style.mean()
         if per_sample:
             # 逐样本 Gram style：对每个样本在 (ch,ch) 上求 L1，再累加 5 层。
             # 仅供结体 loss 的按样本加权修正项使用；标量路径不受影响。

@@ -149,6 +149,8 @@ def validate_calibration(value, expected_hashes=None):
         raise ValueError("initial Run B calibration must use edge weight 0")
     if result.get("norm_rule") != "ratio_of_mean_batch_norms":
         raise ValueError("norms must be composed per batch before averaging")
+    if expected_hashes is not None and result.get("stroke_regions") != expected_hashes.get("stroke_regions"):
+        raise ValueError("stale or mismatched calibration: stroke_regions")
     for name, digest in (expected_hashes or {}).items():
         if result.get(name) != digest:
             raise ValueError(f"stale or mismatched calibration: {name}")
@@ -332,6 +334,8 @@ def build_dataset(args):
         mask_coverage_threshold=0.1,
         jieti_pool=224,
         jieti_valid_ink=200,
+        stroke_references=bool(getattr(args, "stroke_region_weights", None)),
+        **({"pixel_masking": True} if getattr(args, "dual_pixel_mask", False) else {}),
     )
 
 
@@ -738,8 +742,24 @@ def warmup(args):
         )
 
 
-def current_hashes(args):
+def region_protocol(args):
+    weights = getattr(args, "stroke_region_weights", None)
+    if not weights:
+        return None
+    directory = Path(weights)
     return {
+        "definition": "calliphase-paired-regions-v1",
+        "teacher_sha256": hash_files(directory / name for name in (
+            "sdnet_model.pth", "model.pth", "model_extract.pth",
+        )),
+        "pixel_masking": bool(getattr(args, "dual_pixel_mask", False)),
+    }
+
+
+def current_hashes(args):
+    region = region_protocol(args)
+    return {
+        **({"stroke_regions": region} if region else {}),
         "train_manifest_sha256": hash_files(args.json_path),
         "target_cache_sha256": cache_hash(args.target_cache),
         "sample_manifest_sha256": sha256_file(args.samples),
@@ -815,6 +835,8 @@ def calibrate(args):
     model, checkpoint = load_dual_model(
         args.checkpoint, args.device, args.seed
     )
+    if getattr(args, "stroke_region_weights", None):
+        model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
     warm = checkpoint.get("dual_warmup", {})
     if (
         warm.get("status") != "validated"
@@ -1048,6 +1070,8 @@ def validate_training_inputs(args):
         samples=args.dual_sample_manifest,
         checkpoint=args.finetune,
         parent_checkpoint=args.dual_parent_checkpoint,
+        stroke_region_weights=getattr(args, "stroke_region_weights", None),
+        dual_pixel_mask=getattr(args, "dual_pixel_mask", False),
         fixed_pair_path=args.fixed_pair_path,
         eval_coef=args.dual_eval_calibration_json,
         s_baseline=args.s_baseline_path,
@@ -1081,6 +1105,9 @@ def main():
         sub.add_argument("--json-path", nargs="+", required=True)
         sub.add_argument("--target-cache", required=True)
         sub.add_argument("--seed", type=int, default=0)
+        if command in ("calibrate", "preflight"):
+            sub.add_argument("--stroke-region-weights")
+            sub.add_argument("--dual-pixel-mask", action="store_true")
         if command == "samples":
             sub.add_argument("--targets", type=int, default=96)
             sub.add_argument("--diagnostic-targets", type=int, default=32)

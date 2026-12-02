@@ -76,6 +76,9 @@ class JietiLoss(nn.Module):
         cx,cy,sx,sy: (M,K) 该部件质心/标准差（调用方已 detach）。
         返回 (M,K,bins,bins)，每部件在 bins² 上和为 1。
         """
+        return self._mass_descriptor(a.unsqueeze(1) * part, cx, cy, sx, sy)
+
+    def _mass_descriptor(self, mass, cx, cy, sx, sy):
         R = self.pool
         bins = self.shape_bins
         rng = self.shape_range
@@ -87,7 +90,6 @@ class JietiLoss(nn.Module):
               + rng) / (2.0 * rng) * bins  # (M,K,R)  高度方向
         wx = self._tri(bx)  # (M,K,R,bins)
         wy = self._tri(by)  # (M,K,R,bins)
-        mass = a.unsqueeze(1) * part  # (M,K,R,R)  [y,x]
         # hist[by,bx] = Σ_y Σ_x mass[y,x]·wy[y,by]·wx[x,bx]
         tmp = torch.einsum("mkyx,mkxb->mkyb", mass, wx)  # (M,K,R,bins_x)
         hist = torch.einsum("mkyb,mkyc->mkcb", tmp, wy)  # (M,K,bins_y,bins_x)
@@ -100,10 +102,12 @@ class JietiLoss(nn.Module):
         a: (M,R,R)；part: (M,K,R,R)。
         返回 m,(cx,cy),(sx,sy)，形状均 (M,K)。
         """
+        return self._mass_stats(a.unsqueeze(1) * part)
+
+    def _mass_stats(self, am):
         R = self.pool
         X = self.coord.view(1, 1, 1, R)  # 宽度索引 (列)
         Y = self.coord.view(1, 1, R, 1)  # 高度索引 (行)
-        am = a.unsqueeze(1) * part  # (M,K,R,R)
         m = am.sum((2, 3))  # (M,K)
         cx = (am * X).sum((2, 3)) / (m + self.eps)
         cy = (am * Y).sum((2, 3)) / (m + self.eps)

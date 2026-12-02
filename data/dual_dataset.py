@@ -80,8 +80,10 @@ class DualDataset(Dataset):
         crop_scale=(0.9999, 1.0),
         crop_ratio=(0.75, 4.0 / 3.0),
         verify_sources=True,
+        stroke_references=False,
         pixel_masking=False,
     ):
+        self.stroke_references = stroke_references
         self.root = Path(root)
         self.target_cache_dir = Path(target_cache_dir)
         self.masked_position_generator = masked_position_generator
@@ -361,6 +363,18 @@ class DualDataset(Dataset):
                 "geometry_seed": -1 if augmentation_seed is None else augmentation_seed,
                 "geometry_crop": torch.tensor(crop, dtype=torch.long),
             }
+            if self.stroke_references:
+                # The validation lower glyph can be a different record from the query.
+                jt_ids = self._cache_index[bottom["target_path"]]["annotation_ids"] if bottom["has_jt"] else []
+                sample["stroke_reference"] = {
+                    "BF_image": bottom["target_path"],
+                    "BF_annotation": bottom["annotation_path"] if bottom["has_bf"] else "",
+                    "JT_image": bottom.get("jt_target_path", ""),
+                    "JT_annotation": bottom.get("jt_annotation_path", ""),
+                    "jt_ids": torch.tensor(jt_ids + [-1] * (4 - len(jt_ids)), dtype=torch.long),
+                    "geometry": self.native_geometry,
+                    "crop": sample["geometry_crop"],
+                }
             sample.update(
                 {name: torch.from_numpy(value) for name, value in lower[3].items()}
             )

@@ -15,14 +15,24 @@ PARENT_CHECKPOINT=${PARENT_CHECKPOINT:-models/vit_base_font/checkpoint-14.pth}
 DUAL_ROOT=${DUAL_ROOT:-models/dual_view}
 WARM_CHECKPOINT=${WARM_CHECKPOINT:-$DUAL_ROOT/head-warmup.pth}
 FIXED_SAMPLES=${FIXED_SAMPLES:-$DUAL_ROOT/probe_samples.json}
-TRAIN_CALIBRATION=${TRAIN_CALIBRATION:-$DUAL_ROOT/train_coef.json}
+PREFLIGHT_MODE=(preflight)
+TRAIN_MODE=(--dual_view)
+REGION_CALIBRATION_SUFFIX=""
+if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then
+    PREFLIGHT_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
+    TRAIN_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
+    REGION_CALIBRATION_SUFFIX="_stroke_regions"
+fi
+TRAIN_CALIBRATION=${TRAIN_CALIBRATION:-$DUAL_ROOT/train_coef${REGION_CALIBRATION_SUFFIX}.json}
 EVAL_CALIBRATION=${EVAL_CALIBRATION:-$DUAL_ROOT/eval_coef.json}
 S_BASELINE=${S_BASELINE:-$DUAL_ROOT/s_baseline_dual.json}
 BLIND_MANIFEST=${BLIND_MANIFEST:-$DUAL_ROOT/blind_manifest.json}
-OUTPUT_DIR=${OUTPUT_DIR:-models/finetune_dual_view_runb}
-PIXEL_ARGS=()
+OUTPUT_DIR=${OUTPUT_DIR:-models/finetune_dual_view_runb$REGION_CALIBRATION_SUFFIX}
 if [[ "${DUAL_PIXEL_MASK:-0}" == 1 ]]; then
-    PIXEL_ARGS+=(--dual_pixel_mask)
+    TRAIN_MODE+=(--dual_pixel_mask)
+    if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then
+        PREFLIGHT_MODE+=(--dual-pixel-mask)
+    fi
 fi
 
 if ! [[ "$NPROC" =~ ^[1-9][0-9]*$ && "$BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
@@ -53,7 +63,7 @@ if [[ -e "$OUTPUT_DIR" ]]; then
     exit 2
 fi
 
-"$PYTHON" tools/dual_view_protocol.py preflight \
+"$PYTHON" tools/dual_view_protocol.py "${PREFLIGHT_MODE[@]}" \
     --data-path "$DATA_PATH" --json-path "$TRAIN_MANIFEST" \
     --target-cache "$TARGET_CACHE" --samples "$FIXED_SAMPLES" \
     --checkpoint "$WARM_CHECKPOINT" --parent-checkpoint "$PARENT_CHECKPOINT" \
@@ -95,7 +105,7 @@ PY
 
 "$PYTHON" -m torch.distributed.run --nproc_per_node="$NPROC" \
     --master_port="$MASTER_PORT" main_train.py \
-    --dual_view "${PIXEL_ARGS[@]}" --dual_target_cache "$TARGET_CACHE" \
+    "${TRAIN_MODE[@]}" --dual_target_cache "$TARGET_CACHE" \
     --dual_calibration_json "$TRAIN_CALIBRATION" \
     --dual_eval_calibration_json "$EVAL_CALIBRATION" \
     --dual_parent_checkpoint "$PARENT_CHECKPOINT" \
