@@ -89,6 +89,8 @@ def main():
     parser.add_argument('--run-name', default='RunB_StrokeExtraction')
     parser.add_argument('--preview-dir', type=Path,
                         help='Optional archived run shown until the first live event')
+    parser.add_argument('--stroke-preview-root', type=Path, help='RGB experiment root for the four-section validation card')
+    parser.add_argument('--preview-font', type=Path, help='Font with Chinese character coverage')
     parser.add_argument('--port', type=int, default=6007)
     args = parser.parse_args()
     name, directory = args.run_name, args.run_dir.resolve()
@@ -108,7 +110,14 @@ def main():
         if showing_preview:
             threading.Thread(target=switch_when_live, args=(live_directory, view),
                              daemon=True).start()
-        app = program.TensorBoard(assets_zip_provider=dashboard_assets())
+        server_class = None
+        if args.stroke_preview_root and not showing_preview:
+            if not args.preview_font or not args.preview_font.is_file():
+                parser.error('--stroke-preview-root requires --preview-font')
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from tools.stroke_tb_preview import server_for
+            server_class = server_for(args.stroke_preview_root, directory, args.preview_font, name)
+        app = program.TensorBoard(assets_zip_provider=dashboard_assets(), server_class=server_class)
         app.configure(argv=[
             'tensorboard', '--logdir', view.name, '--load_fast=false',
             '--samples_per_plugin', 'images=60,scalars=100000', '--reload_interval', '5',

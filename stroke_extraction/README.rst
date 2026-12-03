@@ -90,3 +90,21 @@ checkpoint 恢复双前向配置和内部 J 系数。从项目根目录执行，
         --output outputs/rgb_b_parent_validation
 
 数据在其他位置时可传 ``--data-path``、``--target-cache`` 和 ``--fixed-pairs``。
+
+TensorBoard 四块预览
+-------------------
+
+在实验根目录运行原有的 ``tools/serve_tensorboard.py``，保留原有
+``--run-dir``、``--run-name`` 和 ``--port``，另加
+``--stroke-preview-root "$PWD" --preview-font <支持中文的字体文件>``。
+看板进程使用 CPU。训练进程、原始事件文件、标量与固定 40 个样本的步号均保持不变。
+
+标题标明参考字与目标字。输入四宫格左列为两行电脑字，右上为参考风格字，
+右下保持全遮。Forward 1 和 Forward 2 分别显示目标字的遮盖输入、GEN 和 GT。
+Forward 1 有 BF 时展示笔法遮盖，仅 JT 时展示其实际随机遮盖。
+区域图分别展示 GT 的 BF 标注、GEN 的 BF 匹配、GT 的 JT 标注和 GEN 的 JT 匹配；
+同一配对内对应区域同色，额外墨迹单独标红。没有对应区域时保留字图。
+
+历史事件仅保存 224 像素的显示图。可取得同轮 checkpoint 时，在 CPU 上回放
+448 像素预测并与原事件核对；无同轮权重时，对该轮实际保存的预览重做识别。
+每张图注明数据来源。预览重识别的边界不能作为训练时原分辨率掩模的证据。
