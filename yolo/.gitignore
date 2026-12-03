@@ -1,0 +1,24 @@
+# Local datasets and compatibility paths
+/dataset_before_v9/
+/dataset_v9/
+/dataset
+/dataset_full
+/pair_data/
+
+# Training outputs and local weights
+/models/
+/runs/
+/predictions/
+/previews/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Local environment and caches
+/.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+.DS_Store

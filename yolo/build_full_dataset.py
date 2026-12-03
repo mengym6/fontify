@@ -451,7 +451,7 @@ def parser():
     root = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source-root', type=Path, default=root.parent / 'fontdata_example/font/train/new')
-    p.add_argument('--output', type=Path, default=root / 'dataset_full')
+    p.add_argument('--output', type=Path, default=root / 'dataset_before_v9')
     p.add_argument('--seed', type=int, default=42)
     return p
 

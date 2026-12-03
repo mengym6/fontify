@@ -9,7 +9,7 @@ cd "$SCRIPT_DIR"
 # ================= 在这里调整路径和超参数 =================
 # 也可临时覆盖，例如 EPOCHS=50 BATCH=4 bash start_train.sh。
 PYTHON_BIN="${PYTHON_BIN:-/root/autodl-tmp/fontify_yolo_env/bin/python}"
-DATA_YAML="${DATA_YAML:-$SCRIPT_DIR/dataset_full/data.yaml}"
+DATA_YAML="${DATA_YAML:-$SCRIPT_DIR/dataset_before_v9/data.yaml}"
 MODEL="${MODEL:-yolo26s-seg.pt}"
 PROJECT_DIR="${PROJECT_DIR:-$SCRIPT_DIR/runs}"
 TB_LOGDIR="${TB_LOGDIR:-$PROJECT_DIR/tensorboard}"  # 全量新版，旧看板保留在dashboard/

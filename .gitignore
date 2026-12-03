@@ -48,15 +48,8 @@ fontdata_example/train_json_clean_v2/
 fontdata_example/val_json_clean_v2/
 /fontdata_example/**/*.json
 
-# YOLO: track code and its usage guide, keep data/artifacts local
+# YOLO usage guide (local artifacts are covered by yolo/.gitignore)
 !/yolo/README.md
-/yolo/dataset/
-/yolo/dataset_full/
-/yolo/pair_data/
-/yolo/previews/
-/yolo/predictions/
-/yolo/models/
-/yolo/runs/
 # Large generated files
 *.zip
 *.png

@@ -52,7 +52,7 @@ class DatasetProtocolTests(unittest.TestCase):
         self.assertEqual(args.patience, 0)
         self.assertEqual(args.preview_every, 1)
         self.assertEqual(args.preview_count, 60)
-        self.assertEqual(args.data.parent.name, "dataset_full")
+        self.assertEqual(args.data.parent.name, "dataset_before_v9")
 
 
 if __name__ == "__main__":

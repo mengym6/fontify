@@ -47,7 +47,7 @@ def write_gallery(output: Path, images: list[dict], checkpoint: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, required=True)
-    parser.add_argument("--data", type=Path, default=ROOT / "dataset_full/data.yaml")
+    parser.add_argument("--data", type=Path, default=ROOT / "dataset_before_v9/data.yaml")
     parser.add_argument("--split", choices=("train", "val", "test"), default="val")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="0")

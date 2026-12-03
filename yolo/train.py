@@ -234,7 +234,7 @@ def validate_hyperparameters(args) -> None:
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--data", type=Path, default=ROOT / "dataset_full" / "data.yaml")
+    result.add_argument("--data", type=Path, default=ROOT / "dataset_before_v9" / "data.yaml")
     result.add_argument("--model", default="yolo26s-seg.pt")
     result.add_argument("--epochs", type=int, default=60)
     result.add_argument("--batch", type=int, default=24)

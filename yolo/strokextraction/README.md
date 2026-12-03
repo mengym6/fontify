@@ -20,7 +20,7 @@
 
 ```bash
 python predict_calliphase.py --upstream upstream --device cpu \
-  --weights runs/calliphase_local_edits_ft/weights --data calliphase_v9_pairs \
+  --weights runs/calliphase_local_edits_加训/weights --data calliphase_v9_pairs \
   --input calliphase_v9_pairs/test.jsonl --pair-id r8a3c12743566ee04d611289b \
   --local-missing --output /tmp/calliphase_prediction.json
 ```
