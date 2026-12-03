@@ -34,6 +34,10 @@ def load_pipeline(upstream, weights, device, *, initialize_heads=False):
     if formats[0] == FORMAT:
         for model, name, ckpt in zip(pipe.models[1:], HEAD_NAMES, checkpoints):
             getattr(model, name).load_state_dict(ckpt[name], strict=True)
+    if not initialize_heads and (weights / "stage_relocalizer_v3.pth").is_file():
+        from calliphase_v3 import RecoveryPipeline
+
+        return RecoveryPipeline.restore(pipe, weights)
     return pipe
 
 
@@ -154,6 +158,12 @@ class SpecialistPipeline(PairPipeline):
 
     @torch.no_grad()
     def predict(self, s, warped=None, *, include_local_missing=False):
+        result, _, _ = self.predict_with_features(s, warped, include_local_missing=include_local_missing)
+        return result
+
+    @torch.no_grad()
+    def predict_with_features(self, s, warped=None, *, include_local_missing=False):
+        """Return the finalized v2.2 output, query priors and detached whole-glyph features."""
         indices = s["bf_indices"]
         field = self.registration_grid(s) if s["refs"] else None
         if warped is None:
@@ -204,7 +214,7 @@ class SpecialistPipeline(PairPipeline):
         # Only amend rejected by_ref entries. The v2 extra and v2.1 gap decisions
         # have already consumed the original states and cannot be changed here.
         review_missing_stages(s, warped, masks, result["by_ref"], result["extras"])
-        return result
+        return result, warped, (features["out_64_32"].detach(), category.detach())
 
     @torch.no_grad()
     def missing_segments(self, s):

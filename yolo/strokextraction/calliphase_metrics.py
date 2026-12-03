@@ -59,6 +59,10 @@ def accumulate(stats, sample, expected, pred):
         stats[f"{key}/matched_truth"] += int(not missing)
         stats[f"{key}/matched_pred"] += int(matched)
         stats[f"{key}/matched_tp"] += int(overlap >= 0.5)
+        if "v3_review" in value:
+            stats["v3/restored_present"] += int(not missing)
+            stats["v3/restored_iou50"] += int(overlap >= 0.5)
+            stats["v3/true_missing_reopened"] += int(missing)
         stats[f"{key}/sum_{geometry}_iou"] += overlap
         if missing:
             continue
@@ -68,6 +72,7 @@ def accumulate(stats, sample, expected, pred):
             stats[f"{key}/sum_changed_copy_iou"] += copy_iou
             stats[f"{key}/sum_changed_model_iou"] += overlap
             stats[f"{key}/changed_{geometry}_truth"] += 1
+            stats[f"{key}/changed_{geometry}_tp"] += int(overlap >= 0.5)
     for item in pred.get("registered_regions", []):
         level = item["level"]
         prefix = "registration/" + (level or "unresolved")
@@ -87,7 +92,6 @@ def accumulate(stats, sample, expected, pred):
             if truth_mask.any():
                 stats[prefix + "_verified_pixels"] += pixels
                 stats[prefix + "_correct_id_pixels"] += int(np.count_nonzero(patch & truth_mask))
-            stats[f"{key}/changed_{geometry}_tp"] += int(overlap >= 0.5)
     truth = extra_target_masks(sample, expected)
     guesses = [e["target_mask"] for e in pred["extras"]]
     tp = 0

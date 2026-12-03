@@ -86,6 +86,20 @@ v2 引入多笔配准归属，后续版本继续沿用其推理命令与权重�
 
 双头推理默认返回 `prediction_version="v2.2"`。v2 多笔归属和可选的 v2.1 局部缺损结果确定后，仅复核存在性头已判缺失的 BF。门控前掩膜至少 80% 落在 GEN 可见墨迹上、与自身配准先验的 IoU 至少 0.5 且严格高于其他 BF 先验、同时与已输出多笔无像素重叠时，按原 GT ID 恢复该掩膜。下游按 `by_ref.status` 读取最终状态。放行项的 `presence_probability` 仍是原始网络分数，`presence_review` 记录初判及复核依据。此步骤复用 v2 权重。
 
+### v3 冻结基座与阶段重定位
+
+v3 复用 v2 第 70 轮的三个权重以及 v2.2 推理。对最终仍为 missing 的 BF 查询，新分支在配准先验周围取带上下文的窗口，融合冻结 SegNet 特征、ExtractNet 目标编码特征、GEN 灰度、本阶段和竞争阶段的先验。它输出独立的存在分数和 GEN 局部掩膜。仅更新通过复核的原 GT ID；多笔、配准归属、局部缺损及原本已匹配的区域沿用冻结结果。局部存在分数至少 0.8，掩膜的大部分须落在实际墨迹上，与自己的先验比其他先验更吻合，且不得覆盖已确认的多笔。
+
+使用 v2 原始 5,975 条训练清单。额外难例目录应只提供测试索引 `test.jsonl` 和其引用的图像。在模块目录中启动新运行：
+
+```sh
+python train_stage_recovery_v3.py --upstream upstream --base-run runs/calliphase_stroke_specialist_v2_70 \
+  --data calliphase_stroke_mix --hard-test hard_test --epochs 10 --output runs/calliphase_stage_recovery_v3 \
+  --tb runs/tensorboard/calliphase_stage_recovery_v3
+```
+
+输入原运行目录需含服务器训练配置、完成状态和权重。v3 输出目录的 `weights/` 包含三个冻结权重及 `stage_relocalizer_v3.pth`，可直接交给 `predict_calliphase.py`。末轮报告分别列出冻结 v2.2 与 v3 的配对指标和多笔保持检查。中断可加 `--resume`；补训用 `--extend-from <已完成的v3运行>`，另设输出和 TB 目录，并用 `--epochs` 给出累计轮数。运行实例见[v3 手册](../../task_md/20261204_002516_StrokeExtraction_v3阶段重定位训练.md)。
+
 ## 最终结果
 
 SDNet、SegNet、ExtractNet 完成 40 / 10 / 20 轮。最终权重在 RHSEDB 官方测试集 2,808 张字图、31,259 笔上取得固定 ID mIoU **0.8148**、忽略 ID mIoU **0.8260**。固定 ID 指标距离论文报告值 0.917 为 **10.2 个百分点**。 本地指标位于 `verification/test/metrics.json`，对应权重位于 `weights/`。
