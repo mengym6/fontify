@@ -105,16 +105,19 @@ def display_references(teacher, batch):
     if meta[other + "_annotation"][0] or not (root / coco).is_file():
         return teacher._references(meta, 0, 448), None
     images, by_image, cats = teacher.annotations._index(str(coco))
-    # Never join on the character string alone. Check both the original scan
-    # and the image on the evaluation canvas. Prefer the exact filename.
+    # COCO polygons live on the native scan. Both label sets use the same
+    # pad_square transform; task-specific denoising can change RGB values.
+    if meta["geometry"][0] != "pad_square":
+        return teacher._references(meta, 0, 448), None
+    native, _, _ = teacher.annotations._index(meta[level + "_annotation"][0])
+    own = native[target.name]
     def identical(name):
-        for sub in ("images", target.parent.name):
-            a, b = root / folder / sub / target.name, root / sibling / sub / name
-            if not a.is_file() or not b.is_file() or a.stat().st_size != b.stat().st_size:
-                return False
-            if a.read_bytes() != b.read_bytes():
-                return False
-        return True
+        candidate = images[name]
+        if (candidate["width"], candidate["height"]) != (own["width"], own["height"]):
+            return False
+        a, b = root / folder / "images" / target.name, root / sibling / "images" / name
+        return (a.is_file() and b.is_file() and a.stat().st_size == b.stat().st_size
+                and a.read_bytes() == b.read_bytes())
     if target.name in images and identical(target.name):
         name = target.name
     else:

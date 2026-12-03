@@ -42,7 +42,7 @@ def test_both_views_and_four_input_quadrants_select_the_right_recorded_pixels(ha
     assert [sample(x,410) for x in (460,670,880)]==[11,225,31]
     assert [sample(x,690) for x in (60,320,580,840)]==[31,225,31,225]
 
-def test_complementary_jt_requires_the_same_scan_and_target(tmp_path):
+def test_complementary_jt_uses_native_scan_and_coco_geometry(tmp_path):
     import torch
     from tools.stroke_tb_preview import display_references
     from types import SimpleNamespace
@@ -56,15 +56,15 @@ def test_complementary_jt_requires_the_same_scan_and_target(tmp_path):
             dest.write_bytes(sub.encode())
     c=tmp_path/other/"annotations"/"instances_default.json"
     c.parent.mkdir();c.write_text("{}")
-    index=({"列.png":{"id":10}},{10:[{"id":29,"category_id":1},{"id":30,"category_id":2},
+    index=({"列.png":{"id":10,"width":1280,"height":1094}},{10:[{"id":29,"category_id":1},{"id":30,"category_id":2},
                                        {"id":31,"category_id":3}]},{1:"左",2:"右",3:"text"})
     teacher=SimpleNamespace(annotations=SimpleNamespace(root=tmp_path,_index=lambda _:index),
                             _references=lambda m,i,side:m["jt_ids"][0].tolist())
     data={"target_path":[str(folder/"images_text_denoised/列.png")],
-          "stroke_reference":{"JT_annotation":[""],"jt_ids":torch.tensor([[-1]])}}
+          "stroke_reference":{"geometry":["pad_square"],"BF_annotation":["source"],"JT_annotation":[""],"jt_ids":torch.tensor([[-1]])}}
     assert display_references(teacher,data)==([29,30],"JT")
     assert data["stroke_reference"]["JT_annotation"]==[""]
-    for sub in ("images","images_text_denoised"):
-        f=tmp_path/other/sub/"列.png";old=f.read_bytes();f.write_bytes(b"x"*len(old))
-        assert display_references(teacher,data)==([-1],None)
-        f.write_bytes(old)
+    (tmp_path/other/"images_text_denoised/列.png").write_bytes(b"other denoising")
+    assert display_references(teacher,data)==([29,30],"JT")
+    (tmp_path/other/"images/列.png").write_bytes(b"xxxxxx")
+    assert display_references(teacher,data)==([-1],None)
