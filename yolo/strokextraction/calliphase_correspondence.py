@@ -4,13 +4,48 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
-from calliphase_io import polygon_mask
+from calliphase_io import mask_iou, matched_ink_geometry, polygon_mask
 
 
 MAX_DISTANCE_PX = 2.0
 MIN_CANDIDATE_SUPPORT = 0.80
 NO_OWNER = -1
 AMBIGUOUS = -2
+
+
+def review_missing_stages(sample, warped, raw_masks, by_ref, extras):
+    """Recheck a rejected BF against its own prior after extra attribution is final."""
+    indices = sample["bf_indices"]
+    rejected = [(k, i) for k, i in enumerate(indices) if by_ref[i]["status"] == "missing"]
+    if not rejected:
+        return
+    priors = warped > 0.5
+    visible = sample["gen"] > 0.5
+    reserved = np.zeros_like(visible)
+    for extra in extras:
+        reserved |= extra["target_mask"]
+
+    for k, i in rejected:
+        mask = raw_masks[i]
+        area = np.count_nonzero(mask)
+        if not area or (mask & reserved).any():
+            continue
+        ink_fraction = np.count_nonzero(mask & visible) / area
+        if ink_fraction < 0.80:
+            continue
+        own = mask_iou(mask, priors[k])
+        if own < 0.50:
+            continue
+        rival = max((mask_iou(mask, prior) for j, prior in enumerate(priors) if j != k), default=0.0)
+        if own <= rival:
+            continue
+        item = by_ref[i]
+        item.pop("expected_polygon", None)
+        item.update(matched_ink_geometry(mask, sample["anchors"][i], sample["wh"]))
+        item.update(status="matched", presence_review={
+            "head_status": "missing", "ink_fraction": float(ink_fraction),
+            "own_prior_iou": float(own), "best_other_prior_iou": float(rival),
+        })
 
 
 def _near_registered_ink(grid_xy, ink, candidate_xy):

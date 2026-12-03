@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 from pycocotools import mask as coco
 
-from calliphase_correspondence import missing_residuals, reconcile_registered_ink
+from calliphase_correspondence import missing_residuals, reconcile_registered_ink, review_missing_stages
 from calliphase_io import SIZE, export_result
 
 
@@ -141,6 +141,62 @@ class MissingInkTest(unittest.TestCase):
         self.sample.update(gt=line, gen=neighbouring, refs=[], bf_indices=[], anchors=[])
         [(_, mask)] = missing_residuals(self.sample, self.grid, [], [dict(target_mask=line)])
         np.testing.assert_array_equal(mask, line)
+
+
+class MissingStageReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.ink = rectangle(30, 50, 50, 53)
+        self.rival = rectangle(30, 60, 50, 63)
+        self.sample = dict(gen=self.ink | self.rival, wh=[448, 448], bf_indices=[0, 1],
+                           anchors=[self.ink, self.rival])
+        self.priors = np.stack([self.ink, self.rival]).astype(np.float32)
+        self.raw = np.stack([self.ink, self.rival])
+        self.items = [dict(gt_region_id="upper", status="missing", presence_probability=0.001,
+                           expected_polygon=[[30, 50], [50, 50], [50, 53]], target_mask=None),
+                      dict(gt_region_id="lower", status="matched", target_mask=self.rival)]
+
+    def test_restores_same_id_and_keeps_original_head_probability(self):
+        review_missing_stages(self.sample, self.priors, self.raw, self.items, [])
+        item = self.items[0]
+        self.assertEqual((item["gt_region_id"], item["status"], item["presence_probability"]),
+                         ("upper", "matched", 0.001))
+        self.assertEqual(item["presence_review"]["head_status"], "missing")
+        self.assertNotIn("expected_polygon", item)
+        np.testing.assert_array_equal(item["target_mask"], self.ink)
+
+    def test_does_not_consume_even_one_final_extra_pixel(self):
+        extra = rectangle(49, 52, 60, 54)
+        snapshot = extra.copy()
+        review_missing_stages(self.sample, self.priors, self.raw, self.items, [dict(target_mask=extra)])
+        self.assertEqual(self.items[0]["status"], "missing")
+        np.testing.assert_array_equal(extra, snapshot)
+
+    def test_interleaved_jt_and_unknown_bf_keep_their_identity(self):
+        jt = dict(gt_region_id="component", status="missing")
+        unknown = dict(gt_region_id="unqueryable", status="unknown")
+        items = [jt, self.items[0], unknown]
+        sample = dict(self.sample, bf_indices=[1, 2], anchors=[self.ink, self.ink, self.rival])
+        raw = np.stack([self.ink, self.ink, self.rival])
+        review_missing_stages(sample, self.priors, raw, items, [])
+        self.assertEqual(items[1]["status"], "matched")
+        self.assertEqual(jt, {"gt_region_id": "component", "status": "missing"})
+        self.assertEqual(unknown, {"gt_region_id": "unqueryable", "status": "unknown"})
+
+    def test_empty_wrong_invisible_or_ambiguous_mask_stays_rejected(self):
+        for mode in ("empty", "wrong", "invisible", "tie"):
+            with self.subTest(mode=mode):
+                raw, priors, sample = self.raw.copy(), self.priors.copy(), dict(self.sample)
+                if mode == "empty":
+                    raw[0] = False
+                elif mode == "wrong":
+                    raw[0] = self.rival
+                elif mode == "invisible":
+                    sample["gen"] = self.rival
+                else:
+                    priors[1] = priors[0]
+                review_missing_stages(sample, priors, raw, self.items, [])
+                self.assertEqual(self.items[0]["status"], "missing")
+                self.assertIsNone(self.items[0]["target_mask"])
 
 
 if __name__ == "__main__":

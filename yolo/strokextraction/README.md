@@ -68,7 +68,7 @@ python train_calliphase.py --stroke-specialist --weights weights --epochs 40 10 
 
 ### v2 对应定位
 
-本地双头模型默认返回 `prediction_version="v2"`，推理命令与权重布局沿用原接口。读入已训练的双头权重后，先按 GT 参考提取 BF 和 JT，再用 SDNet 的 GT→GEN 坐标核对额外墨迹。一个候选至少有 80% 的像素距离映射后的 GT 墨迹不超过 2 个网络像素时，逐像素判断归属。BF 的补回要求唯一的参考阶段支持，并与同 ID 已提取的 GEN 墨迹重叠或相接。有 JT 证据时只赋予构件身份。未解释的凸出部分仍可作为额外墨迹，分离后的短尾也保留。
+v2 引入多笔配准归属，后续版本继续沿用其推理命令与权重布局。读入已训练的双头权重后，先按 GT 参考提取 BF 和 JT，再用 SDNet 的 GT→GEN 坐标核对额外墨迹。一个候选至少有 80% 的像素距离映射后的 GT 墨迹不超过 2 个网络像素时，逐像素判断归属。BF 的补回要求唯一的参考阶段支持，并与同 ID 已提取的 GEN 墨迹重叠或相接。有 JT 证据时只赋予构件身份。未解释的凸出部分仍可作为额外墨迹，分离后的短尾也保留。
 
 - `by_ref` 给出 GT ID 和对应的 GEN 区域，BF 包含实际补回的像素。
 - `registered_regions` 给出本次重分的候选像素、来源序号及 BF/JT 归属。`status="unresolved"` 表示有整字配准支持但语义身份待定，其 `gt_region_id` 为空。
@@ -80,7 +80,11 @@ python train_calliphase.py --stroke-specialist --weights weights --epochs 40 10 
 
 `--local-missing` 先通过反向查询在 GT 上提出缺损候选，再沿正向 SDNet 配准场检查该段在 GEN 中的位置。BF 锚点覆盖的像素要求有唯一参考和同 ID 的可见墨迹支持。候选至少有 80% 的像素能在映射位置 2 像素内找到支持，且过半映射中心实际落在 GEN 墨迹上，才去除已由位移解释的部分。如果原位置确有墨迹消失，还要求在候选映射位置附近能看到新出现的墨迹，以降低配准借用邻笔的风险。剩余区域按至少 5 个网络像素的连通块在 GT 原坐标输出，重新计算相交的参考 ID。
 
-正向输出沿用 `prediction_version="v2"`；启用该查询时额外写出 `local_missing_version="v2.1"`。Python 入口为 `model.predict(sample, include_local_missing=True)`，一次调用复用正向配准场。原 `missing_segments(sample)` 接口也可单独使用。
+启用该查询时额外写出 `local_missing_version="v2.1"`。Python 入口为 `model.predict(sample, include_local_missing=True)`，一次调用复用正向配准场。原 `missing_segments(sample)` 接口也可单独使用。
+
+### v2.2 整阶段缺失复核
+
+双头推理默认返回 `prediction_version="v2.2"`。v2 多笔归属和可选的 v2.1 局部缺损结果确定后，仅复核存在性头已判缺失的 BF。门控前掩膜至少 80% 落在 GEN 可见墨迹上、与自身配准先验的 IoU 至少 0.5 且严格高于其他 BF 先验、同时与已输出多笔无像素重叠时，按原 GT ID 恢复该掩膜。下游按 `by_ref.status` 读取最终状态。放行项的 `presence_probability` 仍是原始网络分数，`presence_review` 记录初判及复核依据。此步骤复用 v2 权重。
 
 ## 最终结果
 

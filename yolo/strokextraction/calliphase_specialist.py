@@ -6,14 +6,14 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from calliphase_correspondence import missing_residuals, reconcile_registered_ink
+from calliphase_correspondence import missing_residuals, reconcile_registered_ink, review_missing_stages
 from calliphase_io import SIZE, decode, extra_target_masks, matched_ink_geometry, supervision
 from calliphase_model_io import PairPipeline
 
 
 # State dict layout is shared by both inference versions.
 FORMAT = "calliphase_presence_extra_v1"
-PREDICTION_VERSION = "v2"
+PREDICTION_VERSION = "v2.2"
 LOCAL_MISSING_VERSION = "v2.1"
 HEAD_NAMES = ("extra_head", "presence_head")
 PRESENCE_LOSS_WEIGHT = 0.1
@@ -201,6 +201,9 @@ class SpecialistPipeline(PairPipeline):
                     self.missing_item(s, item, patch)
                     for item, patch in missing_residuals(s, grid_xy, result["by_ref"], candidates)
                 ]
+        # Only amend rejected by_ref entries. The v2 extra and v2.1 gap decisions
+        # have already consumed the original states and cannot be changed here.
+        review_missing_stages(s, warped, masks, result["by_ref"], result["extras"])
         return result
 
     @torch.no_grad()
