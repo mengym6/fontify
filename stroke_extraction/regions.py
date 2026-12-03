@@ -19,6 +19,8 @@ class Domains:
     gen_parts: torch.Tensor
     gt_parts: torch.Tensor
     matched: torch.Tensor
+    bf_gt: torch.Tensor  # Fixed annotation support for evaluation.
+    bf_counts: torch.Tensor  # [matched BF references, all BF references] per glyph.
 
 
 def _boundary(segmentation, height, width):
@@ -131,12 +133,17 @@ class FrozenStrokeRegions:
         meta = labels["stroke_reference"]
         k = labels["instance_valid"].shape[1]
         bf = np.zeros((batch, 1, side, side), dtype=bool)
+        bf_gt = np.zeros_like(bf)
+        bf_counts = np.zeros((batch, 2), dtype=np.int64)
         gen_parts = np.zeros((batch, k, side, side), dtype=np.uint8)
         gt_parts = np.zeros_like(gen_parts)
         matched = np.zeros((batch, k), dtype=bool)
         with torch.autocast(device_type=device.type, enabled=False):
             for i in range(batch):
+                has_bf = bool(labels["has_bf"][i])
                 refs = self._references(meta, i, side)
+                if not has_bf:
+                    refs = [r for r in refs if r["level"] != "BF"]
                 original = _ink(target[i, :, side:])
                 generated = _ink(prediction[i, :, side:])
                 gt = cv2.resize(original, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
@@ -164,15 +171,17 @@ class FrozenStrokeRegions:
                         dtype=np.int64,
                     ),
                 )
-                result = self.pipeline.predict(sample)
+                result = self.pipeline.predict(sample, include_extras=has_bf)
                 by_id = {item["gt_region_id"]: item for item in result["by_ref"]}
                 gen_ink = np.zeros((SIZE, SIZE), dtype=bool)
                 for r in refs:
                     item = by_id[r["id"]]
                     expected = polygon_mask([r["polygon"]], wh, wh)
                     if r["level"] == "BF":
-                        bf[i, 0] |= expected.astype(bool) & (original > 0.5)
+                        bf_gt[i, 0] |= expected.astype(bool)
+                        bf_counts[i, 1] += 1
                         if item["status"] == "matched":
+                            bf_counts[i, 0] += 1
                             gen_ink |= item["target_mask"]
                     else:
                         slot = r["slot"]
@@ -182,6 +191,9 @@ class FrozenStrokeRegions:
                             gen_parts[i, slot] = polygon_mask(
                                 item["target_polygons"], wh, wh
                             )
+                if not has_bf:
+                    continue
+                bf[i, 0] = bf_gt[i, 0]
                 for item in result["extras"]:
                     gen_ink |= item["target_mask"]
                 # Reverse-query missing fragments are on the GT canvas (same pixel frame).
@@ -196,4 +208,6 @@ class FrozenStrokeRegions:
             torch.from_numpy(gen_parts).to(device, torch.bool),
             torch.from_numpy(gt_parts).to(device, torch.bool),
             torch.from_numpy(matched).to(device),
+            torch.from_numpy(bf_gt).to(device),
+            torch.from_numpy(bf_counts).to(device),
         )

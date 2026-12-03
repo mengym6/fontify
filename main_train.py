@@ -545,7 +545,7 @@ def main(args, ds_init):
         )
         dataset_val = DualDataset(
             args.data_path, args.val_json_path, is_train=False,
-            fixed_pair_path=args.fixed_pair_path, **dual_kwargs,
+            fixed_pair_path=args.fixed_pair_path, pixel_masking=args.dual_pixel_mask, **dual_kwargs,
         )
     else:
         dataset_train = PairDataset(
@@ -778,10 +778,13 @@ def main(args, ds_init):
 
         if args.output_dir and misc.is_main_process():
             if log_writer is not None:
+                if args.stroke_region_weights:
+                    for key, value in test_stats.items():
+                        if value is not None:
+                            log_writer.add_scalar("validation/" + key, value, epoch)
+                else:
+                    log_writer.add_scalars("test_loss", {"loss": test_stats["loss"]}, epoch)
                 log_writer.flush()
-                log_writer.add_scalars('test_loss', {
-                    'loss': test_stats['loss'],
-                }, epoch)
             with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                 f.write(json.dumps(log_stats) + "\n")
             if args.vis_every_epoch:

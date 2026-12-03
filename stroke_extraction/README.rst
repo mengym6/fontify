@@ -1,31 +1,78 @@
-Run B 区域监督
-==============
+Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
+============================================
 
-提取器使用 CalliPhase 第 70 轮正式基线 ``calliphase_v9_bf_jt``。将
-``sdnet_model.pth``、``model.pth`` 和 ``model_extract.pth`` 放到同级
-``weights/``。三网依次对应 SDNet、SegNet、ExtractNet。模型定义来自
-Meng 等人的 StrokeExtraction（上游提交
-``2d273e0eaa1df448aa5354375bb1a0a9c131f66d``）及本项目已验证的推理适配。
-上游地址为 https://github.com/MengLi-l1/StrokeExtraction 。CharNet 包含在 SDNet 权重中。
-训练时冻结提取器，Fontify 生成字图后再定位区域。独立生成只需 Fontify 权重。
+此分支基于接入 StrokeExtraction 的 RGB 提交
+``b2478074399a5e4687d0e8a2b0b9739b1e7db82a``。保留原 ViT、RGB Decoder、
+结体 Head、残差 Fusion 和双前向。单独生成时无需区域提取器。
 
-``finetune_stroke_regions_runb.sh`` 启用新目标。可通过 ``STROKE_REGION_WEIGHTS``
-指定权重目录。双卡训练准备好后使用 ``NPROC=2 BATCH_SIZE=2 bash finetune_stroke_regions_runb.sh``。
-预热按已有 Run B 协议单独训练结体头。随后给 ``tools/dual_view_protocol.py calibrate``
-的原有参数增加 ``--stroke-region-weights stroke_extraction/weights``，将新标定写入
-``models/dual_view/train_coef_stroke_regions.json``。Pixel 遮盖实验在标定时
-加 ``--dual-pixel-mask``，训练时设置 ``DUAL_PIXEL_MASK=1``。ep49 使用原 patch 遮盖。
-预检会匹配本次标定的遮盖方式和三份教师权重的文件摘要。
+训练目标
+--------
 
-笔法遮盖与随机遮盖的笔法项使用实际输入掩模。整字全遮的笔法项使用
-原画布 GT 阶段墨迹、同 ID 的 GEN 阶段墨迹、独立多笔和局部缺损的并集。
-重叠位置计一次。三项笔法损失均按各字有效面积统计。像素项沿用模型设置
-（ep49 默认 SmoothL1，beta=0.01）。边缘使用原滤波及调度，VGG19 使用五层
-Gram 风格项。邻域特征由真实图像提供域外上下文，域外预测像素梯度为零。
-有效笔法面积为零的字，该项为零。
+* Forward 1 沿用 BF 语义 patch 遮盖，只有 JT 的字使用原随机遮盖。
+  Smooth L1 和 Edge 保留实际遮盖域，Edge 的域外上下文来自 GT。
+  五层 Gram VGG19 改为直接比较原始预测与 GT 的完整 896×448 画布，
+  两张画布均从原有 ImageNet 归一化尺度缩放到 224×224。
+* Forward 2 遮住完整下半字，每个样本都计算有效下半字的 RGB Smooth L1、
+  下半字 Edge，以及一次完整画布 VGG。局部增强仅使用 Smooth L1。
+  所有像素重建项保持 ``beta=0.01``，先对 RGB 通道取均值。
+* BF 增强按真实 ``has_bf`` 门控。完整 GT 阶段多边形（含白底和灰度过渡）、
+  对应 GEN 掩模、额外墨迹及反向检测的缺失片段在同一 448×448 画布取并集。
+  与有效像素相交后重叠只算一次。匹配仍使用原来的 GT 墨迹锚点。
+  有标注但无匹配时仍监督完整 GT 区域，区域为空或无 BF 时局部项为零。
+* 两个像素项各自逐字按面积归一化，再对整个 batch（含局部零项）取平均。
+  ``R_global + 1.0 × R_BF`` 只加一次。原动态 Edge 权重和风格权重 14.73 保持。
+  外层总损失沿用 ``L_pen + lambda_full × L_full + w_j × J + w_h × H``。
+* 有 JT 时，J 继续在各自独立的 GEN、GT 对应部件上提取可导墨迹，
+  H 独立使用真实标签。仅 BF 的样本保留布局推理和 Fusion 梯度，布局进
+  Fusion 前 detach。冻结的三网只负责识别。实验 C 尚未实现。
 
-整字全遮时，SDNet 映射的 GEN 构件与相同 GT 标注 ID 的完整构件（均含白边）
-分别取软墨迹，计算原相对质心、对数尺度、归一化形状及低墨量保护。
-有 JT 标注且有效匹配的构件参与 J。原结体头的中间监督在全遮路径按 JT 标注计算。
-验证记录另报 ``stroke_region_J``、``stroke_region_pen`` 及各分项。历史全图 L1、
-Voronoi J 和固定验证选模分数继续用于跨版本比较。
+权重、标定与启动
+----------------
+
+将第 70 轮正式基线 ``calliphase_v9_bf_jt`` 的 ``sdnet_model.pth``、
+``model.pth``、``model_extract.pth`` 放在 ``stroke_extraction/weights/``。
+依次为 SDNet（含 CharNet）、SegNet 和 ExtractNet，上游 StrokeExtraction
+提交为 ``2d273e0eaa1df448aa5354375bb1a0a9c131f66d``。三网始终冻结并处于
+推理模式。标定和正式训练预检核验三网组合 SHA256、RGB 父权重和数据几何。
+
+复用原 Run B 的 1,092 个训练字形、历史 240 对固定验证、pad_square 缓存和固定
+标定样本。父权重为原 ``models/vit_base_font/checkpoint-14.pth``。先按
+``tools/dual_view_protocol.py warmup`` 生成或核对从此父权重得到的同一份结体
+预热头。固定该文件供后续独立对照使用。Ink 权重不兼容。
+
+沿用原 ``tools/dual_view_protocol.py calibrate`` 参数，加入
+``--stroke-region-weights stroke_extraction/weights``，输出选
+``models/dual_view/train_coef_stroke_rgb_b.json``。默认先以 B 的梯度复测
+旧 RGB 系数（lambda_full 0.5、w_j 1.36754、w_h 4.30204）。符合原标定比值时
+保留全部旧系数，否则按原规则在 B 上重新标定一次，随后用固定批次独立复测。
+新的训练系数文件绑定父权重、预热头、提取器、数据清单和 B 的损失定义。
+后续实验 C 应复用 B 的最终系数。历史评测系数与 S 分母保持不变。
+
+正式环境备齐输入并获准运行后，从仓库根目录启动::
+
+    bash finetune_stroke_regions_runb.sh
+
+默认两卡、每卡 batch 2、累积 16 次、有效 batch 64、seed 0、51 轮，
+AdamW、学习率 0.00195699、warmup 10 轮。训练输出默认在
+``models/finetune_dual_view_runb_stroke_rgb_b/``，禁止复用旧输出目录。
+``tools/dual_gradient_probe.py`` 可用同一标定文件和教师参数复核参数组梯度。
+
+固定验证与诊断
+--------------
+
+保留历史归一化整字 L1、Voronoi J 和 S。对应部件 J 单列为
+``stroke_region_J``。每轮另记下半字 Edge、全图 VGG、整字与 BF 独立重建。
+``R_BF`` 使用该次预测得到的监督并集。可比较的 ``BF_foreground_L1``、
+``BF_background_L1`` 始终只使用固定 GT 多边形。
+
+背景与 BF 子区域 L1 使用反归一化、裁至 [0,1] 的 RGB 并按有效字平均。
+灰度小于 0.5 视为墨迹，距 GT 墨迹超过 5 像素的背景亮度按 0–255 记录。
+SSIM 在 RGB 上逐字计算，使用有效的 7×7 窗口。IoU、Precision、Recall
+按验证集累计像素交并计数。BF 和 JT 分别记录匹配数除以有效参考数。
+空分母记为 null。上述划分只用于评测。
+
+Forward 1 分列固定遮盖域、BF 语义遮盖域和随机遮盖域的 RGB L1。每轮首批还
+分别记录两条前向对同一 RGB 输出卷积权重的梯度范数和余弦。它可与固定
+Forward 1 曲线对照，单批梯度不能单独判定质量退化。TensorBoard 的训练、
+验证标量分开。每轮在同一张卡展示原双卡 rank 0 的固定索引 0、2、…、78，
+涵盖整字、语义遮盖、随机遮盖及冻结提取器识别的区域。仅 JT 的样本标明缺少 BF。

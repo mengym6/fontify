@@ -746,9 +746,12 @@ def region_protocol(args):
     weights = getattr(args, "stroke_region_weights", None)
     if not weights:
         return None
+    from stroke_extraction import BF_WEIGHT
+
     directory = Path(weights)
     return {
-        "definition": "calliphase-paired-regions-v1",
+        "definition": "runb-rgb-b-global-local-v1",
+        "bf_weight": BF_WEIGHT,
         "teacher_sha256": hash_files(directory / name for name in (
             "sdnet_model.pth", "model.pth", "model_extract.pth",
         )),
@@ -758,7 +761,7 @@ def region_protocol(args):
 
 def current_hashes(args):
     region = region_protocol(args)
-    return {
+    hashes = {
         **({"stroke_regions": region} if region else {}),
         "train_manifest_sha256": hash_files(args.json_path),
         "target_cache_sha256": cache_hash(args.target_cache),
@@ -770,6 +773,17 @@ def current_hashes(args):
         "eval_coef_sha256": sha256_file(args.eval_coef),
         "s_baseline_sha256": sha256_file(args.s_baseline),
     }
+
+    if region:
+        from stroke_extraction import BASELINE_TEACHER_SHA256, RGB_PARENT_SHA256
+
+        if region["teacher_sha256"] != BASELINE_TEACHER_SHA256:
+            raise ValueError("Experiment B requires the frozen CalliPhase 70-epoch teacher")
+        if hashes["parent_checkpoint_sha256"] != RGB_PARENT_SHA256:
+            raise ValueError("Experiment B requires the original RGB checkpoint-14")
+        if region["pixel_masking"] or read_json(Path(args.target_cache) / "metadata.json").get("native_geometry") != "pad_square":
+            raise ValueError("Experiment B requires the RGB run's patch masks and pad_square geometry")
+    return hashes
 
 
 def check_eval_inputs(args, hashes):
@@ -821,44 +835,24 @@ def check_eval_inputs(args, hashes):
         _positive(baseline[key], f"S denominator {key}")
 
 
-def calibrate(args):
+def rgb_weights_fit(summaries):
+    """Use the existing fixed-batch gradient criteria for the previous RGB coefficients."""
+    norms = summaries["jt"]["decoder"]["norms"]
+    if not norms["pen"]["mean"] > 0:
+        return False
+    try:
+        check_gradient_ratio(norms["weighted_full"]["mean"] / norms["pen"]["mean"], 0.5,
+                             "decoder_full_pen_ratio", minimum=True)
+        for key in ("j_base_ratio", "h_j_ratio"):
+            check_gradient_ratio(summaries["jt"]["vit"][key], 0.5, key)
+    except ValueError:
+        return False
+    return True
+
+
+def fit_training_weights(args, model, dataset, samples, hashes, first, stage_paths):
     from tools.dual_gradient_probe import measure_batches
 
-    stages = ("initial", "lambda", "inner_j", "final")
-    destinations = [args.output] + [f"{args.output}.{s}.json" for s in stages]
-    if any(Path(path).exists() for path in destinations):
-        raise FileExistsError("calibration output/stages must be new files")
-    dataset = build_dataset(args)
-    samples = check_samples(args.samples, args)
-    hashes = current_hashes(args)
-    check_eval_inputs(args, hashes)
-    model, checkpoint = load_dual_model(
-        args.checkpoint, args.device, args.seed
-    )
-    if getattr(args, "stroke_region_weights", None):
-        model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
-    warm = checkpoint.get("dual_warmup", {})
-    if (
-        warm.get("status") != "validated"
-        or warm.get("parent_checkpoint_sha256")
-        != hashes["parent_checkpoint_sha256"]
-    ):
-        raise ValueError(
-            "validated head warm-up from the supplied ckpt14 is required"
-        )
-    for name in (
-        "sample_manifest_sha256",
-        "train_manifest_sha256",
-        "target_cache_sha256",
-    ):
-        if warm.get(name) != hashes[name]:
-            raise ValueError(f"warm-up used different inputs: {name}")
-    first = measure_batches(model, dataset, samples, args.device, epoch=0)
-    stage_paths = {
-        "initial": save_calibration_stage(
-            args.output, "initial", first, hashes,
-        ),
-    }
     weights = derive_weights(first)
     lambda_measurements = []
     if weights["lambda_full"] > 0.5:
@@ -908,6 +902,68 @@ def calibrate(args):
         * actual["weighted_j"]["mean"]
         / actual["weighted_h"]["mean"]
     )
+    return weights, lambda_measurements, j_measurements
+
+
+def calibrate(args):
+    from tools.dual_gradient_probe import measure_batches
+
+    stages = ("initial", "lambda", "inner_j", "final")
+    if getattr(args, "stroke_region_weights", None):
+        stages += ("previous_rgb",)
+    destinations = [args.output] + [f"{args.output}.{s}.json" for s in stages]
+    if any(Path(path).exists() for path in destinations):
+        raise FileExistsError("calibration output/stages must be new files")
+    dataset = build_dataset(args)
+    samples = check_samples(args.samples, args)
+    hashes = current_hashes(args)
+    check_eval_inputs(args, hashes)
+    model, checkpoint = load_dual_model(
+        args.checkpoint, args.device, args.seed
+    )
+    if getattr(args, "stroke_region_weights", None):
+        model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
+    warm = checkpoint.get("dual_warmup", {})
+    if (
+        warm.get("status") != "validated"
+        or warm.get("parent_checkpoint_sha256")
+        != hashes["parent_checkpoint_sha256"]
+    ):
+        raise ValueError(
+            "validated head warm-up from the supplied ckpt14 is required"
+        )
+    for name in (
+        "sample_manifest_sha256",
+        "train_manifest_sha256",
+        "target_cache_sha256",
+    ):
+        if warm.get(name) != hashes[name]:
+            raise ValueError(f"warm-up used different inputs: {name}")
+    first = measure_batches(model, dataset, samples, args.device, epoch=0)
+    stage_paths = {
+        "initial": save_calibration_stage(
+            args.output, "initial", first, hashes,
+        ),
+    }
+    prior_measured = []
+    prior = None
+    if getattr(args, "stroke_region_weights", None):
+        # Measured RGB regional run of 2026-12-02. Try its coefficients on B's
+        # actual graph before fitting anything to the changed reconstruction loss.
+        prior = dict(lambda_full=0.5, w_j=1.3675438415938395, w_h=4.3020376026871014,
+                     coef=dict(centroid=1.3898933795227724, logsigma=0.6716372230171574, shape=1.0))
+        apply_weights(model, prior)
+        prior_measured = measure_batches(model, dataset, samples, args.device, epoch=0, groups=("jt",))
+        stage_paths["previous_rgb"] = save_calibration_stage(
+            args.output, "previous_rgb", prior_measured, hashes, prior,
+        )
+    reuse_prior = prior is not None and rgb_weights_fit(weight_summary(prior_measured, prior))
+    if reuse_prior:
+        weights, lambda_measurements, j_measurements = prior, [], []
+    else:
+        weights, lambda_measurements, j_measurements = fit_training_weights(
+            args, model, dataset, samples, hashes, first, stage_paths,
+        )
     # Independently remeasure the final fixed outer and inner weights.
     apply_weights(model, weights)
     second = measure_batches(model, dataset, samples, args.device, epoch=0)
@@ -940,6 +996,8 @@ def calibrate(args):
             "evidence": "fixed-seed CUDA/bf16 backward repeats; forward exact",
         },
         "measurement_stage_files": stage_paths,
+        **({"rgb_coefficient_source": "previous_rgb" if reuse_prior else "calibrated_on_b"}
+           if prior is not None else {}),
         **weights,
         **hashes,
         "summary": summaries,

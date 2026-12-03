@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Train with the frozen teacher and the regional calibration.
+# Experiment B: original RGB model, patch masks and the frozen 70-epoch teacher.
 set -euo pipefail
 cd "$(dirname "$0")"
 export STROKE_REGION_WEIGHTS="${STROKE_REGION_WEIGHTS:-stroke_extraction/weights}"
+export NPROC="${NPROC:-2}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 exec bash finetune_dual_view_runb.sh "$@"

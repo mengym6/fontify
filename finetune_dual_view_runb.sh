@@ -18,10 +18,12 @@ FIXED_SAMPLES=${FIXED_SAMPLES:-$DUAL_ROOT/probe_samples.json}
 PREFLIGHT_MODE=(preflight)
 TRAIN_MODE=(--dual_view)
 REGION_CALIBRATION_SUFFIX=""
+VAL_IMAGE_LIMIT=76
 if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then
     PREFLIGHT_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
     TRAIN_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
-    REGION_CALIBRATION_SUFFIX="_stroke_regions"
+    REGION_CALIBRATION_SUFFIX="_stroke_rgb_b"
+    VAL_IMAGE_LIMIT=40
 fi
 TRAIN_CALIBRATION=${TRAIN_CALIBRATION:-$DUAL_ROOT/train_coef${REGION_CALIBRATION_SUFFIX}.json}
 EVAL_CALIBRATION=${EVAL_CALIBRATION:-$DUAL_ROOT/eval_coef.json}
@@ -129,5 +131,5 @@ PY
     --jieti_soft_fg linear --jieti_k_max 4 --jieti_pool 224 \
     --jieti_valid_ink 200 --jieti_pred_mass_ratio 0.1 \
     --fixed_pair_path "$FIXED_PAIRS" --s_baseline_path "$S_BASELINE" \
-    --vis_every_epoch --val_tb_image_limit 76 --val_tb_images_per_batch 2 \
+    --vis_every_epoch --val_tb_image_limit "$VAL_IMAGE_LIMIT" --val_tb_images_per_batch 2 \
     --grad_log_interval 1

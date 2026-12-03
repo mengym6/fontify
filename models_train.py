@@ -884,7 +884,7 @@ class Fontify(nn.Module):
         if region_teacher is None:
             required.update(("voro", "valid_parts"))
         else:
-            required.add("stroke_reference")
+            required.update(("stroke_reference", "has_bf"))
         if dual_targets is None or required.difference(dual_targets):
             raise ValueError("Dual-view forward requires all instance targets")
         has_jt = dual_targets["has_jt"].to(
@@ -894,22 +894,24 @@ class Fontify(nn.Module):
             raise ValueError("has_jt must have shape (B,)")
         if valid is None:
             valid = torch.ones_like(tgts)
-        pen_taps = self.forward_encoder(imgs, tgts, mask)
-        pen_prediction = self.forward_decoder(pen_taps)
-        full_prediction, full_mask, head = self._dual_full_prediction(
-            imgs, tgts, has_jt,
-        )
+        from util.pen_loss import observe_rgb_inputs
+        probe_rgb = region_teacher is not None and getattr(self, "measure_rgb_gradients", False)
+        with observe_rgb_inputs(self.decoder_pred[-1], probe_rgb) as rgb_inputs:
+            pen_taps = self.forward_encoder(imgs, tgts, mask)
+            pen_prediction = self.forward_decoder(pen_taps)
+            full_prediction, full_mask, head = self._dual_full_prediction(
+                imgs, tgts, has_jt,
+            )
         # The legacy loss changes its valid argument in place for ignored
         # samples. Independent copies keep both views' loss masks consistent.
         pen_valid, full_valid = valid.clone(), valid.clone()
         if region_teacher is not None:
-            from util.pen_loss import pixel_domain, region_pen_loss
+            from util.pen_loss import BF_WEIGHT, full_glyph_loss, pixel_domain, region_pen_loss
             pen_support = pixel_domain(mask, tgts, self.patch_size)
             pen = region_pen_loss(self, pen_prediction, tgts, pen_support, pen_valid, epoch)
             domains = region_teacher(full_prediction, tgts, dual_targets)
-            full_support = torch.zeros_like(pen_support)
-            full_support[:, :, -domains.bf.shape[-2]:] = domains.bf
-            full = region_pen_loss(self, full_prediction, tgts, full_support, full_valid, epoch)
+            full = full_glyph_loss(self, full_prediction, tgts, full_valid, domains.bf,
+                                   dual_targets["has_bf"], epoch)
             jieti, jparts, shield = self.dual_jieti_loss(
                 full_prediction, tgts, None,
                 dual_targets["instance_valid"] & domains.matched, has_jt,
@@ -972,8 +974,20 @@ class Fontify(nn.Module):
             "head_existence": head_parts["existence"],
             "head_class": head_parts["classification"],
         }
+        full_pixel = full[1]
+        if region_teacher is not None:
+            extra.update(R_pen=pen.pixel, E_pen=pen.edge, S_pen=pen.style,
+                         R_global=full.pixel, E_global=full.edge, S_global=full.style,
+                         R_BF=full.bf_local)
+            full_pixel = full.pixel + BF_WEIGHT * full.bf_local
+        if probe_rgb:
+            from util.pen_loss import rgb_gradient_diagnostics
+            second = (self.dual_lambda_full * full.total + self.jieti_loss_weight * jieti
+                      + self.dual_head_weight * head_loss)
+            extra.update(rgb_gradient_diagnostics(pen.total, second,
+                                                  (pen_prediction, full_prediction), rgb_inputs))
         return (
-            loss, pen[1] + self.dual_lambda_full * full[1],
+            loss, pen[1] + self.dual_lambda_full * full_pixel,
             pen[2] + self.dual_lambda_full * full[2],
             pen[3] + self.dual_lambda_full * full[3], pen[4],
             self.patchify(full_prediction), full_mask, full_prediction, extra,

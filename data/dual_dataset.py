@@ -248,6 +248,22 @@ class DualDataset(Dataset):
         )
         return np.any(layers[selected] > 0, axis=0).astype(np.uint8)
 
+    def _semantic_mask(self, upper, lower):
+        if upper is None or lower is None:
+            raise ValueError("Both BF rows must have semantic masks")
+        pixels = np.concatenate((upper, lower), axis=0)
+        if self.pixel_masking:
+            return pixels.astype(np.int64)
+        grid = self.image_size // self.patch_size
+        coverage = pixels.reshape(2 * grid, self.patch_size, grid, self.patch_size).mean((1, 3))
+        return (coverage > self.mask_coverage_threshold).astype(np.int64)
+
+    def _random_mask(self):
+        mask = np.asarray(self.masked_position_generator(), dtype=np.int64)
+        if self.pixel_masking:
+            mask = mask.repeat(self.patch_size, 0).repeat(self.patch_size, 1)
+        return mask
+
     def _transform_row(self, pair, crop, needs_targets):
         image = self._load_image(pair["image_path"])
         target = self._load_image(pair["target_path"], is_target=True)
@@ -325,21 +341,9 @@ class DualDataset(Dataset):
                 mask = np.zeros((2 * grid, grid), dtype=np.int64)
                 mask[grid:] = 1
             elif bottom["has_bf"]:
-                if upper[2] is None or lower[2] is None:
-                    raise ValueError("Both BF rows must have semantic masks")
-                pixels = np.concatenate((upper[2], lower[2]), axis=0)
-                grid = self.image_size // self.patch_size
-                if self.pixel_masking:
-                    mask = pixels.astype(np.int64)
-                else:
-                    coverage = pixels.reshape(
-                        2 * grid, self.patch_size, grid, self.patch_size
-                    ).mean((1, 3))
-                    mask = (coverage > self.mask_coverage_threshold).astype(np.int64)
+                mask = self._semantic_mask(upper[2], lower[2])
             else:
-                mask = np.asarray(self.masked_position_generator(), dtype=np.int64)
-                if self.pixel_masking:
-                    mask = mask.repeat(self.patch_size, 0).repeat(self.patch_size, 1)
+                mask = self._random_mask()
             expected = (
                 2 * self.image_size // self.patch_size,
                 self.image_size // self.patch_size,
@@ -363,6 +367,22 @@ class DualDataset(Dataset):
                 "geometry_seed": -1 if augmentation_seed is None else augmentation_seed,
                 "geometry_crop": torch.tensor(crop, dtype=torch.long),
             }
+            if self.stroke_references and not self.is_train:
+                # The historical full mask stays unchanged. Evaluation views use
+                # the training mask policy with a fixed seed for each pair.
+                with fixed_augmentation_seed(2 * index):
+                    random_mask = self._random_mask()
+                pen_mask = random_mask
+                if bottom["has_bf"]:
+                    with fixed_augmentation_seed(2 * index + 1):
+                        layers = [self._bf_mask(row) for row in (top, bottom)]
+                    if self.pixel_masking:
+                        layers = [np.logical_or(layer, np.asarray(self._load_image(
+                            row["target_path"], is_target=True).convert("L")) >= 230)
+                                  for row, layer in zip((top, bottom), layers)]
+                    pen_mask = self._semantic_mask(*layers)
+                sample.update(fixed_index=index, pen_mask=torch.from_numpy(pen_mask),
+                              random_mask=torch.from_numpy(random_mask))
             if self.stroke_references:
                 # The validation lower glyph can be a different record from the query.
                 jt_ids = self._cache_index[bottom["target_path"]]["annotation_ids"] if bottom["has_jt"] else []

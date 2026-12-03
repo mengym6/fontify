@@ -48,6 +48,7 @@ def unpack_batch(batch, device):
         }
         if "stroke_reference" in batch:
             labels["stroke_reference"] = batch["stroke_reference"]
+            labels["has_bf"] = batch["has_bf"].to(device, non_blocking=True)
         return (*inputs, {"dual_targets": labels})
     inputs = list(batch[:4])
     labels = {}
@@ -95,7 +96,14 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
     ).to(device)
     sums = torch.zeros(8, dtype=torch.float64, device=device)
     region_teacher = getattr(raw, "stroke_regions", None)
-    region_sums = torch.zeros(5, dtype=torch.float64, device=device)
+    if region_teacher is not None:
+        from util.pen_loss import full_glyph_loss
+        from util.stroke_rgb_validation import (
+            Metrics, collect_quality, preview_png, validation_views, write_previews,
+        )
+        rgb_metrics = Metrics(device)
+        region_j = torch.zeros((), dtype=torch.float64, device=device)
+        previews = {}
     frames = []
     image_count = 0
     image_limit = getattr(args, "val_tb_image_limit", 0)
@@ -118,18 +126,26 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
         l1 = l1 / (area.sum((1, 2, 3)) + 1e-2)
         has_jt = batch["has_jt"].to(device).bool()
         if region_teacher is not None:
-            from util.pen_loss import region_pen_loss
             domains = region_teacher(pred, target, batch)
-            bf_support = torch.zeros_like(pixel_mask[:, :1], dtype=torch.bool)
-            bf_support[:, :, -domains.bf.shape[-2]:] = domains.bf
-            pen = region_pen_loss(raw, pred, target, bf_support, valid, epoch)
+            has_bf = batch["has_bf"].to(device)
+            parts = batch["instance_valid"].to(device) & has_jt[:, None]
+            full = full_glyph_loss(raw, pred, target, valid, domains.bf, has_bf, epoch)
             _, details, _ = raw.dual_jieti_loss(
-                pred, target, None, batch["instance_valid"].to(device) & domains.matched,
-                has_jt, region_masks=(domains.gen_parts, domains.gt_parts),
+                pred, target, None, parts & domains.matched, has_jt,
+                region_masks=(domains.gen_parts, domains.gt_parts),
             )
-            region_sums[0] += details["per_sample"].sum()
-            for dest, term in enumerate(pen[:4], start=1):
-                region_sums[dest] += term * len(l1)
+            region_j += details["per_sample"].sum()
+            for key, term in (("R_global", full.pixel), ("R_BF", full.bf_local),
+                              ("E_global", full.edge), ("S_global", full.style), ("L_full", full.total)):
+                rgb_metrics.add(key, term * len(l1), len(l1))
+            collect_quality(rgb_metrics, pred, target, valid, domains, parts)
+            views = validation_views(raw, batch, image, target, valid, epoch, rgb_metrics)
+            if log_writer is not None or getattr(args, "vis_every_epoch", False) or getattr(args, "log_dir", None):
+                for i, sample_index in enumerate(batch["fixed_index"].tolist()):
+                    if sample_index in range(0, 80, 2):
+                        previews[sample_index] = preview_png(
+                            i, image, target, pred, pixel_mask, bool(has_bf[i]), views, domains,
+                        )
         sums[0] += l1.sum()
         sums[1] += len(l1)
         sums[2] += l1[has_jt].sum()
@@ -146,6 +162,8 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
                 )
                 sums[6] += value.double()
                 sums[7] += 1
+        if region_teacher is not None:
+            continue
         save_grid = (misc.is_main_process()
                      and getattr(args, "vis_every_epoch", False))
         show_count = min(images_per_batch, len(l1))
@@ -167,7 +185,7 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
     if misc.is_dist_avail_and_initialized():
         torch.distributed.all_reduce(sums)
         if region_teacher is not None:
-            torch.distributed.all_reduce(region_sums)
+            torch.distributed.all_reduce(region_j)
     if not torch.isfinite(sums).all():
         raise FloatingPointError('nonfinite dual-view validation values')
     if any(sums[index] <= 0 for index in (1, 3, 5, 7)):
@@ -180,10 +198,10 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
         "n_jt": sums[3].item(), "n_bf": sums[5].item(),
     }
     if region_teacher is not None:
-        result["stroke_region_J"] = (region_sums[0] / sums[3]).item()
-        for i, name in enumerate(("pen", "pixel", "vgg", "edge"), start=1):
-            result["stroke_region_" + name] = (region_sums[i] / sums[1]).item()
-    if not all(np.isfinite(value) for value in result.values()):
+        result["stroke_region_J"] = (region_j / sums[3]).item()
+        result.update(rgb_metrics.result())
+        write_previews(previews, log_writer, args, epoch)
+    if not all(np.isfinite(value) for value in result.values() if value is not None):
         raise FloatingPointError('nonfinite dual-view validation result')
     if frames:
         vis_dir = Path(args.output_dir) / "vis"

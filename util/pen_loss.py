@@ -1,7 +1,24 @@
-"""Original Fontify pen terms, reduced on an explicit pixel support."""
+"""Run B RGB reconstruction on the stacked canvas and its lower target glyph."""
+
+from contextlib import contextmanager
+from typing import NamedTuple
 
 import torch
 from torch.nn import functional as F
+
+
+from stroke_extraction import BF_WEIGHT
+
+EPS = 1e-8
+
+
+class PenLoss(NamedTuple):
+    total: torch.Tensor
+    pixel: torch.Tensor   # Base reconstruction only.
+    style: torch.Tensor
+    edge: torch.Tensor
+    adv: torch.Tensor
+    bf_local: torch.Tensor
 
 
 def pixel_error(kind, pred, target):
@@ -21,37 +38,81 @@ def pixel_domain(mask, target, patch_size):
     if mask.numel() == b * h * w:
         return mask.reshape(b, 1, h, w).bool()
     patches = mask.reshape(b, 1, h // patch_size, w // patch_size)
-    return (
-        patches.repeat_interleave(patch_size, 2).repeat_interleave(patch_size, 3).bool()
-    )
+    return patches.repeat_interleave(patch_size, 2).repeat_interleave(patch_size, 3).bool()
+
+
+def masked_mean(error, mask):
+    """One mean per glyph. A zero-area glyph contributes zero to the batch mean."""
+    return (error * mask).sum((1, 2, 3)) / (mask.sum((1, 2, 3)) + EPS)
+
+
+def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight):
+    def vgg_input(canvas):
+        return F.interpolate(canvas, size=(224, 224), mode="bilinear",
+                             align_corners=False, antialias=True)
+
+    style = model.vgg_loss(vgg_input(pred), vgg_input(target))
+    _, edge_weight = model.get_dynamic_loss_weights(epoch)
+    total = (pixel + getattr(model, "style_weight", 1.0) * style
+             + edge_weight * edge + bf_weight * local)
+    return PenLoss(total, pixel, style, edge, pred.new_zeros(()), local)
 
 
 def region_pen_loss(model, pred, target, support, valid, epoch):
-    support = support.bool() & valid.bool().all(1, keepdim=True)
-    # True surrounding image is context for Sobel/VGG. Outside pixels have zero
-    # generator gradient, and the mask boundary introduces no black fill edge.
+    """Forward 1 keeps the original masked pixel and contextual Edge terms."""
     with torch.autocast(device_type=pred.device.type, enabled=False):
         pred, target = pred.float(), target.float()
+        support = support.bool() & valid.bool().all(1, keepdim=True)
         composite = torch.where(support, pred, target)
-        weight = support.float()
-        area = weight.sum((1, 2, 3)).clamp_min(1)
-        error = pixel_error(model.loss_func, composite, target).mean(1, keepdim=True)
-        pixel = ((error * weight).sum((1, 2, 3)) / area).mean()
-        edge_error = (
-            model.improved_edge_detection(composite)
-            - model.improved_edge_detection(target)
-        ).abs()
-        edge = ((edge_error * weight).sum((1, 2, 3)) / area).mean()
-        size = (224, 224)
+        pixel = masked_mean(pixel_error(model.loss_func, pred, target).mean(1, True), support).mean()
+        edge = masked_mean((model.improved_edge_detection(composite)
+                            - model.improved_edge_detection(target)).abs(), support).mean()
+        return _terms(model, pred, target, pixel, edge, pred.new_zeros(()), epoch, 0.0)
 
-        def vgg_input(img):
-            return F.interpolate(
-                img, size=size, mode="bilinear", align_corners=False, antialias=True
-            )
 
-        style = model.vgg_loss(
-            vgg_input(composite), vgg_input(target), region_mask=weight
+def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_WEIGHT):
+    """Experiment B. Average RGB channels, normalize each domain, then average glyphs."""
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred, target = pred.float(), target.float()
+        lower = pred.shape[2] // 2
+        pg, gt = pred[:, :, lower:], target[:, :, lower:]
+        full = valid[:, :, lower:].bool().all(1, keepdim=True)
+        if bf.shape != full.shape or has_bf.shape != (pred.shape[0],):
+            raise ValueError("BF support or label shape differs from the lower glyph batch")
+        union = full & bf.bool() & has_bf.to(pred.device).bool()[:, None, None, None]
+        error = pixel_error("smoothl1", pg, gt).mean(1, keepdim=True)
+        pixel = masked_mean(error, full).mean()
+        local = masked_mean(error, union).mean()
+        edge = masked_mean((model.improved_edge_detection(torch.where(full, pg, gt))
+                            - model.improved_edge_detection(gt)).abs(), full).mean()
+        return _terms(model, pred, target, pixel, edge, local, epoch, bf_weight)
+
+
+@contextmanager
+def observe_rgb_inputs(layer, enabled):
+    """Capture the inputs of the existing 1x1 RGB projection once per epoch."""
+    features = []
+    handle = None
+    if enabled:
+        handle = layer.register_forward_pre_hook(
+            lambda module, inputs: features.append(inputs[0].detach())
         )
-        _, edge_weight = model.get_dynamic_loss_weights(epoch)
-        total = pixel + getattr(model, "style_weight", 1.0) * style + edge_weight * edge
-    return total, pixel, style, edge, pred.new_zeros(())
+    try:
+        yield features
+    finally:
+        if handle is not None:
+            handle.remove()
+
+
+def rgb_gradient_diagnostics(pen, second, predictions, features):
+    """Read gradients at the outputs, before DDP wraps the returned loss.
+
+    Contract them with the recorded input features to get both contributions
+    to the same 1x1 convolution weights, without visiting any parameter hooks.
+    """
+    gradients = torch.autograd.grad((pen, second), predictions, retain_graph=True)
+    with torch.no_grad(), torch.autocast(device_type=pen.device.type, enabled=False):
+        a, b = [torch.einsum("bohw,bihw->oi", grad.float(), feature.float()).flatten()
+                for grad, feature in zip(gradients, features)]
+        return {"rgb_grad_F1": a.norm(), "rgb_grad_F2": b.norm(),
+                "rgb_grad_cosine": F.cosine_similarity(a, b, dim=0)}

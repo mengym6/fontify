@@ -308,6 +308,8 @@ def train_one_epoch(model: torch.nn.Module,
         bool_masked_pos = bool_masked_pos.to(device, non_blocking=True, dtype=torch.bfloat16)
         valid = valid.to(device, non_blocking=True, dtype=torch.bfloat16)
 
+        if getattr(args, "stroke_region_weights", None):
+            raw_model.measure_rgb_gradients = data_iter_step == 0
         with torch.cuda.amp.autocast(dtype=torch.bfloat16):
             (
                 loss,
@@ -323,6 +325,14 @@ def train_one_epoch(model: torch.nn.Module,
                 samples, targets, bool_masked_pos=bool_masked_pos,
                 valid=valid, epoch=epoch, no_gan=args.no_gan, **jieti_kwargs
             )
+
+        if jieti_extra is not None and "rgb_grad_F1" in jieti_extra:
+            for key in ("rgb_grad_F1", "rgb_grad_F2", "rgb_grad_cosine"):
+                value = jieti_extra[key]
+                reduced = misc.all_reduce_mean(value.item())
+                metric_logger.update(**{key: reduced})
+                if log_writer is not None:
+                    log_writer.add_scalar("train/" + key, reduced, epoch)
 
         if not args.no_gan:
             raw_model = model.module if hasattr(model, "module") else model
@@ -423,6 +433,7 @@ def train_one_epoch(model: torch.nn.Module,
         # Match the contributions actually added to the generator loss.
         loss_edge_reduce = misc.all_reduce_mean(loss_edge * edge_weight)
         loss_adv_reduce = misc.all_reduce_mean(adv_loss * adv_weight)
+        rgb_detail = {}
         if jieti_extra is not None:
             # 结体项写进 TensorBoard：J 及三分项、屏蔽次数。
             jieti_reduce = {
@@ -432,6 +443,10 @@ def train_one_epoch(model: torch.nn.Module,
             metric_logger.update(jieti_J=jieti_reduce["J"])
             metric_logger.update(jieti_shield=jieti_reduce["shield"])
             if getattr(args, "dual_view", False):
+                if "R_global" in jieti_extra:
+                    for key in ("R_pen", "E_pen", "S_pen", "R_global", "E_global", "S_global", "R_BF"):
+                        rgb_detail[key] = misc.all_reduce_mean(jieti_extra[key].detach().item())
+                    metric_logger.update(**rgb_detail)
                 for key in ("L_pen", "L_full", "L_H"):
                     metric_logger.update(**{
                         f"dual_{key}": misc.all_reduce_mean(
@@ -458,7 +473,8 @@ def train_one_epoch(model: torch.nn.Module,
                     f"{pre_clip_grad_norm if pre_clip_grad_norm is not None else float('nan'):.6f} "
                     f"grad_post_clip: "
                     f"{post_clip_grad_norm if post_clip_grad_norm is not None else float('nan'):.6f}\n")
-        if log_writer is not None and (data_iter_step + 1) % accum_iter == 0:
+        write_tb = log_writer is not None and (data_iter_step + 1) % accum_iter == 0
+        if write_tb:
             """ We use epoch_1000x as the x-axis in tensorboard.
             This calibrates different curves when batch size changes.
             """
@@ -510,9 +526,13 @@ def train_one_epoch(model: torch.nn.Module,
                             * jieti_extra["L_H"].detach().item()
                         ),
                     })
-            log_writer.add_scalars('train_loss_detail', detail, epoch_1000x)
+            if rgb_detail:
+                for key, value in {**detail, **rgb_detail}.items():
+                    log_writer.add_scalar("train/" + key, value, epoch_1000x)
+            else:
+                log_writer.add_scalars('train_loss_detail', detail, epoch_1000x)
 
-
+        if write_tb and not rgb_detail:
             with torch.no_grad():
                 imagenet_mean = np.array([0.485, 0.456, 0.406])
                 imagenet_std = np.array([0.229, 0.224, 0.225])
