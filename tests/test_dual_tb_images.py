@@ -180,6 +180,18 @@ def test_epoch_validation_scalars_share_the_regional_run(tmp_path):
     assert {p.parent for p in tmp_path.rglob("events.out.tfevents.*")} == {tmp_path}
 
 
+def test_rgb_validation_writes_current_names_and_skips_empty_support():
+    from engine_train import write_validation_scalars
+
+    writer = RecordingWriter()
+    writer.flush = lambda: None
+    stats = {"loss": .75, "S": 2.5, "R_global": .7, "R_BF": .31,
+             "stroke_region_J": .6, "BF_foreground_L1": None}
+    write_validation_scalars(writer, stats, epoch=0, regional=True)
+    assert set(writer.scalars) == {"validation/" + k for k, v in stats.items() if v is not None}
+    assert not writer.scalar_groups
+
+
 def test_training_preview_keeps_legacy_unpatchify_contract():
     mask = torch.zeros(1, 32)
     patches = torch.rand(1, 32, 12)

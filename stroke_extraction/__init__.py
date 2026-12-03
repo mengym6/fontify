@@ -1,1 +1,5 @@
 """Frozen CalliPhase region extraction for Run B training."""
+
+BF_WEIGHT = 1.0
+BASELINE_TEACHER_SHA256 = "9978cd311ffb31338b988ff3b81bf207652e1aa035bf7b65afd546c50a555d78"
+RGB_PARENT_SHA256 = "339ae9781f4f3831b9c97a19f3c5160c72fa790dbc82157d1d7d6ddf7be17dac"

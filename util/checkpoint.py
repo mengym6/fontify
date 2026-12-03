@@ -3,6 +3,18 @@
 from collections.abc import Mapping
 
 
+def read_rgb_checkpoint(path):
+    """Read Fontify tensor/optimizer states and the saved argparse namespace on CPU."""
+    import argparse
+    import torch
+
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals([argparse.Namespace]):
+            return torch.load(path, map_location="cpu", weights_only=True)
+    # Older training environments predate the restricted loader's allowlist.
+    return torch.load(path, map_location="cpu")
+
+
 def checkpoint_args(checkpoint):
     """Accept both argparse namespaces and JSON-compatible argument dictionaries."""
     args = checkpoint.get("args")

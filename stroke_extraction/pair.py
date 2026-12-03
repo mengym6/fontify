@@ -270,7 +270,7 @@ class PairPipeline:
         return result
 
     @torch.no_grad()
-    def predict(self, s, warped=None):
+    def predict(self, s, warped=None, *, include_extras=True):
         # Forward every ordinary reference through the public reproduced method verbatim.
         indices = s["bf_indices"]
         masks = np.zeros_like(s["anchors"], dtype=bool)
@@ -290,7 +290,7 @@ class PairPipeline:
         if any(ref["level"] == "JT" for ref in s["refs"]):
             field = self.registration_grid(s)
             polygons = self.jt_polygons(s, field[0])
-        proposals = novel_ink(s)
+        proposals = novel_ink(s) if include_extras else []
         extra_masks = []
         if proposals:
             if warped is None:
