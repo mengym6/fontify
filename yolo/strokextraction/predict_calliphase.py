@@ -26,9 +26,7 @@ def main():
         row = json.loads(a.input.read_text())
     s = inputs(a.data, row.get("inputs", row))
     pipeline = load_pipeline(a.upstream, a.weights, a.device)
-    result = pipeline.predict(s)
-    if a.local_missing:
-        result["missing_segments"] = pipeline.missing_segments(s)
+    result = pipeline.predict(s, include_local_missing=a.local_missing)
     result["pair_id"] = row.get("pair_id")
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(json.dumps(export_result(result, s["wh"]), ensure_ascii=False, indent=2) + "\n")

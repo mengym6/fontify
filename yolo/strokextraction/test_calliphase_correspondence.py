@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 from pycocotools import mask as coco
 
-from calliphase_correspondence import reconcile_registered_ink
+from calliphase_correspondence import missing_residuals, reconcile_registered_ink
 from calliphase_io import SIZE, export_result
 
 
@@ -92,6 +92,55 @@ class RegisteredInkTest(unittest.TestCase):
                                       tail | independent)
         self.assertFalse((result[0] & (tail | independent)).any())
         self.assertEqual(owners[0]["gt_region_id"], "middle-horizontal")
+
+
+class MissingInkTest(unittest.TestCase):
+    def setUp(self):
+        y, x = np.indices((SIZE, SIZE))
+        self.grid = np.stack([x + 10, y], axis=-1).astype(np.float32)
+        self.gt = rectangle(20, 30, 60, 33)
+        self.gen = rectangle(30, 30, 70, 33)
+        self.sample = dict(gt=self.gt, gen=self.gen, refs=[{"id": "A"}], bf_indices=[0], anchors=[self.gt])
+        self.candidate = dict(target_mask=self.gt)
+
+    def remaining(self, observed, status="matched"):
+        by_ref = [dict(gt_region_id="A", status=status, target_mask=observed)]
+        return [mask for _, mask in missing_residuals(self.sample, self.grid, by_ref, [self.candidate])]
+
+    def test_intact_translated_stroke_is_not_missing(self):
+        self.assertEqual(self.remaining(self.gen), [])
+        self.assertTrue(self.gt.any())
+
+    def test_neighbour_ink_cannot_explain_an_absent_reference(self):
+        for observed, status in [(None, "missing"), (rectangle(90, 30, 110, 33), "matched")]:
+            with self.subTest(status=status):
+                [mask] = self.remaining(observed, status)
+                np.testing.assert_array_equal(mask, self.gt)
+
+    def test_unsupported_gap_stays_in_gt_coordinates(self):
+        self.gen[:, 60:68] = False
+        [mask] = self.remaining(self.gen)
+        np.testing.assert_array_equal(mask, rectangle(52, 30, 56, 33))
+
+    def test_unknown_grid_cannot_clear_a_candidate(self):
+        self.grid[self.gt] = np.nan
+        [mask] = self.remaining(self.gen)
+        np.testing.assert_array_equal(mask, self.gt)
+
+    def test_warp_onto_an_existing_neighbour_cannot_erase_a_true_gap(self):
+        # Both strokes exist in GT; in GEN only the right-hand one survives.
+        lost = rectangle(20, 30, 25, 33)
+        neighbour = rectangle(30, 30, 35, 33)
+        self.sample.update(gt=lost | neighbour, gen=neighbour, refs=[], bf_indices=[], anchors=[])
+        [(_, mask)] = missing_residuals(self.sample, self.grid, [], [dict(target_mask=lost)])
+        np.testing.assert_array_equal(mask, lost)
+
+    def test_tolerance_alone_does_not_prove_that_a_thin_gap_is_visible(self):
+        line = rectangle(20, 30, 45, 31)
+        neighbouring = rectangle(30, 31, 55, 32)
+        self.sample.update(gt=line, gen=neighbouring, refs=[], bf_indices=[], anchors=[])
+        [(_, mask)] = missing_residuals(self.sample, self.grid, [], [dict(target_mask=line)])
+        np.testing.assert_array_equal(mask, line)
 
 
 if __name__ == "__main__":

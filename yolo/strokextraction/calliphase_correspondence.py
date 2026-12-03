@@ -34,6 +34,65 @@ def _components(mask):
         yield labels == label
 
 
+def _near_gen_ink(ink, mapped_xy):
+    """Look for observed GEN ink near the forward-mapped GT pixel centers."""
+    y, x = np.nonzero(ink)
+    supported = np.zeros(len(mapped_xy), dtype=bool)
+    inside = (np.isfinite(mapped_xy).all(axis=1) & (mapped_xy >= 0).all(axis=1)
+              & (mapped_xy <= [ink.shape[1] - 1, ink.shape[0] - 1]).all(axis=1))
+    if len(x) and inside.any():
+        distances, _ = cKDTree(np.column_stack((x, y))).query(mapped_xy[inside])
+        supported[inside] = distances <= MAX_DISTANCE_PX
+    return supported
+
+
+def missing_residuals(sample, grid_xy, by_ref, candidates):
+    """Yield (raw candidate, retained GT mask) using the forward GT→GEN field."""
+    if not candidates:
+        return
+    yy, xx = np.nonzero(np.logical_or.reduce([v["target_mask"] for v in candidates]))
+    mapped = grid_xy[yy, xx]
+    visible = sample["gen"] > 0.5
+    global_support = _near_gen_ink(visible, mapped)
+    owners = np.zeros(len(xx), dtype=np.int32)
+    same_id = np.zeros(len(xx), dtype=bool)
+    observed = {q["gt_region_id"]: q for q in by_ref}
+    for i in sample["bf_indices"]:
+        inside = sample["anchors"][i][yy, xx].astype(bool)
+        if not inside.any():
+            continue
+        owners[inside] += 1
+        ref = observed[sample["refs"][i]["id"]]
+        if ref["status"] == "matched" and ref["target_mask"] is not None:
+            same_id[inside] |= _near_gen_ink(visible & ref["target_mask"], mapped[inside])
+    support = np.zeros_like(visible)
+    support[yy, xx] = global_support & ((owners == 0) | ((owners == 1) & same_id))
+    # The tolerance also reaches across thin, genuine gaps. Only remove a candidate
+    # if a majority of its mapped centers actually land on visible GEN ink.
+    center_ink = np.zeros_like(visible)
+    usable = support[yy, xx]
+    gx, gy = np.rint(mapped[usable]).astype(np.intp).T
+    center_ink[yy[usable], xx[usable]] = visible[gy, gx]
+    # A local erasure can bend the field onto an already existing neighbour.
+    # For an actually emptied location, seek independent evidence of ink gained
+    # near its mapped destination before accepting displacement as an explanation.
+    emptied = (sample["gt"] > 0.5) & ~visible
+    gained = visible & (sample["gt"] <= 0.5)
+    moved_to_new_ink = np.zeros_like(visible)
+    moved_to_new_ink[yy[usable], xx[usable]] = _near_gen_ink(gained, mapped[usable])
+    for item in candidates:
+        original = item["target_mask"]
+        area = np.count_nonzero(original)
+        if (np.count_nonzero(original & support) < MIN_CANDIDATE_SUPPORT * area
+                or np.count_nonzero(original & center_ink) * 2 <= area
+                or ((original & emptied).any() and not (original & moved_to_new_ink).any())):
+            yield item, original
+            continue
+        for patch in _components(original & ~support):
+            if patch.sum() >= 5:  # Same minimum observable component size as the reverse head.
+                yield item, patch
+
+
 def reconcile_registered_ink(sample, grid_xy, masks, presence, extras, jt_polygons):
     """Return BF masks, residual extras and attributed/ambiguous registered ink.
 

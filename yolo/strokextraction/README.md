@@ -72,9 +72,15 @@ python train_calliphase.py --stroke-specialist --weights weights --epochs 40 10 
 
 - `by_ref` 给出 GT ID 和对应的 GEN 区域，BF 包含实际补回的像素。
 - `registered_regions` 给出本次重分的候选像素、来源序号及 BF/JT 归属。`status="unresolved"` 表示有整字配准支持但语义身份待定，其 `gt_region_id` 为空。
-- `extras` 保留独立新增或剩余墨迹。反向局部缺损查询沿用其空参考列表的推理路径。评测同时报告有标签可核对的归属像素落入同 ID 真值的比例。
+- `extras` 保留独立新增或剩余墨迹。评测同时报告有标签可核对的归属像素落入同 ID 真值的比例。
 
 运行 `python -m unittest test_calliphase_correspondence` 可检查身份、局部补回和像素保留。当前服务器 70 轮训练和随附评测仍按开跑时的版本执行。
+
+### v2.1 局部缺损
+
+`--local-missing` 先通过反向查询在 GT 上提出缺损候选，再沿正向 SDNet 配准场检查该段在 GEN 中的位置。BF 锚点覆盖的像素要求有唯一参考和同 ID 的可见墨迹支持。候选至少有 80% 的像素能在映射位置 2 像素内找到支持，且过半映射中心实际落在 GEN 墨迹上，才去除已由位移解释的部分。如果原位置确有墨迹消失，还要求在候选映射位置附近能看到新出现的墨迹，以降低配准借用邻笔的风险。剩余区域按至少 5 个网络像素的连通块在 GT 原坐标输出，重新计算相交的参考 ID。
+
+正向输出沿用 `prediction_version="v2"`；启用该查询时额外写出 `local_missing_version="v2.1"`。Python 入口为 `model.predict(sample, include_local_missing=True)`，一次调用复用正向配准场。原 `missing_segments(sample)` 接口也可单独使用。
 
 ## 最终结果
 

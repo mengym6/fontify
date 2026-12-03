@@ -278,18 +278,17 @@ class PairPipeline:
             bf_types=s["bf_types"][:0],
         )
         result = self.predict(reverse)["extras"]
-        for item in result:
-            item["status"] = "missing_segment"
-            mask = item["target_mask"]
-            item["gt_region_ids"] = [
-                s["refs"][i]["id"]
-                for i in s["bf_indices"]
-                if (mask & s["anchors"][i]).sum() >= 0.25 * mask.sum()
-            ]
-        return result
+        return [self.missing_item(s, item, item["target_mask"]) for item in result]
+
+    @staticmethod
+    def missing_item(s, item, mask):
+        min_overlap = 0.25 * mask.sum()
+        ids = [s["refs"][i]["id"] for i in s["bf_indices"]
+               if np.count_nonzero(mask & s["anchors"][i]) >= min_overlap]
+        return dict(item, status="missing_segment", target_mask=mask, gt_region_ids=ids)
 
     @torch.no_grad()
-    def predict(self, s, warped=None):
+    def predict(self, s, warped=None, *, include_local_missing=False):
         # Forward every ordinary reference through the public reproduced method verbatim.
         indices = s["bf_indices"]
         masks = np.zeros_like(s["anchors"], dtype=bool)
@@ -319,4 +318,7 @@ class PairPipeline:
                 [self.net.extract_net(*(x[n : n + 8] for x in packed)) for n in range(0, len(cuts), 8)]
             )
             extra_masks = self.net._ExtractStroke__to_original_stroke(logits.sigmoid() > 0.5, cuts)
-        return decode(s, masks, proposals, extra_masks, polygons)
+        result = decode(s, masks, proposals, extra_masks, polygons)
+        if include_local_missing:
+            result["missing_segments"] = self.missing_segments(s)
+        return result

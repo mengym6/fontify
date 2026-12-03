@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from calliphase_correspondence import reconcile_registered_ink
+from calliphase_correspondence import missing_residuals, reconcile_registered_ink
 from calliphase_io import SIZE, decode, extra_target_masks, matched_ink_geometry, supervision
 from calliphase_model_io import PairPipeline
 
@@ -14,6 +14,7 @@ from calliphase_model_io import PairPipeline
 # State dict layout is shared by both inference versions.
 FORMAT = "calliphase_presence_extra_v1"
 PREDICTION_VERSION = "v2"
+LOCAL_MISSING_VERSION = "v2.1"
 HEAD_NAMES = ("extra_head", "presence_head")
 PRESENCE_LOSS_WEIGHT = 0.1
 POSITIVE_MASK_LOSS_WEIGHT = 1.0
@@ -152,7 +153,7 @@ class SpecialistPipeline(PairPipeline):
             yield loss, len(ids)
 
     @torch.no_grad()
-    def predict(self, s, warped=None):
+    def predict(self, s, warped=None, *, include_local_missing=False):
         indices = s["bf_indices"]
         field = self.registration_grid(s) if s["refs"] else None
         if warped is None:
@@ -188,4 +189,20 @@ class SpecialistPipeline(PairPipeline):
                 if item["gt_region_id"] in repaired_ids:
                     item.update(matched_ink_geometry(updated[i], s["anchors"][i], s["wh"]))
         result.update(prediction_version=PREDICTION_VERSION, extras=extras, registered_regions=registered)
+        if include_local_missing:
+            candidates = super().missing_segments(s)
+            result["local_missing_version"] = LOCAL_MISSING_VERSION
+            result["missing_segments"] = []
+            if candidates:
+                if field is None:
+                    field = self.registration_grid(s)
+                grid_xy = ((field[0][0] + 1) * ((SIZE - 1) / 2)).cpu().numpy()
+                result["missing_segments"] = [
+                    self.missing_item(s, item, patch)
+                    for item, patch in missing_residuals(s, grid_xy, result["by_ref"], candidates)
+                ]
         return result
+
+    @torch.no_grad()
+    def missing_segments(self, s):
+        return self.predict(s, include_local_missing=True)["missing_segments"]

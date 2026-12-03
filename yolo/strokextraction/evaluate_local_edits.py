@@ -106,8 +106,8 @@ def main():
         s = inputs(a.data, row["inputs"])
         lab = row["supervision"]
         recipe = row["provenance"]["recipe"]
-        result = model.predict(s)
-        missing = model.missing_segments(s)
+        result = model.predict(s, include_local_missing=True)
+        missing = result["missing_segments"]
         for kind, pred in [("extra", result["extras"]), ("missing_segment", missing)]:
             field = "extras" if kind == "extra" else "missing_segments"
             truth = [target_ink(s, x) for x in lab.get(field, [])]
