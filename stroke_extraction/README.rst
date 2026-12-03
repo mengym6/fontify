@@ -1,7 +1,7 @@
 Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
 ============================================
 
-此分支基于接入 StrokeExtraction 的 RGB 提交
+实验 B 的版本号为 ``fontify-stroke-v2``。此分支基于接入 StrokeExtraction 的 RGB 提交
 ``b2478074399a5e4687d0e8a2b0b9739b1e7db82a``。保留原 ViT、RGB Decoder、
 结体 Head、残差 Fusion 和双前向。单独生成时无需区域提取器。
 
@@ -54,7 +54,7 @@ Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
 
 默认两卡、每卡 batch 2、累积 16 次、有效 batch 64、seed 0、51 轮，
 AdamW、学习率 0.00195699、warmup 10 轮。训练输出默认在
-``models/finetune_dual_view_runb_stroke_rgb_b/``，禁止复用旧输出目录。
+``models/fontify-stroke-v2/``，禁止复用旧输出目录。
 ``tools/dual_gradient_probe.py`` 可用同一标定文件和教师参数复核参数组梯度。
 
 固定验证与诊断
