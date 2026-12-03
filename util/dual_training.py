@@ -98,11 +98,14 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
     region_sums = torch.zeros(5, dtype=torch.float64, device=device)
     frames = []
     image_count = 0
-    image_limit = getattr(args, "val_tb_image_limit", 0)
+    region_cards = bool(getattr(args, "stroke_region_weights", None))
+    image_limit = 40 if region_cards else getattr(args, "val_tb_image_limit", 0)
+    image_tag = (f"epoch:{epoch:03d}/validation" if region_cards
+                 else f"epoch:{epoch} val x; im_masked; y; tgt")
     images_per_batch = max(1, getattr(args, "val_tb_images_per_batch", 1))
     image_frequency = max(1, getattr(args, "val_tb_image_freq", 1))
     write_tb = (log_writer is not None and misc.is_main_process()
-                and (epoch + 1) % image_frequency == 0)
+                and (region_cards or (epoch + 1) % image_frequency == 0))
     for batch in data_loader:
         image = batch["image"].to(device)
         target = batch["target"].to(device)
@@ -148,7 +151,8 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
                 sums[7] += 1
         save_grid = (misc.is_main_process()
                      and getattr(args, "vis_every_epoch", False))
-        show_count = min(images_per_batch, len(l1))
+        # The regional card takes consecutive samples from rank 0's fixed shard.
+        show_count = len(l1) if region_cards else min(images_per_batch, len(l1))
         if image_limit > 0:
             show_count = min(show_count, max(0, image_limit - image_count))
         grid_count = min(max(0, 4 - len(frames)), len(l1)) if save_grid else 0
@@ -158,8 +162,7 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
             )
             if write_tb and index < show_count:
                 log_writer.add_image(
-                    f"epoch:{epoch} val x; im_masked; y; tgt",
-                    frame, image_count, dataformats="HWC",
+                    image_tag, frame, image_count, dataformats="HWC",
                 )
                 image_count += 1
             if index < grid_count:

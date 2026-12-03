@@ -25,15 +25,17 @@ class RecordingWriter:
 
     def __init__(self):
         self.images = []
+        self.scalars = []
+        self.scalar_groups = []
 
     def add_image(self, tag, value, step, **kwargs):
         self.images.append((tag, np.array(value), step))
 
-    def add_scalar(self, *args, **kwargs):
-        pass
+    def add_scalar(self, tag, *args, **kwargs):
+        self.scalars.append(tag)
 
-    def add_scalars(self, *args, **kwargs):
-        pass
+    def add_scalars(self, tag, *args, **kwargs):
+        self.scalar_groups.append(tag)
 
 
 def validation_args(tmp_path, **overrides):
@@ -122,6 +124,34 @@ def test_real_tensorboard_events_contain_76_distinct_samples(tmp_path):
     assert not (tmp_path / "vis").exists()
 
 
+def test_regional_validation_card_uses_first_40_consecutive_samples_each_epoch(tmp_path):
+    args = validation_args(
+        tmp_path, stroke_region_weights="weights", val_tb_image_limit=76,
+        val_tb_images_per_batch=2, val_tb_image_freq=3,
+    )
+    model = PredictionModel()
+    loader = [fixed_batch() for _ in range(14)]
+    expected = []
+    for batch_index, batch in enumerate(loader):
+        masks = model.unpatchify(batch["mask"].flatten(1)[..., None].repeat(
+            1, 1, model.patch_size ** 2 * 3,
+        ))
+        for i in range(3):
+            image = batch["image"][i]
+            image.fill_((3 * batch_index + i) / 20)
+            expected.append(validation_frame(image, batch["target"][i], image, masks[i]))
+    for epoch in (0, 1):
+        writer = RecordingWriter()
+        evaluate_dual(loader, model, "cpu", epoch, args, writer)
+        assert [(tag, step) for tag, _, step in writer.images] == [
+            (f"epoch:{epoch:03d}/validation", step) for step in range(40)
+        ]
+        for index, (_, frame, _) in enumerate(writer.images):
+            np.testing.assert_array_equal(frame, expected[index])
+        with Image.open(tmp_path / "vis" / f"epoch_{epoch:03d}.png") as grid:
+            np.testing.assert_array_equal(np.array(grid), np.concatenate(expected[:4]))
+
+
 def test_nonmain_rank_does_not_write_images(tmp_path, monkeypatch):
     from util import misc
 
@@ -131,6 +161,23 @@ def test_nonmain_rank_does_not_write_images(tmp_path, monkeypatch):
     evaluate_dual([fixed_batch()], PredictionModel(), "cpu", 0, args, writer)
     assert writer.images == []
     assert not (tmp_path / "vis").exists()
+
+
+def test_epoch_validation_scalars_share_the_regional_run(tmp_path):
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from torch.utils.tensorboard import SummaryWriter
+    from engine_train import write_validation_scalars
+
+    stats = {"loss": .75, "S": 2.5, "stroke_region_pen": 3.5, "stroke_region_J": .625}
+    with SummaryWriter(str(tmp_path)) as writer:
+        write_validation_scalars(writer, stats, 7, regional=True)
+    events = EventAccumulator(str(tmp_path)).Reload()
+    expected = {"validation/whole_L1": .75, "validation/S": 2.5,
+                "validation/region_pen": 3.5, "validation/region_J": .625}
+    assert set(events.Tags()["scalars"]) == set(expected)
+    for tag, number in expected.items():
+        assert [(v.step, v.value) for v in events.Scalars(tag)] == [(7, number)]
+    assert {p.parent for p in tmp_path.rglob("events.out.tfevents.*")} == {tmp_path}
 
 
 def test_training_preview_keeps_legacy_unpatchify_contract():
@@ -174,8 +221,9 @@ def test_preview_fields_preserve_original_outputs_and_gradients():
             torch.testing.assert_close(parameter.grad, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("region_mode", [False, True])
 def test_actual_engine_previews_pen_forward_without_extra_forward(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, region_mode,
 ):
     import engine_train
 
@@ -207,13 +255,21 @@ def test_actual_engine_previews_pen_forward_without_extra_forward(
     args = SimpleNamespace(
         dual_view=True, no_gan=True, accum_iter=1, clip_grad=3,
         output_dir=str(tmp_path), lr=0.001, min_lr=0,
-        epochs=51, warmup_epochs=10,
+        epochs=51, warmup_epochs=10, stroke_region_weights="weights" if region_mode else None,
     )
     engine_train.train_one_epoch(
         model, [batch], optimizer, torch.device("cpu"), 20,
         CpuScaler(), log_writer=writer, args=args,
     )
     assert len(forwards) == 1 and len(decodes) == 2
+    assert "train_loss" in writer.scalars
+    if region_mode:
+        assert not writer.images
+        assert not writer.scalar_groups
+        assert {"train_loss_detail/dual_L_pen", "train_loss_detail/loss_vgg",
+                "train_loss_detail/jieti_J_weighted"} <= set(writer.scalars)
+        return
+    assert writer.scalar_groups == ["train_loss_detail"]
     extra = forwards[0][-1]
     pixel_mask = model.unpatchify(
         mask.flatten(1)[0:1, :, None].repeat(1, 1, model.patch_size ** 2 * 3),

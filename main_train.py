@@ -19,7 +19,7 @@ from util.pos_embed import interpolate_pos_embed
 
 import models_train
 
-from engine_train import train_one_epoch, evaluate_pt, GradientMonitor
+from engine_train import train_one_epoch, evaluate_pt, GradientMonitor, write_validation_scalars
 
 from data.pairdataset import PairDataset
 import data.pair_transforms as pair_transforms
@@ -778,10 +778,7 @@ def main(args, ds_init):
 
         if args.output_dir and misc.is_main_process():
             if log_writer is not None:
-                log_writer.flush()
-                log_writer.add_scalars('test_loss', {
-                    'loss': test_stats['loss'],
-                }, epoch)
+                write_validation_scalars(log_writer, test_stats, epoch, bool(args.stroke_region_weights))
             with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                 f.write(json.dumps(log_stats) + "\n")
             if args.vis_every_epoch:

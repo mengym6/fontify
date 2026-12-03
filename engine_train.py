@@ -255,6 +255,17 @@ def _write_dual_diagnostics(args, epoch, step, extra, pre_clip, post_clip):
         stream.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def write_validation_scalars(writer, stats, epoch, regional):
+    """Write whole-glyph and regional validation at the completed epoch."""
+    if regional:
+        for tag, key in (("whole_L1", "loss"), ("S", "S"),
+                         ("region_pen", "stroke_region_pen"), ("region_J", "stroke_region_J")):
+            writer.add_scalar(f"validation/{tag}", stats[key], epoch)
+    else:
+        writer.add_scalars("test_loss", {"loss": stats["loss"]}, epoch)
+    writer.flush()
+
+
 def train_one_epoch(model: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler,
@@ -458,7 +469,8 @@ def train_one_epoch(model: torch.nn.Module,
                     f"{pre_clip_grad_norm if pre_clip_grad_norm is not None else float('nan'):.6f} "
                     f"grad_post_clip: "
                     f"{post_clip_grad_norm if post_clip_grad_norm is not None else float('nan'):.6f}\n")
-        if log_writer is not None and (data_iter_step + 1) % accum_iter == 0:
+        write_tb_step = log_writer is not None and (data_iter_step + 1) % accum_iter == 0
+        if write_tb_step:
             """ We use epoch_1000x as the x-axis in tensorboard.
             This calibrates different curves when batch size changes.
             """
@@ -510,9 +522,13 @@ def train_one_epoch(model: torch.nn.Module,
                             * jieti_extra["L_H"].detach().item()
                         ),
                     })
-            log_writer.add_scalars('train_loss_detail', detail, epoch_1000x)
+            if getattr(args, "stroke_region_weights", None):
+                for name, value in detail.items():
+                    log_writer.add_scalar(f"train_loss_detail/{name}", value, epoch_1000x)
+            else:
+                log_writer.add_scalars('train_loss_detail', detail, epoch_1000x)
 
-
+        if write_tb_step and not getattr(args, "stroke_region_weights", None):
             with torch.no_grad():
                 imagenet_mean = np.array([0.485, 0.456, 0.406])
                 imagenet_std = np.array([0.229, 0.224, 0.225])
