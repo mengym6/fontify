@@ -14,7 +14,7 @@
 | BF 少笔命中及误报 | 6/9，误报 4 | 3/9，误报 1 |
 | GEN 已标多笔命中 | 4/9 | 4/9 |
 
-另有 100 对局部缺陷合成测试，加训前后贴笔、重影和错接合计命中 1/60 → 43/60，局部缺损命中 8/40 → 28/40。60 对无新增缺陷的对照图中，多笔误报从 0 增至 15 处，局部缺损误报从 1 增至 32 处。后续代码比较以 `calliphase_v9_bf_jt` 第 70 轮为正式基线。
+另有 100 对局部缺陷合成测试，加训前后贴笔、重影和错接合计命中 1/60 → 43/60，局部缺损命中 8/40 → 28/40。60 对无新增缺陷的对照图中，多笔误报从 0 增至 15 处，局部缺损误报从 1 增至 32 处。后续代码比较以 `calliphase_v9_bf_jt_baseline` 第 70 轮为正式基线。
 
 本地已有数据和权重时，从本目录验证续训版本：
 
@@ -41,7 +41,7 @@ SDNet 的三通道参考图保留整字中性的灰度上下文，BF 锚点使�
 
 ```bash
 python calliphase_adapter/predict_calliphase.py --data calliphase_v9_pairs --upstream source_full \
-  --weights runs/calliphase_v9_bf_jt/weights \
+  --weights runs/calliphase_v9_bf_jt_baseline/weights \
   --input calliphase_v9_pairs/test.jsonl --pair-id "$PAIR_ID" \
   --output /tmp/calliphase_prediction.json --overlay /tmp/calliphase_prediction.png --device cpu
 ```
@@ -50,21 +50,21 @@ python calliphase_adapter/predict_calliphase.py --data calliphase_v9_pairs --ups
 
 `make_local_edits.py --source calliphase_v9_pairs --out calliphase_local_edits` 从原分组构造五类带像素标签的编辑。训练目录通过相对链接复用原 GT、原图路径和正式测试索引，使用时与 `calliphase_v9_pairs/` 并列存放。贴附墨迹与保留下来的 BF 各自有独立监督。仍有残存墨迹的参考阶段保留 matched；局部缺损另外记录在 `missing_segments`。
 
-新模型从正式基线最终权重初始化。服务器代码目录 `local_edit_adapter/`，输出 `runs/calliphase_local_edits_ft/`。推理时可向 `predict_calliphase.py` 加 `--local-missing`，从 GT 方向返回缺损候选的 `expected_mask` 和 `expected_polygons`。原整阶段缺失结果位于 `by_ref`。本地续训结果及交接入口位于 `task_md/20261202_095617_calliphase_local_stroke_edits.md`。
+新模型从正式基线最终权重初始化。服务器代码目录 `local_edit_adapter/`，输出 `runs/calliphase_local_edits_加训/`。推理时可向 `predict_calliphase.py` 加 `--local-missing`，从 GT 方向返回缺损候选的 `expected_mask` 和 `expected_polygons`。原整阶段缺失结果位于 `by_ref`。本地续训结果及交接入口位于 `task_md/20261202_095617_calliphase_local_stroke_edits.md`。
 
 ## 多笔、少笔特调
 
-`calliphase_stroke_specialist_70` 使用第一版 RHSEDB 三份复现权重和 5,975 对混合训练数据。先训练 SDNet 40 轮，再固定配准模型，连续训练 SegNet 10 轮；最后固定前两网，连续训练 ExtractNet 20 轮。各阶段的 Adam、学习率衰减、固定监测样本与末轮分域评测沿用 CalliPhase 第 70 轮基线协议。
+`calliphase_stroke_specialist_70_v1` 使用第一版 RHSEDB 三份复现权重和 5,975 对混合训练数据。先训练 SDNet 40 轮，再固定配准模型，连续训练 SegNet 10 轮；最后固定前两网，连续训练 ExtractNet 20 轮。各阶段的 Adam、学习率衰减、固定监测样本与末轮分域评测沿用 CalliPhase 第 70 轮基线协议。
 
 SegNet 的整字分支预测额外墨迹。ExtractNet 用全部状态已知的 BF 查询训练存在性头，只有有对应且带可见真值的查询参与掩膜 BCE。掩膜 BCE 按参与的正例求均值，权重为 1；存在性 BCE 权重为 0.1，缺失类权重为 8。推理保留存在分数达到 0.5 的查询掩膜；缺失查询返回空观测和 GT 预期位置。输出接口和字段见上文，服务器路径见[任务手册](../../task_md/20261202_154759_多笔少笔双头特调.md)。
 
 ```bash
 python train_calliphase.py --stroke-specialist --weights weights --epochs 40 10 20 --upstream upstream \
-  --data calliphase_stroke_mix --output runs/calliphase_stroke_specialist_70 \
-  --tb runs/tensorboard/calliphase_stroke_specialist_70
+  --data calliphase_stroke_mix --output runs/calliphase_stroke_specialist_v2_70 \
+  --tb runs/tensorboard/calliphase_stroke_specialist_v2_70
 ```
 
-中断后以上述相同参数加 `--resume` 恢复最近一个完整轮次。末轮权重目录为 `runs/calliphase_stroke_specialist_70/weights/`。
+上例为 v2 的运行参数。使用启动时的代码与相同参数加 `--resume` 可恢复最近一个完整轮次。已完成的 v1 末轮权重在 `runs/calliphase_stroke_specialist_70_v1/weights/`。
 
 ### v2 对应定位
 
