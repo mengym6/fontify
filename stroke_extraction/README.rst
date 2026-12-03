@@ -112,10 +112,10 @@ Forward 1 有 BF 时展示笔法遮盖，仅 JT 时展示其实际随机遮盖�
 保持原划分的完整训练标注
 ------------------------
 
-复现历史 ``fontify-stroke-v2`` 使用其原 Git 标签和原清单。修正后的
+复现历史 ``fontify-stroke-v2`` 使用其原 Git 标签和原清单。修正版命名为 ``fontify-stroke-v3``。
 Run B 入口默认使用 ``train_json_dual_complete/train_dual.json`` 与
 ``dual_targets_complete``（均在数据根目录），预热头和标定使用
-``models/dual_view_complete/``，新输出使用 ``models/fontify-stroke-v2-complete-labels/``。
+``models/dual_view_complete/``，新输出使用 ``models/fontify-stroke-v3/``。
 从原清单生成新增的训练输入::
 
     python tools/complete_train_labels.py --input fontdata_example/train_json_dual_v1/train_dual.json \

@@ -48,7 +48,7 @@ def _colored(base, regions):
     return Image.fromarray(result)
 
 
-def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch):
+def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch, run_name="fontify-stroke-v2"):
     def crop(col, row, bottom=True):
         y = row * 467 + 19 + (224 if bottom else 0)
         return old.crop((col * 224, y, (col + 1) * 224, y + 224))
@@ -63,7 +63,7 @@ def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch
         title(x, y, caption, 16)
         page.paste(image.resize((side, side), Image.Resampling.LANCZOS), (x, y + 24))
 
-    title(18, 8, f"fontify-stroke-v2   /   epoch {epoch:03d}     参考字「{ref}」    目标字「{target}」", 26)
+    title(18, 8, f"{run_name}   /   epoch {epoch:03d}     参考字「{ref}」    目标字「{target}」", 26)
     title(18, 54, "01   输入四宫格", 20)
     for x, y, caption, src in [(18,89,"参考电脑字",crop(0,0,False)),(215,89,"参考风格字",crop(3,0,False)),
                                (18,315,"目标电脑字",crop(0,0)),(215,315,"目标风格字 · 全遮",crop(1,0))]:
@@ -153,7 +153,11 @@ class Renderer:
         d=self.root/"fontdata_example"
         self.teacher=FrozenStrokeRegions(self.root/"stroke_extraction/weights",d)
         self.pipe=PairPipeline(self.teacher.weights,torch.device("cpu"))
-        self.data=DualDataset(d,sorted((d/"val_json_clean_v2").glob("*.json")),d/"dual_targets_v1",
+        params = json.loads((self.run_dir/"hparams.json").read_text())
+        cache = Path(params["dual_target_cache"])
+        if not cache.is_absolute():
+            cache = self.root / cache
+        self.data=DualDataset(d,sorted((d/"val_json_clean_v2").glob("*.json")),cache,
                               MaskingGenerator((56,28),784,max_num_patches=392),is_train=False,
                               fixed_pair_path=d/"val_pairs_fixed_clean.json",stroke_references=True)
 
@@ -237,7 +241,7 @@ class Renderer:
             if added is not None:
                 legend.append(((67,75,86), f"同图补充 {added}（仅展示）"))
             names=[Path(b[k][0]).stem for k in ('reference_path','target_path')]
-            img=layout(old,names,bf,gen,layers,legend,source,self.font,epoch)
+            img=layout(old,names,bf,gen,layers,legend,source,self.font,epoch,self.run_dir.name)
             self.cache[key]=img
             if len(self.cache)>96:self.cache.popitem(last=False)
             return img
