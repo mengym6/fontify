@@ -110,3 +110,35 @@ def test_b_loss_routes_with_an_open_fusion(has_bf, has_jt):
     for key, wanted in masks.items():
         gs = torch.autograd.grad(extra[key], params, retain_graph=True, allow_unused=True)
         assert tuple(g is not None and bool(g.abs().sum() > 0) for g in gs) == wanted, key
+
+
+def test_standalone_uses_the_same_historical_pairs_coefficients_and_score(tmp_path):
+    import json
+    from tools.dual_view_protocol import hash_files, sha256_file
+    from tools.evaluate_stroke_rgb_b import validate_reference
+    from util.dual_training import historical_score
+
+    val, fixed, coef, base = [tmp_path / f"{name}.json" for name in ("val", "fixed", "coef", "base")]
+    val.write_text("[]")
+    fixed.write_text("{}")
+    ids = {"fixed_pair_sha256": sha256_file(fixed), "val_manifest_sha256": hash_files([val])}
+    coef.write_text(json.dumps(dict(purpose="evaluation", **ids)))
+    base.write_text(json.dumps(dict(purpose="s_baseline", L1_JT=2., L1_BF=3., J=4.,
+                                    eval_coef_sha256=sha256_file(coef), **ids)))
+    denominator = validate_reference([val], fixed, coef, base)
+    assert historical_score(dict(L1_JT=2., L1_BF=6., jieti_J=12.), denominator) == 6.
+    assert historical_score({}, denominator) is None
+    fixed.write_text("{ }")
+    with pytest.raises(ValueError, match="differ"):
+        validate_reference([val], fixed, coef, base)
+
+
+def test_original_rgb_checkpoint_can_read_saved_argparse_namespace(tmp_path):
+    from argparse import Namespace
+    from util.checkpoint import read_rgb_checkpoint
+
+    path = tmp_path / "rgb.pth"
+    torch.save({"model": {"weight": torch.ones(2)}, "args": Namespace(dual_view=True)}, path)
+    saved = read_rgb_checkpoint(path)
+    assert saved["args"].dual_view
+    torch.testing.assert_close(saved["model"]["weight"], torch.ones(2))

@@ -10,6 +10,14 @@ from PIL import Image
 from util import misc
 
 
+def historical_score(stats, baseline):
+    """Original three-term Run B checkpoint selection index."""
+    keys = ("L1_JT", "L1_BF", "jieti_J")
+    if baseline is None or not all(key in stats for key in keys):
+        return None
+    return sum(stats[key] / baseline[denom] for key, denom in zip(keys, ("L1_JT", "L1_BF", "J")))
+
+
 def complete_accumulation_steps(micro_batches, accumulation):
     """Keep each run B update a full effective batch without changing sampling."""
     if accumulation < 1 or micro_batches < accumulation:

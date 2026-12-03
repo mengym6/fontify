@@ -460,7 +460,11 @@ def main(args, ds_init):
         )
 
     if args.finetune:
-        checkpoint = torch.load(args.finetune, map_location='cpu')
+        if args.stroke_region_weights:
+            from util.checkpoint import read_rgb_checkpoint
+            checkpoint = read_rgb_checkpoint(args.finetune)
+        else:
+            checkpoint = torch.load(args.finetune, map_location='cpu')
 
         print("Load pre-trained checkpoint from: %s" % args.finetune)
         checkpoint_model = checkpoint['model']
@@ -712,16 +716,7 @@ def main(args, ds_init):
     best_s = float("inf")
     val_s_history = []  # (epoch, total_loss, S)
 
-    def compute_s(stats):
-        """S = L1_JT/base + L1_BF/base + J/base。缺 baseline 时返回 None。"""
-        if s_base is None:
-            return None
-        keys = ("L1_JT", "L1_BF", "jieti_J")
-        if not all(f"test_{k}".replace("test_", "") in stats for k in keys):
-            return None
-        return (stats["L1_JT"] / s_base["L1_JT"]
-                + stats["L1_BF"] / s_base["L1_BF"]
-                + stats["jieti_J"] / s_base["J"])
+    from util.dual_training import historical_score
 
     for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
@@ -755,7 +750,7 @@ def main(args, ds_init):
         print(f"Val loss of the network on the {len(dataset_val)} test images: {test_stats['loss']:.3f}")
 
         # C1：按排序指标 S 选最优 epoch（S 最低），额外存 checkpoint-best.pth。
-        cur_s = compute_s(test_stats)
+        cur_s = historical_score(test_stats, s_base)
         if args.dual_view and (cur_s is None or not np.isfinite(cur_s)):
             raise FloatingPointError('run B requires a finite new S value')
         if cur_s is not None:

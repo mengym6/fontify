@@ -350,7 +350,8 @@ def load_dual_model(checkpoint, device, seed=0, allow_new=False):
     model = models.vit_base_patch16_input896x448_win_dec64_8glb_sl1(
         dual_view=True
     )
-    saved = torch.load(checkpoint, map_location="cpu")
+    from util.checkpoint import read_rgb_checkpoint
+    saved = read_rgb_checkpoint(checkpoint)
     state = saved["model"]
     message = model.load_state_dict(state, strict=False)
     allowed = (

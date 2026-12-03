@@ -29,7 +29,7 @@ Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
 权重、标定与启动
 ----------------
 
-将第 70 轮正式基线 ``calliphase_v9_bf_jt`` 的 ``sdnet_model.pth``、
+将第 70 轮正式基线（本地归档目录 ``calliphase_v9_bf_jt_baseline/weights/``）的 ``sdnet_model.pth``、
 ``model.pth``、``model_extract.pth`` 放在 ``stroke_extraction/weights/``。
 依次为 SDNet（含 CharNet）、SegNet 和 ExtractNet，上游 StrokeExtraction
 提交为 ``2d273e0eaa1df448aa5354375bb1a0a9c131f66d``。三网始终冻结并处于
@@ -72,7 +72,21 @@ SSIM 在 RGB 上逐字计算，使用有效的 7×7 窗口。IoU、Precision、R
 空分母记为 null。上述划分只用于评测。
 
 Forward 1 分列固定遮盖域、BF 语义遮盖域和随机遮盖域的 RGB L1。每轮首批还
-分别记录两条前向对同一 RGB 输出卷积权重的梯度范数和余弦。它可与固定
+分别记录两条前向对同一 RGB 输出卷积权重的梯度范数和余弦（逐卡测量后取平均）。它可与固定
 Forward 1 曲线对照，单批梯度不能单独判定质量退化。TensorBoard 的训练、
 验证标量分开。每轮在同一张卡展示原双卡 rank 0 的固定索引 0、2、…、78，
 涵盖整字、语义遮盖、随机遮盖及冻结提取器识别的区域。仅 JT 的样本标明缺少 BF。
+
+无需启动训练即可单独复测完整 240 对，输出定量 JSON、TensorBoard 和预览。
+该入口与逐轮验证共用同一套计算函数和历史 S 定义。从原始 RGB 父权重开始时，
+取 seed 0 初始化结体头、保持融合投影为零，结果标为训练前起点。正式权重则从
+checkpoint 恢复双前向配置和内部 J 系数。从项目根目录执行，例如::
+
+    python tools/evaluate_stroke_rgb_b.py \
+        --checkpoint models/vit_base_font/checkpoint-14.pth \
+        --val-json fontdata_example/val_json_clean_v2/*.json \
+        --eval-coef models/dual_view/eval_coef.json \
+        --s-baseline models/dual_view/s_baseline_dual.json \
+        --output outputs/rgb_b_parent_validation
+
+数据在其他位置时可传 ``--data-path``、``--target-cache`` 和 ``--fixed-pairs``。

@@ -895,7 +895,8 @@ class Fontify(nn.Module):
         if valid is None:
             valid = torch.ones_like(tgts)
         from util.pen_loss import observe_rgb_inputs
-        probe_rgb = region_teacher is not None and getattr(self, "measure_rgb_gradients", False)
+        probe_rgb = (region_teacher is not None and torch.is_grad_enabled()
+                     and getattr(self, "measure_rgb_gradients", False))
         with observe_rgb_inputs(self.decoder_pred[-1], probe_rgb) as rgb_inputs:
             pen_taps = self.forward_encoder(imgs, tgts, mask)
             pen_prediction = self.forward_decoder(pen_taps)
