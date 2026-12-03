@@ -387,8 +387,8 @@ class DualDataset(Dataset):
                 # The validation lower glyph can be a different record from the query.
                 jt_ids = self._cache_index[bottom["target_path"]]["annotation_ids"] if bottom["has_jt"] else []
                 sample["stroke_reference"] = {
-                    "BF_image": bottom["target_path"],
-                    "BF_annotation": bottom["annotation_path"] if bottom["has_bf"] else "",
+                    "BF_image": bottom.get("bf_original_path", bottom["target_path"]),
+                    "BF_annotation": bottom.get("bf_annotation_path", bottom["annotation_path"]) if bottom["has_bf"] else "",
                     "JT_image": bottom.get("jt_target_path", ""),
                     "JT_annotation": bottom.get("jt_annotation_path", ""),
                     "jt_ids": torch.tensor(jt_ids + [-1] * (4 - len(jt_ids)), dtype=torch.long),

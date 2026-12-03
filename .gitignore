@@ -55,3 +55,6 @@ fontdata_example/val_json_clean_v2/
 # Jupyter
 .ipynb_checkpoints/
 、
+# Local Run B data prepared from the preserved original split
+/fontdata_example/train_json_dual_complete
+/fontdata_example/dual_targets_complete

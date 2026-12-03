@@ -108,3 +108,32 @@ Forward 1 有 BF 时展示笔法遮盖，仅 JT 时展示其实际随机遮盖�
 历史事件仅保存 224 像素的显示图。可取得同轮 checkpoint 时，在 CPU 上回放
 448 像素预测并与原事件核对；无同轮权重时，对该轮实际保存的预览重做识别。
 每张图注明数据来源。预览重识别的边界不能作为训练时原分辨率掩模的证据。
+
+保持原划分的完整训练标注
+------------------------
+
+复现历史 ``fontify-stroke-v2`` 使用其原 Git 标签和原清单。修正后的
+Run B 入口默认使用 ``train_json_dual_complete/train_dual.json`` 与
+``dual_targets_complete``（均在数据根目录），预热头和标定使用
+``models/dual_view_complete/``，新输出使用 ``models/fontify-stroke-v2-complete-labels/``。
+从原清单生成新增的训练输入::
+
+    python tools/complete_train_labels.py --input fontdata_example/train_json_dual_v1/train_dual.json \
+        --output fontdata_example/train_json_dual_complete/train_dual.json
+    python -m tools.build_dual_targets --data-path fontdata_example \
+        --json-paths fontdata_example/train_json_dual_complete/train_dual.json fontdata_example/val_json_clean_v2 \
+        --fixed-pair-path fontdata_example/val_pairs_fixed_clean.json --native-geometry pad_square \
+        --output-dir fontdata_example/dual_targets_complete
+
+1,092 个成员、顺序、电脑字与目标 GT 均不变化。按书家和原始扫描逐字节 SHA256
+从原始 COCO 补齐另一侧的真实阶段或构件。允许同一原扫描在两个标注目录里文件名不同。
+训练的去噪 RGB 目标仍取原记录；无 JT 整字 text 的补标只借同扫描上训练 GT
+已有的整字 text 来构造墨迹支持，部件多边形和类别仍取真实 JT 标注。
+去噪图缺失不会生成替代目标图。
+
+补齐后的池为 633 双标、265 仅 BF、194 仅 JT。按原有书家/监督池加权采样，
+同池配参考；成员数不变，标签变化会改变所属池和各字的采样概率。
+Forward 1 不增加结体损失。双标字在 Forward 2 获得 BF 局部项、有有效对应时的 J
+以及真实结体头监督 H。无 BF 的训练目标仍使用随机遮盖。固定验证继续沿用原 240 对、
+原先的标签口径与 S；训练/验证共享原扫描，不能据此宣称严格未见字形泛化。
+新的探针、预热、训练系数必须对应修正后的训练清单；勿续用旧运行的优化器或旧标定文件。

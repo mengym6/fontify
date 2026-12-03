@@ -51,6 +51,9 @@ def record_source_paths(pair):
         fields.extend(
             ["jt_annotation_path", "jt_original_path", "jt_target_path"]
         )
+    fields.extend(k for k in ("bf_original_path", "jt_text_annotation_path") if k in pair)
+    if "bf_original_path" in pair:
+        fields.append("annotation_path")
     paths = {}
     for field in fields:
         value = pair.get(field)
@@ -202,6 +205,16 @@ class InstanceRenderer:
                 regions.append(layer)
                 classes.append(JT_CLASSES.index(name))
                 annotation_ids.append(annotation["id"])
+        if not text.any() and pair.get("jt_text_annotation_path"):
+            # Use the actual training GT's annotated text silhouette only.
+            # JT polygons, IDs and classes above still come from the JT COCO.
+            ims, rows, cats = self._index(pair["jt_text_annotation_path"])
+            own = ims[Path(pair["target_path"]).name]
+            if (own["height"], own["width"]) != (height, width):
+                raise ValueError("JT fallback text and part canvases differ")
+            for a in rows.get(own["id"], []):
+                if normalize_category(cats[a["category_id"]]) == "text":
+                    text |= render_segmentation(a["segmentation"], height, width).astype(bool)
         if not text.any():
             raise ValueError(f"No JT text annotation for {jt_target}")
         regions, classes, annotation_ids, removed = deduplicate_instances(

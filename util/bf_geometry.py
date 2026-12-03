@@ -61,7 +61,7 @@ class BFGeometryAuditor:
         """Require every NPY layer and GT text geometry to agree with COCO."""
         annotation_path = bf_annotation_path(pair)
         images, text_ids, annotations = self._index(annotation_path)
-        info = images[Path(pair["target_path"]).name]
+        info = images[Path(pair.get("bf_original_path", pair["target_path"])).name]
         height, width = info["height"], info["width"]
         with Image.open(self.root / pair["original_path"]) as original:
             if original.size != (width, height):
@@ -91,6 +91,20 @@ class BFGeometryAuditor:
                 f"geometry={self.native_geometry}, different_pixels={different}, "
                 f"native_layers={len(ids)}, stored_layers={len(stored)}"
             )
+        if "bf_original_path" in pair:
+            # The BF NPY comes from the donor, but RGB supervision keeps the
+            # original JT target. Audit that target against its own native text.
+            from util.dual_targets import sha256_file
+            if sha256_file(self.root / pair["bf_original_path"]) != sha256_file(self.root / pair["original_path"]):
+                raise ValueError("Supplemental BF label belongs to a different scan")
+            active_images, active_text, active_rows = self._index(pair["annotation_path"])
+            active = active_images[Path(pair["target_path"]).name]
+            if (active["height"], active["width"]) != (height, width):
+                raise ValueError("Supplemental BF coordinate size mismatch")
+            text.fill(0)
+            for a in active_rows.get(active["id"], []):
+                if a["category_id"] in active_text:
+                    text |= render_segmentation(a["segmentation"], height, width)
         if not text.any():
             raise ValueError("BF has no native text annotation")
         # GT uses antialiased text rendering; labels remain nearest-neighbor.

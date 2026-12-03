@@ -171,7 +171,9 @@ def build_cache(
         "occupancy_mode": "any-ink-in-16x16-patch",
         "deduplication": "native-region-IoU-strictly-greater-than-0.9",
         "instance_ink": "transformed-instance-region-intersect-transformed-JT-text",
-        "text_source": "JT-COCO-only",
+        "text_source": ("JT-COCO; fallback to same-scan training GT COCO text when absent"
+                        if any("jt_text_annotation_path" in row for row in source_inputs)
+                        else "JT-COCO-only"),
         "cached_targets": len(index),
         "removed_duplicates": sum(len(p["removed_duplicates"]) for p in index.values()),
         "max_instances": max((p["instance_count"] for p in index.values()), default=0),
