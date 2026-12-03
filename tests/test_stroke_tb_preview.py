@@ -13,8 +13,8 @@ from tools.stroke_tb_preview import card_address, layout
 def test_native_image_addresses_are_scoped_to_the_requested_run():
     def address(step, tag, run):
         blob = base64.urlsafe_b64encode(json.dumps(["", "images", run, tag, step, 2]).encode()).decode()
-        return card_address({"REQUEST_METHOD":"GET","PATH_INFO":"/data/plugin/images/individualImage",
-                             "QUERY_STRING":"blob_key="+blob}, "v2")
+        return card_address({"REQUEST_METHOD":"GET","PATH_INFO":"/data/plugin/timeseries/imageData",
+                             "QUERY_STRING":"imageId="+blob}, "v2")
     assert address(39,"epoch:007/validation","v2") == (7,39)
     assert address(40,"epoch:007/validation","v2") is None
     assert address(0,"epoch:007/validation","other") is None
@@ -41,3 +41,30 @@ def test_both_views_and_four_input_quadrants_select_the_right_recorded_pixels(ha
     assert [sample(x,170) for x in (460,670,880)]==([71,81,31] if has_bf else [91,101,31])
     assert [sample(x,410) for x in (460,670,880)]==[11,225,31]
     assert [sample(x,690) for x in (60,320,580,840)]==[31,225,31,225]
+
+def test_complementary_jt_requires_the_same_scan_and_target(tmp_path):
+    import torch
+    from tools.stroke_tb_preview import display_references
+    from types import SimpleNamespace
+    from pathlib import Path
+    folder=Path("WriterBF")
+    other=Path("WriterJT")
+    for dirname in (folder,other):
+        for sub in ("images","images_text_denoised"):
+            dest=tmp_path/dirname/sub/"列.png"
+            dest.parent.mkdir(parents=True)
+            dest.write_bytes(sub.encode())
+    c=tmp_path/other/"annotations"/"instances_default.json"
+    c.parent.mkdir();c.write_text("{}")
+    index=({"列.png":{"id":10}},{10:[{"id":29,"category_id":1},{"id":30,"category_id":2},
+                                       {"id":31,"category_id":3}]},{1:"左",2:"右",3:"text"})
+    teacher=SimpleNamespace(annotations=SimpleNamespace(root=tmp_path,_index=lambda _:index),
+                            _references=lambda m,i,side:m["jt_ids"][0].tolist())
+    data={"target_path":[str(folder/"images_text_denoised/列.png")],
+          "stroke_reference":{"JT_annotation":[""],"jt_ids":torch.tensor([[-1]])}}
+    assert display_references(teacher,data)==([29,30],"JT")
+    assert data["stroke_reference"]["JT_annotation"]==[""]
+    for sub in ("images","images_text_denoised"):
+        f=tmp_path/other/sub/"列.png";old=f.read_bytes();f.write_bytes(b"x"*len(old))
+        assert display_references(teacher,data)==([-1],None)
+        f.write_bytes(old)

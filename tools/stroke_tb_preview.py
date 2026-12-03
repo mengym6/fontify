@@ -21,10 +21,10 @@ COLORS = [(28, 145, 119), (44, 111, 205), (158, 86, 192), (206, 116, 30),
 
 
 def card_address(env, run):
-    if env.get("REQUEST_METHOD") != "GET" or not env.get("PATH_INFO", "").endswith("/images/individualImage"):
+    if env.get("REQUEST_METHOD") != "GET" or not env.get("PATH_INFO", "").endswith("/timeseries/imageData"):
         return None
     try:
-        blob = parse_qs(env.get("QUERY_STRING", ""))["blob_key"][0]
+        blob = parse_qs(env.get("QUERY_STRING", ""))["imageId"][0]
         _, plugin, name, tag, step, _ = json.loads(base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4)))
         match = re.fullmatch(r"epoch:(\d+)/validation", tag)
         if plugin == "images" and name == run and match and type(step) is int and 0 <= step < 40:
@@ -85,6 +85,52 @@ def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch
         x,y=18+(i%5)*206,882+(i//5)*29
         draw.rectangle((x,y+3,x+14,y+17),fill=color);title(x+22,y,name,15)
     buf=io.BytesIO();page.save(buf,format="PNG");return buf.getvalue()
+
+
+def display_references(teacher, batch):
+    """Join complementary COCO labels only for the identical archived glyph."""
+    import torch
+    from util.calli_labels import normalize_category
+
+    meta = dict(batch["stroke_reference"])
+    target = Path(batch["target_path"][0])
+    folder = target.parent.parent
+    level = folder.name[-2:]
+    if level not in ("BF", "JT"):
+        return teacher._references(meta, 0, 448), None
+    other = "JT" if level == "BF" else "BF"
+    sibling = folder.with_name(folder.name[:-2] + other)
+    root = teacher.annotations.root
+    coco = sibling / "annotations/instances_default.json"
+    if meta[other + "_annotation"][0] or not (root / coco).is_file():
+        return teacher._references(meta, 0, 448), None
+    images, by_image, cats = teacher.annotations._index(str(coco))
+    # Never join on the character string alone. Check both the original scan
+    # and the image on the evaluation canvas. Prefer the exact filename.
+    def identical(name):
+        for sub in ("images", target.parent.name):
+            a, b = root / folder / sub / target.name, root / sibling / sub / name
+            if not a.is_file() or not b.is_file() or a.stat().st_size != b.stat().st_size:
+                return False
+            if a.read_bytes() != b.read_bytes():
+                return False
+        return True
+    if target.name in images and identical(target.name):
+        name = target.name
+    else:
+        names = [n for n in images if n != target.name and identical(n)]
+        name = names[0] if len(names) == 1 else None
+    if name is None:
+        return teacher._references(meta, 0, 448), None
+    rows = [a for a in by_image.get(images[name]["id"], [])
+            if normalize_category(cats[a["category_id"]]) != "text"]
+    if not rows:
+        return teacher._references(meta, 0, 448), None
+    meta[other + "_annotation"] = [str(coco)]
+    meta[other + "_image"] = [str(sibling / target.parent.name / name)]
+    if other == "JT":
+        meta["jt_ids"] = torch.tensor([[a["id"] for a in rows]])
+    return teacher._references(meta, 0, 448), other
 
 
 class Renderer:
@@ -163,13 +209,13 @@ class Renderer:
             else:source="GEN 标注来源：同轮 checkpoint 的 448 像素 RGB 输出，CPU 回放；已与原预览核对。"
             gt=cv2.resize(_ink(b['target'][0,:,448:]),(SIZE,SIZE),interpolation=cv2.INTER_AREA)
             g=cv2.resize(_ink(raw_gen[0]),(SIZE,SIZE),interpolation=cv2.INTER_AREA)
-            refs=self.teacher._references(b['stroke_reference'],0,448)
+            refs,added=display_references(self.teacher,b)
             regions=np.array([polygon_mask([v['polygon']],(448,448)) for v in refs],np.uint8).reshape(-1,SIZE,SIZE)
             anchors=regions & (gt>.5)
             ids=np.array([i for i,v in enumerate(refs) if v['level']=='BF' and anchors[i].any()],np.int64)
             sample=dict(gt=gt,gen=g,refs=refs,wh=(448,448),regions=regions,anchors=anchors,
                         bf_indices=ids,bf_types=np.array([STROKE_IDS[refs[i]['stroke_type']] for i in ids],np.int64))
-            bf=bool(b['has_bf'][0]);result=self.pipe.predict(sample,include_extras=bf)
+            bf=bool(b['has_bf'][0]);result=self.pipe.predict(sample,include_extras=any(v['level']=='BF' for v in refs))
             matched={v['gt_region_id']:v for v in result['by_ref']}
             layers=[[],[],[],[]];legend=[]
             for i,v in enumerate(refs):
@@ -185,6 +231,8 @@ class Renderer:
             if result['extras']:
                 color=(222,58,42);legend.append((color,'额外墨迹'))
                 layers[1].extend((m['target_mask'],color) for m in result['extras'])
+            if added is not None:
+                legend.append(((67,75,86), f"同图补充 {added}（仅展示）"))
             names=[Path(b[k][0]).stem for k in ('reference_path','target_path')]
             img=layout(old,names,bf,gen,layers,legend,source,self.font,epoch)
             self.cache[key]=img

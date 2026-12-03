@@ -16,9 +16,12 @@ from tensorboard import assets, program
 # Apply the reference layout before TensorBoard reads its saved preferences.
 # Native controls remain interactive throughout the session.
 LAYOUT_JS = """
-if (!location.hash || location.hash === '#') {
+if (!location.hash || location.hash === '#' || location.hash.startsWith('#images')) {
   history.replaceState(null, '', location.pathname + location.search + '#timeseries');
 }
+window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#images')) location.replace('#timeseries');
+});
 if (location.hash.startsWith('#timeseries')) {
   try {
     const key = '_tb_global_settings';
@@ -51,7 +54,7 @@ LAYOUT_CSS = """
 """
 
 
-def dashboard_assets():
+def dashboard_assets(time_series_only=False):
     """Keep upstream plugins and serve the startup preferences on this port only."""
     package = io.BytesIO()
     with assets.get_default_assets_zip_provider()() as stream:
@@ -64,7 +67,8 @@ def dashboard_assets():
                         b'<link rel="stylesheet" href="./fontify-layout.css">', 1
                     )
                 output.writestr(name, data)
-            output.writestr('fontify-layout.js', LAYOUT_JS)
+            js = LAYOUT_JS.replace("location.hash.startsWith('#images')", "false") if not time_series_only else LAYOUT_JS
+            output.writestr('fontify-layout.js', js)
             output.writestr('fontify-layout.css', LAYOUT_CSS)
     contents = package.getvalue()
     return lambda: io.BytesIO(contents)
@@ -117,7 +121,7 @@ def main():
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from tools.stroke_tb_preview import server_for
             server_class = server_for(args.stroke_preview_root, directory, args.preview_font, name)
-        app = program.TensorBoard(assets_zip_provider=dashboard_assets(), server_class=server_class)
+        app = program.TensorBoard(assets_zip_provider=dashboard_assets(bool(args.stroke_preview_root)), server_class=server_class)
         app.configure(argv=[
             'tensorboard', '--logdir', view.name, '--load_fast=false',
             '--samples_per_plugin', 'images=60,scalars=100000', '--reload_interval', '5',
