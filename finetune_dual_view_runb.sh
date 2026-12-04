@@ -7,12 +7,12 @@ PYTHON=${PYTHON:-python}
 NPROC=${NPROC:-4}
 BATCH_SIZE=${BATCH_SIZE:-2}
 MASTER_PORT=${MASTER_PORT:-29557}
-DATA_PATH=${DATA_PATH:-fontdata_example}
-TRAIN_MANIFEST=${TRAIN_MANIFEST:-$DATA_PATH/train_json_dual_v1/train_dual.json}
-TARGET_CACHE=${TARGET_CACHE:-$DATA_PATH/dual_targets_v1}
+DATA_PATH=${DATA_PATH:-fontdata_runb_reviewed}
+TRAIN_MANIFEST=${TRAIN_MANIFEST:-$DATA_PATH/train_json_dual_complete/train_dual.json}
+TARGET_CACHE=${TARGET_CACHE:-$DATA_PATH/dual_targets_complete}
 FIXED_PAIRS=${FIXED_PAIRS:-$DATA_PATH/val_pairs_fixed_clean.json}
 PARENT_CHECKPOINT=${PARENT_CHECKPOINT:-models/vit_base_font/checkpoint-14.pth}
-DUAL_ROOT=${DUAL_ROOT:-models/dual_view}
+DUAL_ROOT=${DUAL_ROOT:-models/dual_view_reviewed}
 WARM_CHECKPOINT=${WARM_CHECKPOINT:-$DUAL_ROOT/head-warmup.pth}
 FIXED_SAMPLES=${FIXED_SAMPLES:-$DUAL_ROOT/probe_samples.json}
 PREFLIGHT_MODE=(preflight)
@@ -29,7 +29,7 @@ TRAIN_CALIBRATION=${TRAIN_CALIBRATION:-$DUAL_ROOT/train_coef${REGION_CALIBRATION
 EVAL_CALIBRATION=${EVAL_CALIBRATION:-$DUAL_ROOT/eval_coef.json}
 S_BASELINE=${S_BASELINE:-$DUAL_ROOT/s_baseline_dual.json}
 BLIND_MANIFEST=${BLIND_MANIFEST:-$DUAL_ROOT/blind_manifest.json}
-OUTPUT_DIR=${OUTPUT_DIR:-models/finetune_dual_view_runb$REGION_CALIBRATION_SUFFIX}
+OUTPUT_DIR=${OUTPUT_DIR:-models/finetune_dual_view_reviewed$REGION_CALIBRATION_SUFFIX}
 if [[ "${DUAL_PIXEL_MASK:-0}" == 1 ]]; then
     TRAIN_MODE+=(--dual_pixel_mask)
     if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then

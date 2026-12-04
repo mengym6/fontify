@@ -261,6 +261,15 @@ def get_args_parser():
                         help='log training and validation metrics to wandb')
 
     known_args, _ = parser.parse_known_args()
+    if known_args.dual_view:
+        from util.runb_data import REVIEWED_ROOT, validation_files
+        root = (REVIEWED_ROOT if known_args.data_path == parser.get_default("data_path")
+                else Path(known_args.data_path))
+        parser.set_defaults(data_path=str(root),
+                            json_path=[str(root / "train_json_dual_complete/train_dual.json")],
+                            val_json_path=[str(p) for p in validation_files(root)],
+                            dual_target_cache=str(root / "dual_targets_complete"),
+                            fixed_pair_path=str(root / "val_pairs_fixed_clean.json"))
 
     if known_args.enable_deepspeed:
         try:

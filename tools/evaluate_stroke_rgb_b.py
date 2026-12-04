@@ -1,4 +1,4 @@
-"""Evaluate RGB experiment B on the historical 240 pairs without starting training."""
+"""Evaluate RGB experiment B on the reviewed fixed pairs without starting training."""
 
 import argparse
 import json
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from util.runb_data import REVIEWED_ROOT, fixed_counts, validation_files
 from stroke_extraction import BASELINE_TEACHER_SHA256, V3_TEACHER_SHA256, RGB_PARENT_SHA256, weight_files
 from tools.dual_view_protocol import hash_files, load_dual_model, sha256_file
 
@@ -37,6 +38,10 @@ def run(args):
     from util.dual_training import evaluate_dual, historical_score
     from util.masking_generator import MaskingGenerator
 
+    args.val_json = args.val_json or validation_files(args.data_path)
+    args.fixed_pairs = args.fixed_pairs or args.data_path / "val_pairs_fixed_clean.json"
+    args.target_cache = args.target_cache or args.data_path / "dual_targets_complete"
+    expected = fixed_counts(args.fixed_pairs)
     base = validate_reference(args.val_json, args.fixed_pairs, args.eval_coef, args.s_baseline)
     teacher_hash = hash_files(weight_files(args.teacher))
     if teacher_hash not in (BASELINE_TEACHER_SHA256, V3_TEACHER_SHA256):
@@ -44,8 +49,8 @@ def run(args):
     data = DualDataset(args.data_path, args.val_json, args.target_cache,
                        MaskingGenerator((56, 28), 784, max_num_patches=392),
                        is_train=False, fixed_pair_path=args.fixed_pairs, stroke_references=True)
-    if data.native_geometry != "pad_square" or len(data) != 240:
-        raise ValueError("Expected the historical 240 fixed pad_square pairs")
+    if data.native_geometry != "pad_square" or len(data) != sum(expected):
+        raise ValueError("Incomplete fixed validation or incorrect target geometry")
 
     checkpoint_hash = sha256_file(args.checkpoint)
     if checkpoint_hash == RGB_PARENT_SHA256:
@@ -74,8 +79,8 @@ def run(args):
     with SummaryWriter(str(evaluation.log_dir)) as writer:
         stats = evaluate_dual(DataLoader(data, batch_size=args.batch_size, shuffle=False),
                               model, args.device, epoch, evaluation, writer)
-        if (stats["n_bf"], stats["n_jt"]) != (139, 101):
-            raise ValueError("Fixed validation did not cover the historical 139 BF and 101 JT pairs")
+        if (stats["n_bf"], stats["n_jt"]) != expected:
+            raise ValueError("BF/JT counts differ from the selected fixed split")
         stats["S"] = historical_score(stats, base)
         if not math.isfinite(stats["S"]):
             raise FloatingPointError("Nonfinite historical S")
@@ -92,10 +97,10 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--data-path", type=Path, default=Path("fontdata_example"))
-    parser.add_argument("--val-json", type=Path, nargs="+", required=True)
-    parser.add_argument("--fixed-pairs", type=Path, default=Path("fontdata_example/val_pairs_fixed_clean.json"))
-    parser.add_argument("--target-cache", type=Path, default=Path("fontdata_example/dual_targets_v1"))
+    parser.add_argument("--data-path", type=Path, default=REVIEWED_ROOT)
+    parser.add_argument("--val-json", type=Path, nargs="+")
+    parser.add_argument("--fixed-pairs", type=Path)
+    parser.add_argument("--target-cache", type=Path)
     parser.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
     parser.add_argument("--eval-coef", type=Path, required=True)
     parser.add_argument("--s-baseline", type=Path, required=True)

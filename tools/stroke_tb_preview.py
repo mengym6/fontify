@@ -150,16 +150,20 @@ class Renderer:
         from stroke_extraction.regions import FrozenStrokeRegions
         from stroke_extraction import frozen_pipeline
         torch.set_num_threads(2);cv2.setNumThreads(1)
-        d=self.root/"fontdata_example"
         params = json.loads((self.run_dir/"hparams.json").read_text())
+        # Historical cards follow their recorded paths, including the original 240 pairs.
+        d = self.root / params.get("data_path", str(Path(params["dual_target_cache"]).parent))
+        val = ([self.root / p for p in params["val_json_path"]]
+               if params.get("val_json_path") else sorted((d / "val_json_clean_v2").glob("*.json")))
+        fixed = self.root / params["fixed_pair_path"] if params.get("fixed_pair_path") else d / "val_pairs_fixed_clean.json"
         self.teacher=FrozenStrokeRegions(self.root/params["stroke_region_weights"],d)
         self.pipe=frozen_pipeline(self.teacher.weights,torch.device("cpu"))
         cache = Path(params["dual_target_cache"])
         if not cache.is_absolute():
             cache = self.root / cache
-        self.data=DualDataset(d,sorted((d/"val_json_clean_v2").glob("*.json")),cache,
+        self.data=DualDataset(d,val,cache,
                               MaskingGenerator((56,28),784,max_num_patches=392),is_train=False,
-                              fixed_pair_path=d/"val_pairs_fixed_clean.json",stroke_references=True)
+                              fixed_pair_path=fixed,stroke_references=True)
 
     def checkpoint(self, epoch):
         for n in (f"checkpoint-{epoch}.pth",f"checkpoint-probe-{epoch}.pth"):

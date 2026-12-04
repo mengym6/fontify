@@ -58,4 +58,13 @@ fontdata_example/train_json_clean_v2/
 # Local Run B data prepared from the preserved original split
 /fontdata_example/train_json_dual_complete
 /fontdata_example/dual_targets_complete
-/fontdata_runb_reviewed
+
+# Only the runtime JSON is versioned in the reviewed dataset.
+/fontdata_runb_reviewed/**
+!/fontdata_runb_reviewed/**/
+!/fontdata_runb_reviewed/train_json_dual_complete/train_dual.json
+!/fontdata_runb_reviewed/val_json_clean_v2/*.json
+!/fontdata_runb_reviewed/val_pairs_fixed_clean.json
+!/fontdata_runb_reviewed/font/train/new/*/annotations/instances_default.json
+!/fontdata_runb_reviewed/dual_targets_complete/index.json
+!/fontdata_runb_reviewed/dual_targets_complete/metadata.json

@@ -1,0 +1,42 @@
+[
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/喪.png",
+    "target_path": "font/train/new/DongqcJT/images_text_denoised/喪.png",
+    "type": "font_DongqcJT",
+    "font_folder": "DongqcJT",
+    "annotation_path": "font/train/new/DongqcJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcJT/semantic_masks/喪.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/元.png",
+    "target_path": "font/train/new/DongqcJT/images_text_denoised/元.png",
+    "type": "font_DongqcJT",
+    "font_folder": "DongqcJT",
+    "annotation_path": "font/train/new/DongqcJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcJT/semantic_masks/元.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/何.png",
+    "target_path": "font/train/new/DongqcJT/images_text_denoised/何.png",
+    "type": "font_DongqcJT",
+    "font_folder": "DongqcJT",
+    "annotation_path": "font/train/new/DongqcJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcJT/semantic_masks/何.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/撫.png",
+    "target_path": "font/train/new/DongqcJT/images_text_denoised/撫.png",
+    "type": "font_DongqcJT",
+    "font_folder": "DongqcJT",
+    "annotation_path": "font/train/new/DongqcJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcJT/semantic_masks/撫.npy"
+  },
+  {
+    "image_path": "ttf/SourceHanSansSC-Regular/抱.png",
+    "target_path": "font/train/new/DongqcJT/images_text_denoised/抱.png",
+    "type": "font_DongqcJT",
+    "font_folder": "DongqcJT",
+    "annotation_path": "font/train/new/DongqcJT/annotations/instances_default.json",
+    "semantic_mask_path": "font/train/new/DongqcJT/semantic_masks/抱.npy"
+  }
+]

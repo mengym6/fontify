@@ -1,7 +1,7 @@
 """Evaluate legacy J or the shared run B instance/lower/full S contract.
 
 Legacy CLI remains supported. New denominators require a passed legacy L1
-reconciliation, the clean 240 fixed pairs, and the ctrl_g12 evaluation coefficients.
+reconciliation, the selected fixed pairs, and the ctrl_g12 evaluation coefficients.
 Formal checkpoint loading is strict for both architectures.
 """
 
@@ -17,8 +17,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from util.runb_data import fixed_counts
+
 DUAL_SCHEMA = "instance-lower-full-v1"
-CLEAN_FIXED_MD5 = "09894e6abdca5231169057ad53d5deec"
 TERMS = ("centroid", "logsigma", "shape")
 S_TERMS = ("L1_JT", "L1_BF", "J")
 EVAL_HASH_KEYS = (
@@ -41,10 +42,8 @@ def eval_metadata(args):
 
     fixed = Path(args.fixed_pair_path)
     data = fixed.read_bytes()
-    if hashlib.md5(data).hexdigest() != CLEAN_FIXED_MD5:
-        raise ValueError("run B evaluation requires the approved clean fixed pairs")
-    if len(json.loads(data)) != 240:
-        raise ValueError("run B evaluation requires exactly 240 fixed pairs")
+    if len(json.loads(data)) != sum(fixed_counts(fixed)):
+        raise ValueError("Fixed-pair count differs from its registered split")
     cache = Path(args.dual_target_cache)
     cache_meta = json.loads((cache / "metadata.json").read_text())
     if cache_meta.get("definition") != DUAL_SCHEMA:
@@ -438,9 +437,10 @@ def main():
     jmod = make_jieti_loss(args.j_definition, coef).to(args.device)
     result, rows = evaluate(model, dataset, jmod, args.device, args.j_definition)
     if metadata:
-        if len(rows) != 240 or not all(
-            math.isfinite(result[key]) for key in ("L1_JT", "L1_BF", "J")
-        ):
+        expected = fixed_counts(args.fixed_pair_path)
+        if ((result["n_bf"], result["n_jt"]) != expected
+                or len(rows) != sum(expected)
+                or not all(math.isfinite(result[k]) for k in ("L1_JT", "L1_BF", "J"))):
             raise ValueError("Incomplete or nonfinite clean evaluation")
         result.update(
             schema=DUAL_SCHEMA,
