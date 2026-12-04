@@ -1,7 +1,10 @@
 Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
 ============================================
 
-实验 B 的版本号为 ``fontify-stroke-v2``。此分支基于接入 StrokeExtraction 的 RGB 提交
+当前版本为 ``fontify-stroke-v5``。F2 整字 RGB 重建按每个 batch 的有效面积加权，
+BF 局部重建仍按字归一化。训练入口默认将本版结果写入 ``models/fontify-stroke-v5``。
+
+实验 B 最初以 ``fontify-stroke-v2`` 发布，基于接入 StrokeExtraction 的 RGB 提交
 ``b2478074399a5e4687d0e8a2b0b9739b1e7db82a``。保留原 ViT、RGB Decoder、
 结体 Head、残差 Fusion 和双前向。单独生成时无需区域提取器。
 
