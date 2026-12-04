@@ -100,6 +100,8 @@ python train_stage_recovery_v3.py --upstream upstream --base-run runs/calliphase
 
 输入原运行目录需含服务器训练配置、完成状态和权重。v3 输出目录的 `weights/` 包含三个冻结权重及 `stage_relocalizer_v3.pth`，可直接交给 `predict_calliphase.py`。末轮报告分别列出冻结 v2.2 与 v3 的配对指标和多笔保持检查。中断可加 `--resume`；补训用 `--extend-from <已完成的v3运行>`，另设输出和 TB 目录，并用 `--epochs` 给出累计轮数。运行实例见[v3 手册](../../task_md/20261204_002516_StrokeExtraction_v3阶段重定位训练.md)。
 
+从已完成的第 10 轮连续补训到最多 40 轮，可使用 `continue_stage_recovery_v3.py`。它依次运行累计 20、30、40 轮的配对测试和局部缺损专项，并由单独的验证清单决定早停。训练入口和优化器状态沿用首批。断点、各节点报告和 `best_weights` 的位置见[v3 任务手册](../../task_md/20261204_002516_StrokeExtraction_v3阶段重定位训练.md#累计-40-轮与早停)。
+
 ## 最终结果
 
 SDNet、SegNet、ExtractNet 完成 40 / 10 / 20 轮。最终权重在 RHSEDB 官方测试集 2,808 张字图、31,259 笔上取得固定 ID mIoU **0.8148**、忽略 ID mIoU **0.8260**。固定 ID 指标距离论文报告值 0.917 为 **10.2 个百分点**。 本地指标位于 `verification/test/metrics.json`，对应权重位于 `weights/`。
