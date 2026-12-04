@@ -121,6 +121,10 @@ def get_args_parser():
                         help='encoder 双流融合权重 λ∈(0,1)：(1-λ)·电脑字路 + λ·风格字路；0.5 即原式')
     parser.add_argument('--dual_view', action='store_true',
                         help='启用双视图 run B；默认沿用原模型和数据路径')
+    parser.add_argument('--f1_only_epochs', '--f1-only-epochs', type=int, default=0,
+                        help='Run B v5 单 F1 训练的起始轮数，之后按 v5 双前向训练')
+    parser.add_argument('--f1_full_probability', '--f1-full-probability', type=float, default=0.1,
+                        help='单 F1 阶段每个样本采用目标字全遮的概率')
     parser.add_argument('--dual_pixel_mask', action='store_true',
                         help='BF polygon pixels union background; pixel reconstruction')
     parser.add_argument('--stroke-region-weights', '--stroke_region_weights', default=None,
@@ -415,10 +419,18 @@ def main(args, ds_init):
     # define the model
     if args.stroke_region_weights and not args.dual_view:
         raise ValueError("--stroke-region-weights requires --dual_view")
+    if args.f1_only_epochs < 0 or (args.f1_only_epochs and args.f1_only_epochs >= args.epochs):
+        raise ValueError('--f1_only_epochs must be non-negative and leave at least one v5 epoch')
+    if not 0.0 <= args.f1_full_probability <= 1.0:
+        raise ValueError('--f1_full_probability must be in [0, 1]')
+    if args.f1_only_epochs and not (args.dual_view and args.stroke_region_weights):
+        raise ValueError('--f1_only_epochs requires --dual_view and --stroke-region-weights (Run B v5)')
     if args.dual_view:
         from tools.dual_view_protocol import validate_training_inputs
         validate_training_inputs(args)
         model = models_train.__dict__[args.model](dual_view=True)
+        model.f1_only_epochs = args.f1_only_epochs
+        model.f1_full_probability = args.f1_full_probability
         if args.stroke_region_weights:
             model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
         calibration = json.loads(Path(args.dual_calibration_json).read_text())
@@ -677,7 +689,10 @@ def main(args, ds_init):
         assert model.gradient_accumulation_steps() == args.accum_iter
     else:
         if args.distributed:
-            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
+            # Only the staged run changes its active parameters at the phase boundary.
+            model = torch.nn.parallel.DistributedDataParallel(
+                model, device_ids=[args.gpu], find_unused_parameters=bool(args.f1_only_epochs),
+            )
             model_without_ddp = model.module
 
         train_discriminator = not args.no_gan
@@ -700,7 +715,7 @@ def main(args, ds_init):
                 betas=(0.5, 0.999))
         print(optimizer)
         loss_scaler = NativeScaler()
-        if args.distributed:
+        if args.distributed and not args.f1_only_epochs:
             model._set_static_graph()
 
     misc.auto_load_model(
@@ -742,7 +757,8 @@ def main(args, ds_init):
         # C3：save_freq 存周期 checkpoint（正式训练用 epoch50 与 baseline 比）；
         # 搜索组开 --save_best_only 时跳过周期保存与末轮强制保存，只留 best。
         if (args.output_dir and not args.save_best_only
-                and (epoch % args.save_freq == 0 or epoch + 1 == args.epochs)):
+                and (epoch % args.save_freq == 0
+                     or epoch + 1 in (args.f1_only_epochs, args.epochs))):
             misc.save_model(
                 args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer, optimizer_d=optimizer_d,
                 loss_scaler=loss_scaler, epoch=epoch)

@@ -17,6 +17,9 @@ WARM_CHECKPOINT=${WARM_CHECKPOINT:-$DUAL_ROOT/head-warmup.pth}
 FIXED_SAMPLES=${FIXED_SAMPLES:-$DUAL_ROOT/probe_samples.json}
 PREFLIGHT_MODE=(preflight)
 TRAIN_MODE=(--dual_view)
+if [[ -n "${F1_ONLY_EPOCHS:-}" ]]; then
+    TRAIN_MODE+=(--f1_only_epochs "$F1_ONLY_EPOCHS" --f1_full_probability "${F1_FULL_PROBABILITY:-0.1}")
+fi
 REGION_CALIBRATION_SUFFIX=""
 VAL_IMAGE_LIMIT=76
 if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then

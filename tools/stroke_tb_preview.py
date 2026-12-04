@@ -48,7 +48,7 @@ def _colored(base, regions):
     return Image.fromarray(result)
 
 
-def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch, run_name="fontify-stroke-v2"):
+def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch, run_name="fontify-stroke-v2", f1_only=False):
     def crop(col, row, bottom=True):
         y = row * 467 + 19 + (224 if bottom else 0)
         return old.crop((col * 224, y, (col + 1) * 224, y + 224))
@@ -70,7 +70,7 @@ def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch
         tile(x,y,182,caption,src)
     gt = crop(3,0)
     title(422,54,"02   Forward 1    " + ("笔法语义遮盖" if has_bf else "随机遮盖"),20)
-    title(422,310,"03   Forward 2    整字全遮",20)
+    title(422,310,("03   Forward 1    整字全遮验证" if f1_only else "03   Forward 2    整字全遮"),20)
     for y,row in [(89,[crop(0 if has_bf else 2,1),crop(1 if has_bf else 3,1),gt]),
                   (345,[crop(1,0),gen,gt])]:
         for j,(name,im) in enumerate(zip(("遮盖输入","GEN","GT"),row)):
@@ -151,6 +151,7 @@ class Renderer:
         from stroke_extraction import frozen_pipeline
         torch.set_num_threads(2);cv2.setNumThreads(1)
         params = json.loads((self.run_dir/"hparams.json").read_text())
+        self.f1_only_epochs = params.get("f1_only_epochs", 0)
         # Historical cards follow their recorded paths, including the original 240 pairs.
         d = self.root / params.get("data_path", str(Path(params["dual_target_cache"]).parent))
         val = ([self.root / p for p in params["val_json_path"]]
@@ -186,6 +187,7 @@ class Renderer:
         from tools.dual_view_protocol import load_dual_model
         with self.lock, torch.inference_mode():
             if self.data is None:self.setup()
+            f1_only = epoch < self.f1_only_epochs
             path=self.checkpoint(epoch)
             key=(hashlib.sha256(raw).digest(),epoch,step,path)
             if key in self.cache:return self.cache[key]
@@ -207,7 +209,10 @@ class Renderer:
                     ep=saved.get("epoch");del saved
                     if ep==epoch:self.model,self.model_key=m.eval(),mark
                 if self.model_key==mark:
-                    raw_gen=self.model.predict_full(b['image'],b['target'])[:,:,-448:]
+                    if f1_only:
+                        raw_gen = self.model.predict_full(b['image'], b['target'], f1_only=True)[:, :, -448:]
+                    else:
+                        raw_gen = self.model.predict_full(b['image'], b['target'])[:, :, -448:]
                     replay=panel(raw_gen).resize((224,224),Image.Resampling.LANCZOS)
                     if np.abs(np.asarray(replay,dtype=float)-np.asarray(gen,dtype=float)).mean()>1:
                         raw_gen=None
@@ -247,7 +252,7 @@ class Renderer:
             if added is not None:
                 legend.append(((67,75,86), f"同图补充 {added}（仅展示）"))
             names=[Path(b[k][0]).stem for k in ('reference_path','target_path')]
-            img=layout(old,names,bf,gen,layers,legend,source,self.font,epoch,self.run_dir.name)
+            img=layout(old,names,bf,gen,layers,legend,source,self.font,epoch,self.run_dir.name,f1_only)
             self.cache[key]=img
             if len(self.cache)>96:self.cache.popitem(last=False)
             return img

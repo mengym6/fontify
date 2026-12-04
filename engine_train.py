@@ -295,6 +295,11 @@ def train_one_epoch(model: torch.nn.Module,
               f'{skipped} tail micro-batches skipped per rank')
     num_updates = 0
     raw_model = model.module if hasattr(model, "module") else model
+    f1_only = (getattr(raw_model, "f1_only_epochs", 0) > 0
+               and raw_model.is_f1_only_epoch(epoch))
+    if f1_only:
+        full_mask_count = torch.zeros((), dtype=torch.long, device=device)
+        f1_sample_count = 0
     adv_weight, edge_weight = raw_model.get_dynamic_loss_weights(epoch)
 
     optimizer.zero_grad()
@@ -308,9 +313,15 @@ def train_one_epoch(model: torch.nn.Module,
         if data_iter_step >= micro_batches:
             break
         from util.dual_training import unpack_batch
-        samples, targets, bool_masked_pos, valid, jieti_kwargs = unpack_batch(
-            batch, device,
-        )
+        if f1_only:
+            samples, targets, bool_masked_pos, valid = (
+                batch[name] for name in ("image", "target", "mask", "valid")
+            )
+            jieti_kwargs = {}
+        else:
+            samples, targets, bool_masked_pos, valid, jieti_kwargs = unpack_batch(
+                batch, device,
+            )
         if bool_masked_pos.ndim == 3:
             bool_masked_pos = bool_masked_pos.flatten(1)
         # we use a per iteration (instead of per epoch) lr scheduler
@@ -325,7 +336,7 @@ def train_one_epoch(model: torch.nn.Module,
         valid = valid.to(device, non_blocking=True, dtype=torch.bfloat16)
 
         if getattr(args, "stroke_region_weights", None):
-            raw_model.measure_rgb_gradients = data_iter_step == 0
+            raw_model.measure_rgb_gradients = not f1_only and data_iter_step == 0
         with torch.cuda.amp.autocast(dtype=torch.bfloat16):
             (
                 loss,
@@ -341,6 +352,11 @@ def train_one_epoch(model: torch.nn.Module,
                 samples, targets, bool_masked_pos=bool_masked_pos,
                 valid=valid, epoch=epoch, no_gan=args.no_gan, **jieti_kwargs
             )
+
+        if f1_only:
+            upper, lower = mask.chunk(2, dim=1)
+            full_mask_count += (lower.all(1) & ~upper.any(1)).sum()
+            f1_sample_count += mask.shape[0]
 
         if jieti_extra is not None and "rgb_grad_F1" in jieti_extra:
             for key in ("rgb_grad_F1", "rgb_grad_F2", "rgb_grad_cosine"):
@@ -558,7 +574,10 @@ def train_one_epoch(model: torch.nn.Module,
                 raw = model.module if hasattr(model, "module") else model
                 from util.dual_training import training_preview
 
-                y, mask = training_preview(raw, y, mask, jieti_extra)
+                if f1_only:
+                    y = pred
+                else:
+                    y, mask = training_preview(raw, y, mask, jieti_extra)
                 y = y[[0]].float()
                 y = torch.einsum('nchw->nhwc', y).detach().cpu()
                 mask = mask[[0]]
@@ -612,7 +631,14 @@ def train_one_epoch(model: torch.nn.Module,
 
 
     # gather the stats from all processes
+    if f1_only and f1_sample_count:
+        metric_logger.meters["f1_full_mask_fraction"].update(
+            full_mask_count.item() / f1_sample_count, n=f1_sample_count,
+        )
     metric_logger.synchronize_between_processes()
+    if f1_only and log_writer is not None and f1_sample_count:
+        log_writer.add_scalar("train/f1_full_mask_fraction",
+                              metric_logger.f1_full_mask_fraction.global_avg, epoch)
     print("Averaged stats:", metric_logger)
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 

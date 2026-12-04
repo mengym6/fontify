@@ -107,7 +107,7 @@ def validation_views(raw, batch, image, target, valid, epoch, metrics):
     return pen_pred, pen_area, random_pred, random_area
 
 
-def preview_png(index, image, target, pred, full_mask, has_bf, views, domains):
+def preview_png(index, image, target, pred, full_mask, has_bf, views, domains, *, f1_only=False):
     """Fixed layout. Top two rows show the stacked source/target canvases."""
     def panel(x):
         rgb = rgb01(x[index:index + 1])[0].permute(1, 2, 0).cpu().numpy()
@@ -128,7 +128,7 @@ def preview_png(index, image, target, pred, full_mask, has_bf, views, domains):
     t, p = panel(target), panel(pred)
     bottom = t.shape[0] // 2
     tiles = [("Computer glyph", panel(image)), ("Full mask", masked(full_mask)),
-             ("Forward 2 RGB", p), ("GT", t), ("BF mask" if has_bf else "No BF label", masked(pm) if has_bf else None),
+             ("Forward 1 full mask" if f1_only else "Forward 2 RGB", p), ("GT", t), ("BF mask" if has_bf else "No BF label", masked(pm) if has_bf else None),
              ("Forward 1 BF" if has_bf else "No BF label", panel(pp) if has_bf else None),
              ("Random mask", masked(rm)), ("Forward 1 random", panel(rp)),
              ("GT BF annotation", overlay(t[bottom:], domains.bf_gt[index, 0], (20, 185, 85))),

@@ -91,6 +91,7 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
 
     raw = model.module if hasattr(model, "module") else model
     raw.eval()
+    f1_only = getattr(raw, "f1_only_epochs", 0) > 0 and raw.is_f1_only_epoch(epoch)
     coefficients = json.loads(
         Path(args.dual_eval_calibration_json).read_text(encoding="utf-8")
     )["coef"]
@@ -127,7 +128,8 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
         target = batch["target"].to(device)
         mask = batch["mask"].to(device).flatten(1)
         # Evaluation uses fp32, matching eval_s_baseline.py.
-        pred = raw.predict_full(image, target)
+        pred = (raw.predict_full(image, target, f1_only=True) if f1_only
+                else raw.predict_full(image, target))
         pixel_mask = raw.unpatchify(
             mask[..., None].float().repeat(1, 1, raw.patch_size ** 2 * 3)
         )
@@ -156,6 +158,7 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
                     if sample_index in range(0, 80, 2):
                         previews[sample_index] = preview_png(
                             i, image, target, pred, pixel_mask, bool(has_bf[i]), views, domains,
+                            f1_only=f1_only,
                         )
         sums[0] += l1.sum()
         sums[1] += len(l1)

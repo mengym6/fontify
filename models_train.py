@@ -642,7 +642,7 @@ class Fontify(nn.Module):
         self.stroke_regions = FrozenStrokeRegions(weights, data_root)
 
     def forward_loss(self, imgs, pred, tgts, mask, valid, epoch=0, no_gan=False,
-                     voro=None, valid_parts=None, is_jt=None):
+                     voro=None, valid_parts=None, is_jt=None, full_target_rows=None):
         """
         tgts: [N, 3, H, W]
         pred: [N, 3, H, W]
@@ -663,7 +663,11 @@ class Fontify(nn.Module):
         imagenet_mean=torch.tensor([0.485, 0.456, 0.406]).to(tgts.device)[None, :, None, None]
         imagenet_std=torch.tensor([0.229, 0.224, 0.225]).to(tgts.device)[None, :, None, None]
         inds_ign = ((tgts * imagenet_std + imagenet_mean) * (1 - 1.*mask)).sum((1, 2, 3)) < 100*3
-        if not pixel_input and inds_ign.sum() > 0:
+        if pixel_input and full_target_rows is not None:
+            # Native BF masks intentionally hide white background. Only the
+            # full-lower draws should use the original patch-mask ignore rule.
+            inds_ign = inds_ign & full_target_rows
+        if (not pixel_input or full_target_rows is not None) and inds_ign.any():
             valid[inds_ign] = 0.
 
         # 结体 loss 的拼接图：遮盖区(mask=1)用预测，可见区用 GT。用乘 valid 之前
@@ -860,14 +864,29 @@ class Fontify(nn.Module):
         prediction = self.forward_decoder(taps, lower_residual=residual)
         return prediction, mask, head_outputs
 
-    def predict_full(self, imgs, tgts, mask=None):
+    def is_f1_only_epoch(self, epoch):
+        return (getattr(self, "dual_view", False)
+                and 0 <= epoch < getattr(self, "f1_only_epochs", 0))
+
+    def _sample_f1_mask(self, mask):
+        """Choose full-lower versus the supplied BF/random mask per training pair."""
+        probability = getattr(self, "f1_full_probability", 0.1)
+        use_full = torch.rand(mask.shape[0], 1, device=mask.device) < probability
+        # Both supported grids (native pixels or patches) are flattened row first.
+        lower = torch.zeros_like(mask[:1])
+        lower[:, mask.shape[1] // 2:] = True
+        return torch.where(use_full, lower, mask), use_full[:, 0]
+
+    def predict_full(self, imgs, tgts, mask=None, *, f1_only=None):
         """Infer P_full without any JT labels or instance-matching targets."""
+        if f1_only is None:
+            f1_only = getattr(self, "checkpoint_f1_only", False)
         full_mask = self.full_target_mask(imgs)
         if mask is not None:
             supplied = mask.flatten(1).to(device=imgs.device, dtype=torch.bool)
             if not torch.equal(supplied, full_mask):
                 raise ValueError("Full inference mask must cover the lower half")
-        if not getattr(self, "dual_view", False):
+        if f1_only or not getattr(self, "dual_view", False):
             return self.forward_decoder(
                 self.forward_encoder(imgs, tgts, full_mask)
             )
@@ -1002,7 +1021,15 @@ class Fontify(nn.Module):
             bool_masked_pos = torch.zeros((imgs.shape[0], self.patch_embed.num_patches), dtype=torch.bool).to(imgs.device)
         else:
             bool_masked_pos = bool_masked_pos.flatten(1).to(torch.bool)
-        if getattr(self, "dual_view", False):
+        full_target_rows = None
+        if self.is_f1_only_epoch(epoch):
+            if not no_gan:
+                raise ValueError("Run B requires no_gan=True")
+            bool_masked_pos, full_target_rows = self._sample_f1_mask(bool_masked_pos)
+            valid = torch.ones_like(tgts) if valid is None else valid.clone()
+            # No per-instance reweighting or layout objective in the F1-only stage.
+            voro = valid_parts = is_jt = None
+        elif getattr(self, "dual_view", False):
             return self.forward_dual(
                 imgs, tgts, bool_masked_pos, valid, epoch, no_gan, dual_targets,
             )
@@ -1010,7 +1037,7 @@ class Fontify(nn.Module):
         pred = self.forward_decoder(latent)  # [N, L, p*p*3]
         loss, loss_l1l2, loss_vgg, loss_edge, adv_loss, jieti_extra = self.forward_loss(
             imgs, pred, tgts, bool_masked_pos, valid, epoch=epoch, no_gan=no_gan,
-            voro=voro, valid_parts=valid_parts, is_jt=is_jt,
+            voro=voro, valid_parts=valid_parts, is_jt=is_jt, full_target_rows=full_target_rows,
         )
         return (loss, loss_l1l2, loss_vgg, loss_edge, adv_loss,
                 self.patchify(pred), bool_masked_pos, pred, jieti_extra)
