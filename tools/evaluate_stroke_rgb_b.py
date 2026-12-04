@@ -10,7 +10,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from stroke_extraction import BASELINE_TEACHER_SHA256, RGB_PARENT_SHA256
+from stroke_extraction import BASELINE_TEACHER_SHA256, V3_TEACHER_SHA256, RGB_PARENT_SHA256, weight_files
 from tools.dual_view_protocol import hash_files, load_dual_model, sha256_file
 
 
@@ -38,9 +38,9 @@ def run(args):
     from util.masking_generator import MaskingGenerator
 
     base = validate_reference(args.val_json, args.fixed_pairs, args.eval_coef, args.s_baseline)
-    teacher_hash = hash_files(args.teacher / k for k in ("sdnet_model.pth", "model.pth", "model_extract.pth"))
-    if teacher_hash != BASELINE_TEACHER_SHA256:
-        raise ValueError("Use the frozen 70-epoch CalliPhase weights for B")
+    teacher_hash = hash_files(weight_files(args.teacher))
+    if teacher_hash not in (BASELINE_TEACHER_SHA256, V3_TEACHER_SHA256):
+        raise ValueError("Unrecognized CalliPhase teacher identity")
     data = DualDataset(args.data_path, args.val_json, args.target_cache,
                        MaskingGenerator((56, 28), 784, max_num_patches=392),
                        is_train=False, fixed_pair_path=args.fixed_pairs, stroke_references=True)
@@ -96,7 +96,7 @@ if __name__ == "__main__":
     parser.add_argument("--val-json", type=Path, nargs="+", required=True)
     parser.add_argument("--fixed-pairs", type=Path, default=Path("fontdata_example/val_pairs_fixed_clean.json"))
     parser.add_argument("--target-cache", type=Path, default=Path("fontdata_example/dual_targets_v1"))
-    parser.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights"))
+    parser.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
     parser.add_argument("--eval-coef", type=Path, required=True)
     parser.add_argument("--s-baseline", type=Path, required=True)
     parser.add_argument("--device", default="cpu")

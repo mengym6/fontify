@@ -10,7 +10,8 @@ import torch
 from data.dual_dataset import MEAN, STD
 from util.calli_labels import BF_CLASSES, JT_CLASSES, normalize_category
 from util.dual_targets import InstanceRenderer, render_segmentation
-from .pair import SIZE, STROKE_IDS, PairPipeline, polygon_mask
+from . import frozen_pipeline
+from .pair import SIZE, STROKE_IDS, polygon_mask
 
 
 @dataclass
@@ -126,7 +127,7 @@ class FrozenStrokeRegions:
         if self.pipeline is None or self.pipeline.device != device:
             # Loading the frozen nets must not advance the generator's dropout RNG.
             with torch.random.fork_rng(devices=[]):
-                self.pipeline = PairPipeline(self.weights, device)
+                self.pipeline = frozen_pipeline(self.weights, device)
         batch, _, height, side = prediction.shape
         if height != 2 * side or side != 448:
             raise ValueError("StrokeExtraction requires the 896 x 448 Run B canvas")
@@ -171,7 +172,10 @@ class FrozenStrokeRegions:
                         dtype=np.int64,
                     ),
                 )
-                result = self.pipeline.predict(sample, include_extras=has_bf)
+                if getattr(self.pipeline, "joint_missing", False):
+                    result = self.pipeline.predict(sample, include_extras=has_bf, include_local_missing=has_bf)
+                else:
+                    result = self.pipeline.predict(sample, include_extras=has_bf)
                 by_id = {item["gt_region_id"]: item for item in result["by_ref"]}
                 gen_ink = np.zeros((SIZE, SIZE), dtype=bool)
                 for r in refs:
@@ -197,7 +201,8 @@ class FrozenStrokeRegions:
                 for item in result["extras"]:
                     gen_ink |= item["target_mask"]
                 # Reverse-query missing fragments are on the GT canvas (same pixel frame).
-                for item in self.pipeline.missing_segments(sample):
+                for item in (result["missing_segments"] if getattr(self.pipeline, "joint_missing", False)
+                             else self.pipeline.missing_segments(sample)):
                     gen_ink |= item["target_mask"]
                 bf[i, 0] |= cv2.resize(
                     gen_ink.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST

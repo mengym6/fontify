@@ -299,3 +299,17 @@ def test_old_rgb_coefficients_are_kept_only_if_new_objective_meets_existing_chec
     values["jt"]["vit"]["j_base_ratio"] = 0.5
     values["jt"]["decoder"]["norms"]["weighted_full"]["mean"] = 0.1
     assert not rgb_weights_fit(values)
+
+
+def test_relocalizer_artifact_is_part_of_calibration(tmp_path):
+    from tools.dual_view_protocol import region_protocol
+    from stroke_extraction import weight_files, V3_BRANCH_FILE
+    for name in ("sdnet_model.pth", "model.pth", "model_extract.pth"):
+        (tmp_path / name).write_bytes(b"base")
+    args = SimpleNamespace(stroke_region_weights=tmp_path)
+    old = region_protocol(args)
+    (tmp_path / V3_BRANCH_FILE).write_bytes(b"head10")
+    assert len(weight_files(tmp_path)) == 4
+    first = region_protocol(args)
+    (tmp_path / V3_BRANCH_FILE).write_bytes(b"head30")
+    assert first != old and first != region_protocol(args)

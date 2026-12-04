@@ -747,15 +747,13 @@ def region_protocol(args):
     weights = getattr(args, "stroke_region_weights", None)
     if not weights:
         return None
-    from stroke_extraction import BF_WEIGHT
+    from stroke_extraction import BF_WEIGHT, weight_files
 
     directory = Path(weights)
     return {
         "definition": "runb-rgb-b-global-local-v1",
         "bf_weight": BF_WEIGHT,
-        "teacher_sha256": hash_files(directory / name for name in (
-            "sdnet_model.pth", "model.pth", "model_extract.pth",
-        )),
+        "teacher_sha256": hash_files(weight_files(directory)),
         "pixel_masking": bool(getattr(args, "dual_pixel_mask", False)),
     }
 
@@ -776,10 +774,10 @@ def current_hashes(args):
     }
 
     if region:
-        from stroke_extraction import BASELINE_TEACHER_SHA256, RGB_PARENT_SHA256
+        from stroke_extraction import BASELINE_TEACHER_SHA256, V3_TEACHER_SHA256, RGB_PARENT_SHA256
 
-        if region["teacher_sha256"] != BASELINE_TEACHER_SHA256:
-            raise ValueError("Experiment B requires the frozen CalliPhase 70-epoch teacher")
+        if region["teacher_sha256"] not in (BASELINE_TEACHER_SHA256, V3_TEACHER_SHA256):
+            raise ValueError("Experiment B requires the frozen 70-epoch teacher or the selected v3 epoch-30 bundle")
         if hashes["parent_checkpoint_sha256"] != RGB_PARENT_SHA256:
             raise ValueError("Experiment B requires the original RGB checkpoint-14")
         if region["pixel_masking"] or read_json(Path(args.target_cache) / "metadata.json").get("native_geometry") != "pad_square":
@@ -953,6 +951,13 @@ def calibrate(args):
         # actual graph before fitting anything to the changed reconstruction loss.
         prior = dict(lambda_full=0.5, w_j=1.3675438415938395, w_h=4.3020376026871014,
                      coef=dict(centroid=1.3898933795227724, logsigma=0.6716372230171574, shape=1.0))
+        from stroke_extraction import V3_TEACHER_SHA256
+        if hashes["stroke_regions"]["teacher_sha256"] == V3_TEACHER_SHA256:
+            # Same complete labels and warm start as fontify-stroke-v3.
+            # Re-measure v3's published coefficients before fitting for the new teacher.
+            prior = dict(lambda_full=0.5544143438303227, w_j=1.5108766269722305,
+                         w_h=3.1612671080625963,
+                         coef=dict(centroid=1.362229800488905, logsigma=0.6557981224215763, shape=1.0))
         apply_weights(model, prior)
         prior_measured = measure_batches(model, dataset, samples, args.device, epoch=0, groups=("jt",))
         stage_paths["previous_rgb"] = save_calibration_stage(

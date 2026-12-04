@@ -148,12 +148,12 @@ class Renderer:
         from data.dual_dataset import DualDataset
         from util.masking_generator import MaskingGenerator
         from stroke_extraction.regions import FrozenStrokeRegions
-        from stroke_extraction.pair import PairPipeline
+        from stroke_extraction import frozen_pipeline
         torch.set_num_threads(2);cv2.setNumThreads(1)
         d=self.root/"fontdata_example"
-        self.teacher=FrozenStrokeRegions(self.root/"stroke_extraction/weights",d)
-        self.pipe=PairPipeline(self.teacher.weights,torch.device("cpu"))
         params = json.loads((self.run_dir/"hparams.json").read_text())
+        self.teacher=FrozenStrokeRegions(self.root/params["stroke_region_weights"],d)
+        self.pipe=frozen_pipeline(self.teacher.weights,torch.device("cpu"))
         cache = Path(params["dual_target_cache"])
         if not cache.is_absolute():
             cache = self.root / cache
@@ -222,7 +222,9 @@ class Renderer:
             ids=np.array([i for i,v in enumerate(refs) if v['level']=='BF' and anchors[i].any()],np.int64)
             sample=dict(gt=gt,gen=g,refs=refs,wh=(448,448),regions=regions,anchors=anchors,
                         bf_indices=ids,bf_types=np.array([STROKE_IDS[refs[i]['stroke_type']] for i in ids],np.int64))
-            bf=bool(b['has_bf'][0]);result=self.pipe.predict(sample,include_extras=any(v['level']=='BF' for v in refs))
+            bf=bool(b['has_bf'][0]); display_bf=any(v['level']=='BF' for v in refs)
+            kwargs={"include_local_missing": display_bf} if getattr(self.pipe,"joint_missing",False) else {}
+            result=self.pipe.predict(sample,include_extras=display_bf,**kwargs)
             matched={v['gt_region_id']:v for v in result['by_ref']}
             layers=[[],[],[],[]];legend=[]
             for i,v in enumerate(refs):
