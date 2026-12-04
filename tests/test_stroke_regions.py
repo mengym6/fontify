@@ -244,6 +244,59 @@ def test_jt_only_skips_bf_extras_but_retains_registration(monkeypatch):
     assert not d.bf.any() and not d.bf_gt.any() and not d.bf_counts.any()
 
 
+def test_v3_f2_keeps_only_uncovered_gt_defect_pixels_in_the_loss(monkeypatch):
+    import cv2
+    import numpy as np
+    from stroke_extraction.pair import SIZE, polygon_mask
+    from stroke_extraction.regions import FrozenStrokeRegions
+
+    phase = dict(id="bf", level="BF", polygon=[[20, 20], [45, 20], [45, 45], [20, 45]], stroke_type="横")
+    matched = np.zeros((SIZE, SIZE), dtype=bool)
+    matched[95:108, 110:121] = True
+    fragment = np.zeros_like(matched)
+    fragment[95:103, 90:107] = True
+    extra = np.zeros_like(matched)
+    extra[118:123, 93:99] = True
+    yy, xx = np.indices(matched.shape)
+    grid = np.stack((xx + 20, yy), axis=-1)
+
+    def predict(sample, *, include_extras, include_local_missing, include_registration):
+        assert include_extras and include_local_missing and include_registration
+        return {
+            "by_ref": [{"gt_region_id": "bf", "status": "matched", "target_mask": matched}],
+            "extras": [{"target_mask": extra}],
+            "missing_segments": [{"target_mask": fragment}],
+            "gt_to_gen_xy": grid,
+        }
+
+    teacher = FrozenStrokeRegions(".", ".")
+    teacher.pipeline = SimpleNamespace(device=torch.device("cpu"), predict=predict, joint_missing=True)
+    monkeypatch.setattr(teacher, "_references", lambda *args: [phase])
+    target = torch.zeros(1, 3, 896, 448)
+    has_bf = torch.tensor([True])
+    labels = {"stroke_reference": {}, "instance_valid": torch.ones(1, 4), "has_bf": has_bf}
+    domains = teacher(target, target, labels)
+
+    def high(mask):
+        return cv2.resize(mask.astype(np.uint8), (448, 448), interpolation=cv2.INTER_NEAREST).astype(bool)
+
+    residual = np.zeros_like(fragment)
+    residual[95:103, 101:107] = True
+    fixed = polygon_mask([phase["polygon"]], (448, 448), (448, 448)).astype(bool)
+    expected = fixed | high(matched | extra | residual)
+    np.testing.assert_array_equal(domains.bf[0, 0], expected)
+    np.testing.assert_array_equal(domains.bf_gt[0, 0], fixed)
+    assert domains.bf_counts.tolist() == [[1, 1]]
+
+    pred = (target + 0.3).requires_grad_()
+    local = full_glyph_loss(loss_model(), pred, target, torch.ones_like(pred), domains.bf, has_bf, 12).bf_local
+    (grad,) = torch.autograd.grad(local, pred)
+    lower_grad = grad[0, :, 448:]
+    assert lower_grad[:, high(fragment & ~residual)].count_nonzero() == 0
+    for support in (residual, matched, extra):
+        assert lower_grad[:, high(support)].abs().sum() > 0
+
+
 def test_calibration_identity_includes_teacher_and_mask_mode(tmp_path):
     from tools.dual_view_protocol import region_protocol
 
@@ -313,7 +366,7 @@ def test_old_rgb_coefficients_are_kept_only_if_new_objective_meets_existing_chec
 
 def test_relocalizer_artifact_is_part_of_calibration(tmp_path):
     from tools.dual_view_protocol import region_protocol
-    from stroke_extraction import weight_files, V3_BRANCH_FILE
+    from stroke_extraction import weight_files, V3_BF_MISSING_SUPPORT, V3_BRANCH_FILE
     for name in ("sdnet_model.pth", "model.pth", "model_extract.pth"):
         (tmp_path / name).write_bytes(b"base")
     args = SimpleNamespace(stroke_region_weights=tmp_path)
@@ -321,5 +374,7 @@ def test_relocalizer_artifact_is_part_of_calibration(tmp_path):
     (tmp_path / V3_BRANCH_FILE).write_bytes(b"head10")
     assert len(weight_files(tmp_path)) == 4
     first = region_protocol(args)
+    assert "bf_missing_support" not in old
+    assert first["bf_missing_support"] == V3_BF_MISSING_SUPPORT
     (tmp_path / V3_BRANCH_FILE).write_bytes(b"head30")
     assert first != old and first != region_protocol(args)

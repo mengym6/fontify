@@ -747,15 +747,18 @@ def region_protocol(args):
     weights = getattr(args, "stroke_region_weights", None)
     if not weights:
         return None
-    from stroke_extraction import BF_WEIGHT, weight_files
+    from stroke_extraction import BF_WEIGHT, V3_BF_MISSING_SUPPORT, V3_BRANCH_FILE, weight_files
 
     directory = Path(weights)
-    return {
+    protocol = {
         "definition": "runb-rgb-b-global-local-v2",
         "bf_weight": BF_WEIGHT,
         "teacher_sha256": hash_files(weight_files(directory)),
         "pixel_masking": bool(getattr(args, "dual_pixel_mask", False)),
     }
+    if (directory / V3_BRANCH_FILE).is_file():
+        protocol["bf_missing_support"] = V3_BF_MISSING_SUPPORT
+    return protocol
 
 
 def current_hashes(args):

@@ -110,8 +110,10 @@ class RecoveryPipeline:
 
 
     @torch.no_grad()
-    def predict(self, s, warped=None, *, include_local_missing=False):
-        frozen, priors, features = self.base.predict_with_features(s, warped, include_local_missing=include_local_missing)
+    def predict(self, s, warped=None, *, include_local_missing=False, include_registration=False):
+        frozen, priors, features = self.base.predict_with_features(
+            s, warped, include_local_missing=include_local_missing, include_registration=include_registration,
+        )
         result = dict(frozen, prediction_version=VERSION, by_ref=list(frozen["by_ref"]))
         requested = [(k, window(priors[k])) for k, i in enumerate(s["bf_indices"])
                      if result["by_ref"][i]["status"] == "missing"]

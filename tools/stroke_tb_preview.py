@@ -18,6 +18,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 COLORS = [(28, 145, 119), (44, 111, 205), (158, 86, 192), (206, 116, 30),
           (180, 58, 104), (21, 144, 171), (139, 128, 29), (81, 104, 181)]
+MISSING_STAGE_COLOR = (177, 80, 13)
+MISSING_SEGMENT_COLOR = (10, 106, 194)
 
 
 def card_address(env, run):
@@ -48,14 +50,142 @@ def _colored(base, regions):
     return Image.fromarray(result)
 
 
-def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch, run_name="fontify-stroke-v2", f1_only=False):
+def f1_layout(old, names, has_bf, font_path, epoch, run_name):
+    """Display the F1 masking example directly from the saved event."""
+    def crop(col, row=0, lower=True):
+        y = row * 467 + 19 + (224 if lower else 0)
+        return old.crop((col * 224, y, (col + 1) * 224, y + 224))
+
+    reference, target = names
+    mask_col = 0 if has_bf else 2
+    mask_label = "笔法语义遮盖" if has_bf else "随机遮盖"
+    page = Image.new("RGB", (1060, 286), (245, 247, 249))
+    draw = ImageDraw.Draw(page)
+    title_font = ImageFont.truetype(str(font_path), 23)
+    label_font = ImageFont.truetype(str(font_path), 17)
+    color = (35, 48, 61)
+    draw.text((18, 9), f"{run_name}  /  第 {epoch + 1} 轮 F1  ·  参考「{reference}」  目标「{target}」",
+              font=title_font, fill=color)
+    panels = (
+        ("参考风格字", crop(3, lower=False)),
+        ("目标电脑字", crop(0)),
+        (mask_label, crop(mask_col, row=1)),
+        ("F1 生成", crop(mask_col + 1, row=1)),
+        ("目标 GT", crop(3)),
+    )
+    for index, (label, image) in enumerate(panels):
+        x = 18 + index * 207
+        draw.text((x, 45), label, font=label_font, fill=color)
+        page.paste(image.resize((192, 192), Image.Resampling.LANCZOS), (x, 74))
+    output = io.BytesIO()
+    page.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _dash_path(draw, points, color):
+    dash = 5.0
+    remaining = dash
+    visible = True
+    for start, end in zip(points, np.roll(points, -1, axis=0)):
+        delta = end - start
+        length = np.linalg.norm(delta)
+        if not np.isfinite(length) or length < 1e-6:
+            continue
+        offset = 0.0
+        while offset < length - 1e-6:
+            part = min(remaining, length - offset)
+            if visible:
+                a = start + delta * (offset / length)
+                b = start + delta * ((offset + part) / length)
+                draw.line((tuple(a), tuple(b)), fill=color, width=2)
+            offset += part
+            remaining -= part
+            if remaining < 1e-6:
+                visible = not visible
+                remaining = dash
+
+
+def _visible_missing_segments(segments, grid_xy, matched_bf):
+    """Project each GT mask and keep its residual outside matched BF ink."""
+    visible = []
+    for mask in segments:
+        contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        polygons = []
+        for contour in contours:
+            x, y = contour[:, 0].T
+            points = grid_xy[y, x]
+            if np.isfinite(points).all():
+                polygons.append(np.rint(points * 16).astype(np.int32))
+        projected = np.zeros(grid_xy.shape[:2], dtype=np.uint8)
+        if polygons:
+            cv2.fillPoly(projected, polygons, 1, shift=4)
+        residual = projected.astype(bool)
+        if matched_bf is not None:
+            residual &= ~matched_bf
+        if residual.any():
+            visible.append(residual)
+    return visible
+
+
+def _missing_on_gen(base, grid_xy, stages, segments, matched_bf, font_path):
+    """Overlay expected GT regions on the GEN frame using the forward field."""
+    image = base.copy()
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype(str(font_path), 14)
+    scale = np.asarray(image.size) / np.asarray(grid_xy.shape[:2][::-1])
+
+    def project(x, y):
+        return (grid_xy[y, x] + 0.5) * scale - 0.5
+
+    if segments:
+        stencil = Image.new("L", image.size)
+        stroke = ImageDraw.Draw(stencil)
+        for mask in segments:
+            raster = cv2.resize(mask.astype(np.uint8), image.size, interpolation=cv2.INTER_NEAREST)
+            contours, _ = cv2.findContours(raster, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+            for contour in contours:
+                if len(contour) == 1:
+                    stroke.point(tuple(contour[0, 0]), fill=255)
+                else:
+                    _dash_path(stroke, contour[:, 0].astype(float), 255)
+        if matched_bf is not None:
+            # A two-pixel outline can extend beyond its mask by a pixel.
+            occupied = cv2.resize(matched_bf.astype(np.uint8), image.size, interpolation=cv2.INTER_NEAREST)
+            ink = np.array(stencil)
+            ink[occupied != 0] = 0
+            stencil = Image.fromarray(ink)
+        image.paste(MISSING_SEGMENT_COLOR, mask=stencil)
+    for number, expected_mask in stages:
+        y, x = np.nonzero(expected_mask)
+        xy = project(x, y)
+        xy = xy[np.isfinite(xy).all(axis=1)]
+        if not len(xy):
+            continue
+        left, top = np.maximum(np.floor(xy.min(axis=0)), 0)
+        right, bottom = np.minimum(np.ceil(xy.max(axis=0)), np.asarray(image.size) - 1)
+        if right <= left or bottom <= top:
+            continue
+        box = np.array(((left, top), (right, top), (right, bottom), (left, bottom)))
+        _dash_path(draw, box, MISSING_STAGE_COLOR)
+        draw.text((left + 2, top + 1), str(number), font=font,
+                  fill=MISSING_STAGE_COLOR, stroke_width=2, stroke_fill="white")
+    return image
+
+
+def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch,
+           run_name="fontify-stroke-v2", *, missing_stages=(), missing_segments=(),
+           gt_to_gen_xy=None, matched_bf=None, f1_only=False):
     def crop(col, row, bottom=True):
         y = row * 467 + 19 + (224 if bottom else 0)
         return old.crop((col * 224, y, (col + 1) * 224, y + 224))
 
     ref, target = names
     nrows = max(1, (len(legend) + 4) // 5)
-    page = Image.new("RGB", (1060, 882 + 29 * nrows), (245, 247, 249))
+    visible_segments = (_visible_missing_segments(missing_segments, gt_to_gen_xy, matched_bf)
+                        if gt_to_gen_xy is not None else [])
+    has_missing = gt_to_gen_xy is not None and bool(missing_stages or visible_segments)
+    missing_height = 30 if has_missing else 0
+    page = Image.new("RGB", (1060, 882 + missing_height + 29 * nrows), (245, 247, 249))
     draw = ImageDraw.Draw(page)
     def title(x, y, text, size=19, color=(35, 48, 61)):
         draw.text((x, y), text, font=ImageFont.truetype(str(font_path), size), fill=color)
@@ -70,7 +200,8 @@ def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch
         tile(x,y,182,caption,src)
     gt = crop(3,0)
     title(422,54,"02   Forward 1    " + ("笔法语义遮盖" if has_bf else "随机遮盖"),20)
-    title(422,310,("03   Forward 1    整字全遮验证" if f1_only else "03   Forward 2    整字全遮"),20)
+    full_title = "Forward 1    整字全遮验证" if f1_only else "Forward 2    整字全遮"
+    title(422,310,"03   " + full_title,20)
     for y,row in [(89,[crop(0 if has_bf else 2,1),crop(1 if has_bf else 3,1),gt]),
                   (345,[crop(1,0),gen,gt])]:
         for j,(name,im) in enumerate(zip(("遮盖输入","GEN","GT"),row)):
@@ -79,10 +210,20 @@ def layout(old, names, has_bf, gen, layers, legend, provenance, font_path, epoch
     for col,(name,base,regions) in enumerate(zip(
             ("GT 笔法标注","GEN 笔法识别","GT 结体标注","GEN 结体识别"),
             (gt,gen,gt,gen),layers)):
-        tile(18+col*260,600,224,name,_colored(base,regions))
-    title(18,851,provenance,16)
+        panel = _colored(base, regions)
+        if col == 1 and has_missing:
+            panel = _missing_on_gen(panel, gt_to_gen_xy, missing_stages, visible_segments, matched_bf, font_path)
+        tile(18+col*260,600,224,name,panel)
+    if has_missing:
+        if missing_stages:
+            title(18,851,f"橙色虚线框 · 整阶段缺失 {len(missing_stages)}",16,MISSING_STAGE_COLOR)
+        if visible_segments:
+            title(334 if missing_stages else 18,851,
+                  f"蓝色虚线 · 局部缺损 {len(visible_segments)}",16,MISSING_SEGMENT_COLOR)
+        title(703,851,"少笔位置由 GT 配准到 GEN",16)
+    title(18,851 + missing_height,provenance,16)
     for i,(color,name) in enumerate(legend):
-        x,y=18+(i%5)*206,882+(i//5)*29
+        x,y=18+(i%5)*206,882+missing_height+(i//5)*29
         draw.rectangle((x,y+3,x+14,y+17),fill=color);title(x+22,y,name,15)
     buf=io.BytesIO();page.save(buf,format="PNG");return buf.getvalue()
 
@@ -142,6 +283,35 @@ class Renderer:
         self.cache=OrderedDict()
         self.lock=threading.Lock()
         self.data=self.model=self.model_key=None
+        self.params = self.f1_samples = None
+
+    def validation_inputs(self):
+        params = self.params
+        # Historical cards follow their recorded paths, including the original 240 pairs.
+        data = self.root / params.get("data_path", str(Path(params["dual_target_cache"]).parent))
+        val = ([self.root / p for p in params["val_json_path"]]
+               if params.get("val_json_path") else sorted((data / "val_json_clean_v2").glob("*.json")))
+        fixed = self.root / params["fixed_pair_path"] if params.get("fixed_pair_path") else data / "val_pairs_fixed_clean.json"
+        return data, val, fixed
+
+    def f1_sample(self, step):
+        if self.f1_samples is None:
+            from tools.build_dual_manifest import normalize_record
+
+            _, manifests, fixed_path = self.validation_inputs()
+            fixed = json.loads(fixed_path.read_text())
+            samples = []
+            for manifest in manifests:
+                for record in json.loads(manifest.read_text()):
+                    reference = record["target_path"]
+                    if reference in fixed:
+                        target = fixed[reference]
+                        if "has_bf" not in target:
+                            target = normalize_record(target)
+                        names = (Path(reference).stem, Path(target["target_path"]).stem)
+                        samples.append((names, target["has_bf"]))
+            self.f1_samples = samples
+        return self.f1_samples[2 * step]
 
     def setup(self):
         import torch
@@ -150,13 +320,8 @@ class Renderer:
         from stroke_extraction.regions import FrozenStrokeRegions
         from stroke_extraction import frozen_pipeline
         torch.set_num_threads(2);cv2.setNumThreads(1)
-        params = json.loads((self.run_dir/"hparams.json").read_text())
-        self.f1_only_epochs = params.get("f1_only_epochs", 0)
-        # Historical cards follow their recorded paths, including the original 240 pairs.
-        d = self.root / params.get("data_path", str(Path(params["dual_target_cache"]).parent))
-        val = ([self.root / p for p in params["val_json_path"]]
-               if params.get("val_json_path") else sorted((d / "val_json_clean_v2").glob("*.json")))
-        fixed = self.root / params["fixed_pair_path"] if params.get("fixed_pair_path") else d / "val_pairs_fixed_clean.json"
+        params = self.params
+        d, val, fixed = self.validation_inputs()
         self.teacher=FrozenStrokeRegions(self.root/params["stroke_region_weights"],d)
         self.pipe=frozen_pipeline(self.teacher.weights,torch.device("cpu"))
         cache = Path(params["dual_target_cache"])
@@ -177,6 +342,28 @@ class Renderer:
         return None
 
     def render(self, raw, epoch, step):
+        with self.lock:
+            if self.params is None:
+                self.params = json.loads((self.run_dir / "hparams.json").read_text())
+            f1_only = epoch < self.params.get("f1_only_epochs", 0)
+            path = None if f1_only else self.checkpoint(epoch)
+            key = (hashlib.sha256(raw).digest(), epoch, step, path)
+            if key in self.cache:
+                return self.cache[key]
+            old = Image.open(io.BytesIO(raw)).convert("RGB")
+            if old.size != (896, 1177):
+                return raw
+            if f1_only:
+                names, has_bf = self.f1_sample(step)
+                img = f1_layout(old, names, has_bf, self.font, epoch, self.run_dir.name)
+            else:
+                img = self.render_with_regions(old, epoch, step, path)
+            self.cache[key] = img
+            if len(self.cache) > 96:
+                self.cache.popitem(last=False)
+            return img
+
+    def render_with_regions(self, old, epoch, step, path):
         import torch
         from torch.utils.data import default_collate
         from data.dual_dataset import MEAN,STD
@@ -185,14 +372,9 @@ class Renderer:
         from stroke_extraction.regions import _ink
         from stroke_extraction.pair import SIZE, STROKE_IDS,polygon_mask
         from tools.dual_view_protocol import load_dual_model
-        with self.lock, torch.inference_mode():
+        with torch.inference_mode():
             if self.data is None:self.setup()
-            f1_only = epoch < self.f1_only_epochs
-            path=self.checkpoint(epoch)
-            key=(hashlib.sha256(raw).digest(),epoch,step,path)
-            if key in self.cache:return self.cache[key]
-            old=Image.open(io.BytesIO(raw)).convert("RGB")
-            if old.size!=(896,1177):return raw
+            f1_only = epoch < self.params.get("f1_only_epochs", 0)
             b=default_collate([self.data[2*step]])
             def panel(t):return Image.fromarray(np.rint(rgb01(t)[0].permute(1,2,0).numpy()*255).astype(np.uint8))
             # Check the source and GT against the actual event before binding labels.
@@ -209,10 +391,7 @@ class Renderer:
                     ep=saved.get("epoch");del saved
                     if ep==epoch:self.model,self.model_key=m.eval(),mark
                 if self.model_key==mark:
-                    if f1_only:
-                        raw_gen = self.model.predict_full(b['image'], b['target'], f1_only=True)[:, :, -448:]
-                    else:
-                        raw_gen = self.model.predict_full(b['image'], b['target'])[:, :, -448:]
+                    raw_gen = self.model.predict_full(b['image'], b['target'], f1_only=f1_only)[:, :, -448:]
                     replay=panel(raw_gen).resize((224,224),Image.Resampling.LANCZOS)
                     if np.abs(np.asarray(replay,dtype=float)-np.asarray(gen,dtype=float)).mean()>1:
                         raw_gen=None
@@ -232,10 +411,13 @@ class Renderer:
             sample=dict(gt=gt,gen=g,refs=refs,wh=(448,448),regions=regions,anchors=anchors,
                         bf_indices=ids,bf_types=np.array([STROKE_IDS[refs[i]['stroke_type']] for i in ids],np.int64))
             bf=bool(b['has_bf'][0]); display_bf=any(v['level']=='BF' for v in refs)
-            kwargs={"include_local_missing": display_bf} if getattr(self.pipe,"joint_missing",False) else {}
+            kwargs = ({"include_local_missing": display_bf, "include_registration": display_bf}
+                      if getattr(self.pipe, "joint_missing", False) else {})
             result=self.pipe.predict(sample,include_extras=display_bf,**kwargs)
             matched={v['gt_region_id']:v for v in result['by_ref']}
             layers=[[],[],[],[]];legend=[]
+            missing_stages = []
+            matched_bf = np.zeros((SIZE, SIZE), dtype=bool)
             for i,v in enumerate(refs):
                 j=0 if v['level']=='BF' else 2
                 color=(COLORS[i] if i<len(COLORS) else tuple(round(255*c) for c in colorsys.hsv_to_rgb((i*.618034)%1,.65,.75)))
@@ -246,16 +428,26 @@ class Renderer:
                 if m['status']=='matched':
                     region=m['target_mask'] if j==0 else polygon_mask(m['target_polygons'],(448,448),(448,448))
                     layers[j+1].append((region,color))
+                    if j == 0:
+                        matched_bf |= region.astype(bool)
+                elif j == 0 and m['status'] == 'missing' and m.get('expected_polygon') is not None:
+                    expected = polygon_mask([m['expected_polygon']], (448, 448))
+                    missing_stages.append((i + 1, expected))
+            missing_segments = [item['target_mask'] for item in result.get('missing_segments', ())]
+            gt_to_gen_xy = result.get("gt_to_gen_xy")
+            if (missing_stages or missing_segments) and gt_to_gen_xy is None:
+                # The legacy pipeline does not return its field with the predictions.
+                field, _ = self.pipe.registration_grid(sample)
+                gt_to_gen_xy = ((field[0] + 1) * ((SIZE - 1) / 2)).cpu().numpy()
             if result['extras']:
                 color=(222,58,42);legend.append((color,'额外墨迹'))
                 layers[1].extend((m['target_mask'],color) for m in result['extras'])
             if added is not None:
                 legend.append(((67,75,86), f"同图补充 {added}（仅展示）"))
             names=[Path(b[k][0]).stem for k in ('reference_path','target_path')]
-            img=layout(old,names,bf,gen,layers,legend,source,self.font,epoch,self.run_dir.name,f1_only)
-            self.cache[key]=img
-            if len(self.cache)>96:self.cache.popitem(last=False)
-            return img
+            return layout(old,names,bf,gen,layers,legend,source,self.font,epoch,self.run_dir.name,
+                          missing_stages=missing_stages, missing_segments=missing_segments,
+                          gt_to_gen_xy=gt_to_gen_xy, matched_bf=matched_bf, f1_only=f1_only)
 
 
 def server_for(root, directory, font, run, comparisons=None):

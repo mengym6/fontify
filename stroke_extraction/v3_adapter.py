@@ -18,10 +18,11 @@ class FrozenRecovery:
             net.eval().requires_grad_(False)
 
     @torch.no_grad()
-    def predict(self, sample, *, include_extras=True, include_local_missing=False):
+    def predict(self, sample, *, include_extras=True, include_local_missing=False, include_registration=False):
         if include_extras:
             # v3 filters reverse missing fragments in the same pass as its forward match.
-            return self.model.predict(sample, include_local_missing=include_local_missing)
+            return self.model.predict(sample, include_local_missing=include_local_missing,
+                                      include_registration=include_registration)
         # A true JT-only training sample has no BF anchors or BF loss. Run the
         # same SDNet registration / JT decoding, without invoking the BF heads.
         refs = sample["refs"]

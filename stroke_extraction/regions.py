@@ -139,6 +139,7 @@ class FrozenStrokeRegions:
         gen_parts = np.zeros((batch, k, side, side), dtype=np.uint8)
         gt_parts = np.zeros_like(gen_parts)
         matched = np.zeros((batch, k), dtype=bool)
+        joint_missing = getattr(self.pipeline, "joint_missing", False)
         with torch.autocast(device_type=device.type, enabled=False):
             for i in range(batch):
                 has_bf = bool(labels["has_bf"][i])
@@ -172,8 +173,11 @@ class FrozenStrokeRegions:
                         dtype=np.int64,
                     ),
                 )
-                if getattr(self.pipeline, "joint_missing", False):
-                    result = self.pipeline.predict(sample, include_extras=has_bf, include_local_missing=has_bf)
+                if joint_missing:
+                    result = self.pipeline.predict(
+                        sample, include_extras=has_bf, include_local_missing=has_bf,
+                        include_registration=has_bf,
+                    )
                 else:
                     result = self.pipeline.predict(sample, include_extras=has_bf)
                 by_id = {item["gt_region_id"]: item for item in result["by_ref"]}
@@ -198,11 +202,22 @@ class FrozenStrokeRegions:
                 if not has_bf:
                     continue
                 bf[i, 0] = bf_gt[i, 0]
+                fragments = (result["missing_segments"] if joint_missing
+                             else self.pipeline.missing_segments(sample))
+                missing = np.zeros_like(gen_ink)
+                for item in fragments:
+                    missing |= item["target_mask"]
+                if joint_missing and missing.any() and gen_ink.any():
+                    # The field gives each GT pixel's position in GEN. Pull back
+                    # matched BF coverage so the residual stays in GT RGB coordinates.
+                    covered = cv2.remap(
+                        gen_ink.astype(np.uint8),
+                        np.ascontiguousarray(result["gt_to_gen_xy"], dtype=np.float32),
+                        None, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
+                    ).astype(bool)
+                    missing &= ~covered
+                gen_ink |= missing
                 for item in result["extras"]:
-                    gen_ink |= item["target_mask"]
-                # Reverse-query missing fragments are on the GT canvas (same pixel frame).
-                for item in (result["missing_segments"] if getattr(self.pipeline, "joint_missing", False)
-                             else self.pipeline.missing_segments(sample)):
                     gen_ink |= item["target_mask"]
                 bf[i, 0] |= cv2.resize(
                     gen_ink.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST

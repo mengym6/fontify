@@ -84,7 +84,7 @@ class SpecialistPipeline(PairPipeline):
         return result
 
     @torch.no_grad()
-    def predict_with_features(self, s, warped=None, *, include_local_missing=False):
+    def predict_with_features(self, s, warped=None, *, include_local_missing=False, include_registration=False):
         """Return the finalized v2.2 output, query priors and detached whole-glyph features."""
         indices = s["bf_indices"]
         field = self.registration_grid(s) if s["refs"] else None
@@ -136,6 +136,8 @@ class SpecialistPipeline(PairPipeline):
         # Only amend rejected by_ref entries. The v2 extra and v2.1 gap decisions
         # have already consumed the original states and cannot be changed here.
         review_missing_stages(s, warped, masks, result["by_ref"], result["extras"])
+        if include_registration and field is not None:
+            result["gt_to_gen_xy"] = ((field[0][0] + 1) * ((SIZE - 1) / 2)).cpu().numpy()
         return result, warped, (features["out_64_32"].detach(), category.detach())
 
     @torch.no_grad()
