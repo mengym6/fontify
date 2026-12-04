@@ -1,0 +1,211 @@
+[
+  {
+    "author": "Dongqc",
+    "sha256": "3957073a039d81ac1fb2a9b30fb27ca2847f2122f4f8a34cba2fc162143c4094",
+    "ids": [
+      "Dongqc-096",
+      "Dongqc-097"
+    ],
+    "character": "能",
+    "action": "exclude"
+  },
+  {
+    "author": "Liugq",
+    "sha256": "8861d0ccc0b492e0ea5360438137a42b9555ffaefc13a14536a6e8307bd1b294",
+    "ids": [
+      "Liugq-094"
+    ],
+    "character": "散",
+    "action": "exclude"
+  },
+  {
+    "author": "Longmen",
+    "sha256": "dbee78f3312b3487ebfc47245b41bbc2817aae562c2cb26fb4087137958b9b16",
+    "ids": [
+      "Longmen-007"
+    ],
+    "character": "乖",
+    "action": "exclude"
+  },
+  {
+    "author": "Longmen",
+    "sha256": "0627a041414c20688e8da703dd871a41c78377629b59e820b9303d9ef07d765a",
+    "ids": [
+      "Longmen-008"
+    ],
+    "character": "乗",
+    "action": "exclude"
+  },
+  {
+    "author": "Longmen",
+    "sha256": "07f5fe5ef4cecffcc72e5bb8f43c0651cd26ac510102bd8452dc706ff45ac19b",
+    "ids": [
+      "Longmen-012"
+    ],
+    "character": "亮",
+    "action": "exclude"
+  },
+  {
+    "author": "Longmen",
+    "sha256": "e9dcc009bcc1b733f0b3d786ba4cfa08e7bb485ad84c609ffca53609f6a3ab8b",
+    "ids": [
+      "Longmen-074"
+    ],
+    "character": "穆",
+    "action": "exclude"
+  },
+  {
+    "author": "Longmen",
+    "sha256": "17ec0da5da962bfe84684b870b69d10479ebb58122b56fb28246935de77bf290",
+    "ids": [
+      "Longmen-082"
+    ],
+    "character": "葩",
+    "action": "exclude"
+  },
+  {
+    "author": "Longmen",
+    "sha256": "66152d66fc3c0a04f0caafe675970d9098977a4a28dac125d94251be169cd1dc",
+    "ids": [
+      "Longmen-091"
+    ],
+    "character": "遲",
+    "action": "exclude"
+  },
+  {
+    "author": "Ouyx",
+    "sha256": "c80996dd981f08c4d496baea231f696d232fb54c278fc59f1cf1a9d64348efb2",
+    "ids": [
+      "Ouyx-028"
+    ],
+    "character": "崗",
+    "action": "exclude"
+  },
+  {
+    "author": "Ouyx",
+    "sha256": "cf7cf5ec846e29e4bbc6d494c1ce64ed693ef97c4488c106e13f46b7c70d178f",
+    "ids": [
+      "Ouyx-033"
+    ],
+    "character": "往",
+    "action": "exclude"
+  },
+  {
+    "author": "Ouyx",
+    "sha256": "26434c9fee8b876b37db642963e3df772864d2bf743c4b737078376d4a56decd",
+    "ids": [
+      "Ouyx-042"
+    ],
+    "character": "昃",
+    "action": "exclude"
+  },
+  {
+    "author": "Ouyx",
+    "sha256": "217ba1374a7d91dfb43e8f28b89095c6c7f0435846db0c92ac587f936d0ae67d",
+    "ids": [
+      "Ouyx-087"
+    ],
+    "character": "號",
+    "action": "exclude"
+  },
+  {
+    "author": "Sushi",
+    "sha256": "225b79fe790aff7360bec096a623b950e51d4d3c8e6ca5200b82c96689f18b94",
+    "ids": [
+      "Sushi-057"
+    ],
+    "character": "苦",
+    "action": "keep"
+  },
+  {
+    "author": "Sushi",
+    "sha256": "5163f1d204bd4b0405f813e53e02adde2325ceb67053af19c84d291bb8ffec0b",
+    "ids": [
+      "Sushi-065"
+    ],
+    "character": "闇",
+    "action": "keep"
+  },
+  {
+    "author": "Yanzq",
+    "sha256": "894ecefaa2b46914b06fe0ce467c778e33f31dcadae0c42b275a3f87b25a29cb",
+    "ids": [
+      "Yanzq-310"
+    ],
+    "character": "髫",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhangqb",
+    "sha256": "04580fb778a1e474aafe2b6907708f879a61e9568c48a98dd679157f557c6033",
+    "ids": [
+      "Zhangqb-062"
+    ],
+    "character": "昆",
+    "action": "keep"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "d459031d74afe3e00e16e0f553310c3e7b66cca0071e1b238845add3a9892272",
+    "ids": [
+      "Zhaomf-015"
+    ],
+    "character": "仕",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "71583b03b6708d0f379e6164fc1fd3fb4dadc082b944d50ebf0e7a71bca639f7",
+    "ids": [
+      "Zhaomf-074"
+    ],
+    "character": "從",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "9f9833010f82c294a481fe827c28a7d9337a9fc0043fc2f14bc107e951401fdf",
+    "ids": [
+      "Zhaomf-075"
+    ],
+    "character": "微",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "49838cd12638d98dac75f5d56f5a9e171a3d352b6f0706fff5e4554a704b85d7",
+    "ids": [
+      "Zhaomf-083"
+    ],
+    "character": "情",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "d2dd948211143b51ce5af3ba526946f9d8e09f65d9f5935c3bde9dddba472e60",
+    "ids": [
+      "Zhaomf-097",
+      "Zhaomf-099"
+    ],
+    "character": "是",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "2a71d47a377f5f3e331273f44d4a9970dd8c7f5023981329206a09265348c94f",
+    "ids": [
+      "Zhaomf-149"
+    ],
+    "character": "珠",
+    "action": "exclude"
+  },
+  {
+    "author": "Zhaomf",
+    "sha256": "9132ab67b238a582875e7c3df01ec2e732ebd790e8b4e6ba822b6dc10f77b11f",
+    "ids": [
+      "Zhaomf-165"
+    ],
+    "character": "脣",
+    "action": "exclude"
+  }
+]
