@@ -1,7 +1,10 @@
 Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
 ============================================
 
-实验 B 的版本号为 ``fontify-stroke-v2``。此分支基于接入 StrokeExtraction 的 RGB 提交
+当前版本为 ``fontify-stroke-v5``。F2 整字 RGB 重建按每个 batch 的有效面积加权，
+BF 局部重建仍按字归一化。训练入口默认将本版结果写入 ``models/fontify-stroke-v5``。
+
+实验 B 最初以 ``fontify-stroke-v2`` 发布，基于接入 StrokeExtraction 的 RGB 提交
 ``b2478074399a5e4687d0e8a2b0b9739b1e7db82a``。保留原 ViT、RGB Decoder、
 结体 Head、残差 Fusion 和双前向。单独生成时无需区域提取器。
 
@@ -14,12 +17,14 @@ Run B 实验 B · 连续 RGB 整字重建与笔法局部监督
   两张画布均从原有 ImageNet 归一化尺度缩放到 224×224。
 * Forward 2 遮住完整下半字，每个样本都计算有效下半字的 RGB Smooth L1、
   下半字 Edge，以及一次完整画布 VGG。局部增强仅使用 Smooth L1。
-  所有像素重建项保持 ``beta=0.01``，先对 RGB 通道取均值。
+  所有像素重建项使用 ``beta=0.01``。
 * BF 增强按真实 ``has_bf`` 门控。完整 GT 阶段多边形（含白底和灰度过渡）、
   对应 GEN 掩模、额外墨迹及反向检测的缺失片段在同一 448×448 画布取并集。
   与有效像素相交后重叠只算一次。匹配仍使用原来的 GT 墨迹锚点。
   有标注但无匹配时仍监督完整 GT 区域，区域为空或无 BF 时局部项为零。
-* 两个像素项各自逐字按面积归一化，再对整个 batch（含局部零项）取平均。
+* F2 整字项在每张卡的当前 batch 中汇总有效 RGB 通道的误差，
+  再除以有效通道权重之和加 0.01，与原版 Fontify 的像素归一化一致。
+  BF 局部项先对 RGB 取均值，再在各字的 BF 区域内取均值，最后对 batch 取均值（含局部零项）。
   ``R_global + 1.0 × R_BF`` 只加一次。原动态 Edge 权重和风格权重 14.73 保持。
   外层总损失沿用 ``L_pen + lambda_full × L_full + w_j × J + w_h × H``。
 * 有 JT 时，J 继续在各自独立的 GEN、GT 对应部件上提取可导墨迹，

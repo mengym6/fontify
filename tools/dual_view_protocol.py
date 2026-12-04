@@ -751,7 +751,7 @@ def region_protocol(args):
 
     directory = Path(weights)
     return {
-        "definition": "runb-rgb-b-global-local-v1",
+        "definition": "runb-rgb-b-global-local-v2",
         "bf_weight": BF_WEIGHT,
         "teacher_sha256": hash_files(directory / name for name in (
             "sdnet_model.pth", "model.pth", "model_extract.pth",
