@@ -751,7 +751,7 @@ def region_protocol(args):
 
     directory = Path(weights)
     return {
-        "definition": "runb-rgb-b-global-local-v1",
+        "definition": "runb-rgb-b-global-local-v2",
         "bf_weight": BF_WEIGHT,
         "teacher_sha256": hash_files(weight_files(directory)),
         "pixel_masking": bool(getattr(args, "dual_pixel_mask", False)),

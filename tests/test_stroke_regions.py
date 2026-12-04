@@ -63,36 +63,46 @@ def test_local_pixel_edge_and_unmasked_full_canvas_style_domains():
     assert pixel_domain(mask.flatten(1), pred, 16).equal(mask)
 
 
-def test_b_independent_means_match_spatial_formula_without_diluting_global():
+def test_f2_global_matches_fontify_area_weighting_and_bf_stays_per_glyph():
     torch.manual_seed(17)
     target = torch.rand(3, 3, 32, 16)
     pred = (target + torch.randn_like(target)).requires_grad_()
     valid = torch.ones_like(target)
     valid[0, :, 18:20, :] = 0
+    valid[0, 0, 17, 4] = 0
+    valid[2] = 0
     bf = torch.zeros(3, 1, 16, 16, dtype=torch.bool)
     bf[:2, :, 1:7, 3:9] = True
     flags = torch.tensor([True, False, True])  # labelled, JT only, empty BF
     model = loss_model()
-    counts = []
+    valid_rgb = valid[:, :, 16:].bool()
+    union = bf & flags[:, None, None, None] & valid_rgb.all(1, keepdim=True)
+    pg, gt = pred[:, :, 16:], target[:, :, 16:]
+    expected_pixel = F.smooth_l1_loss(
+        pg[valid_rgb], gt[valid_rgb], reduction="sum", beta=.01
+    ) / (valid_rgb.sum() + 1e-2)
+    spatial_error = F.smooth_l1_loss(pg, gt, reduction="none", beta=.01).mean(1, True)
+    expected_bf = ((spatial_error * union).sum((1, 2, 3))
+                   / (union.sum((1, 2, 3)) + EPS)).mean()
     for coeff in (0.0, 1.0, 2.0):
         terms = full_glyph_loss(model, pred, target, valid, bf, flags, 12, coeff)
-        whole = valid[:, :1, 16:].bool()
-        union = bf & flags[:, None, None, None] & whole
-        n, m = (a.sum((2, 3), keepdim=True) for a in (whole, union))
-        error = F.smooth_l1_loss(pred[:, :, 16:], target[:, :, 16:],
-                                 reduction="none", beta=.01).mean(1, True)
-        weight = whole + coeff * ((n + EPS) / (m + EPS)) * union
-        expected = ((error * weight).sum((1, 2, 3)) / (n.flatten() + EPS)).mean()
-        torch.testing.assert_close(terms.pixel + coeff * terms.bf_local, expected)
-        counts.append(terms.pixel.item())
+        torch.testing.assert_close(terms.pixel, expected_pixel)
+        torch.testing.assert_close(terms.bf_local, expected_bf)
+        torch.testing.assert_close(
+            terms.total, expected_pixel + model.style_weight * terms.style
+            + .2 * terms.edge + coeff * expected_bf
+        )
         assert torch.isfinite(terms.total)
-    assert len(set(counts)) == 1
     grad, = torch.autograd.grad(terms.bf_local, pred, retain_graph=True)
     assert grad[0].abs().sum() > 0 and grad[1:].count_nonzero() == 0
     assert grad[:, :, :16].count_nonzero() == 0
     assert grad[:, :, 16:].masked_select(~union).count_nonzero() == 0
     global_grad, = torch.autograd.grad(terms.pixel, pred, retain_graph=True)
-    assert global_grad[:, :, :16].count_nonzero() == 0 and global_grad[1:].abs().sum() > 0
+    reference_grad, = torch.autograd.grad(expected_pixel, pred)
+    torch.testing.assert_close(global_grad, reference_grad)
+    empty = full_glyph_loss(model, pred, target, torch.zeros_like(valid), bf, flags, 12)
+    assert empty.pixel.item() == 0
+    assert torch.autograd.grad(empty.pixel, pred)[0].count_nonzero() == 0
     delta = pred.detach().clone()
     delta[:, :, :16] += .8
     changed = full_glyph_loss(model, delta, target, valid, bf, flags, 12)
@@ -241,7 +251,7 @@ def test_calibration_identity_includes_teacher_and_mask_mode(tmp_path):
         (tmp_path / name).write_bytes(bytes([i]))
     args = SimpleNamespace(stroke_region_weights=tmp_path, dual_pixel_mask=False)
     patch = region_protocol(args)
-    assert patch["definition"] == "runb-rgb-b-global-local-v1" and patch["bf_weight"] == 1
+    assert patch["definition"] == "runb-rgb-b-global-local-v2" and patch["bf_weight"] == 1
     args.dual_pixel_mask = True
     assert patch != region_protocol(args)
     args.dual_pixel_mask = False

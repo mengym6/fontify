@@ -7,9 +7,9 @@ export DATA_PATH="${DATA_PATH:-fontdata_runb_reviewed}"
 export TRAIN_MANIFEST="${TRAIN_MANIFEST:-$DATA_PATH/train_json_dual_complete/train_dual.json}"
 export TARGET_CACHE="${TARGET_CACHE:-$DATA_PATH/dual_targets_complete}"
 export DUAL_ROOT="${DUAL_ROOT:-models/dual_view_reviewed}"
-export OUTPUT_DIR="${OUTPUT_DIR:-models/fontify-stroke-v4-reviewed}"
+export OUTPUT_DIR="${OUTPUT_DIR:-models/fontify-stroke-v5}"
 if [[ ! -f "$STROKE_REGION_WEIGHTS/stage_relocalizer_v3.pth" ]]; then
-    echo "v4 requires the selected v3 epoch-30 teacher bundle" >&2
+    echo "v5 requires the selected v3 epoch-30 teacher bundle" >&2
     exit 2
 fi
 export NPROC="${NPROC:-2}"
