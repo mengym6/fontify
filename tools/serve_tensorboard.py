@@ -86,11 +86,32 @@ def switch_when_live(directory, view):
     os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
+def comparison_runs(primary, entries, stroke_entries):
+    """Named original event directories and optional matching RGB experiment roots."""
+    runs, roots = {}, {}
+    for name, path in entries:
+        if not name or name in (".", "..", primary) or Path(name).name != name or name in runs:
+            raise ValueError(f"Invalid or repeated comparison run: {name}")
+        directory = Path(path).resolve()
+        if not has_events(directory):
+            raise ValueError(f"No TensorBoard events for {name}: {directory}")
+        runs[name] = directory
+    for name, path in stroke_entries:
+        if name not in runs or name in roots:
+            raise ValueError(f"Unknown or repeated RGB comparison run: {name}")
+        roots[name] = (Path(path).resolve(), runs[name])
+    return runs, roots
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', type=Path, required=True,
                         help='SummaryWriter directory of the current experiment')
     parser.add_argument('--run-name', default='RunB_StrokeExtraction')
+    parser.add_argument('--compare-run', action='append', nargs=2, default=[],
+                        metavar=('NAME', 'LOG_DIR'), help='Additional selectable run; repeat as needed')
+    parser.add_argument('--compare-stroke', action='append', nargs=2, default=[],
+                        metavar=('NAME', 'ROOT'), help='Per-run RGB preview root for a comparison run')
     parser.add_argument('--preview-dir', type=Path,
                         help='Optional archived run shown until the first live event')
     parser.add_argument('--stroke-preview-root', type=Path, help='RGB experiment root for the four-section validation card')
@@ -107,10 +128,15 @@ def main():
         if not has_events(preview):
             parser.error(f'Preview contains no event file: {preview}')
         name, directory = preview.name, preview
+    try:
+        comparisons, rgb_comparisons = comparison_runs(name, args.compare_run, args.compare_stroke)
+    except ValueError as err:
+        parser.error(str(err))
     print(f'TensorBoard run {name}  {directory}', flush=True)
     view = tempfile.TemporaryDirectory(prefix='fontify-tb-view-')
     try:
-        (Path(view.name) / name).symlink_to(directory, target_is_directory=True)
+        for run_name, log_dir in {name: directory, **comparisons}.items():
+            (Path(view.name) / run_name).symlink_to(log_dir, target_is_directory=True)
         if showing_preview:
             threading.Thread(target=switch_when_live, args=(live_directory, view),
                              daemon=True).start()
@@ -120,11 +146,12 @@ def main():
                 parser.error('--stroke-preview-root requires --preview-font')
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from tools.stroke_tb_preview import server_for
-            server_class = server_for(args.stroke_preview_root, directory, args.preview_font, name)
+            server_class = server_for(args.stroke_preview_root, directory, args.preview_font, name, rgb_comparisons)
         app = program.TensorBoard(assets_zip_provider=dashboard_assets(bool(args.stroke_preview_root)), server_class=server_class)
         app.configure(argv=[
             'tensorboard', '--logdir', view.name, '--load_fast=false',
             '--samples_per_plugin', 'images=60,scalars=100000', '--reload_interval', '5',
+            '--max_reload_threads', str(min(4, 1 + len(comparisons))),
             '--host', '127.0.0.1', '--port', str(args.port),
         ])
         return app.main()

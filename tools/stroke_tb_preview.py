@@ -249,14 +249,23 @@ class Renderer:
             return img
 
 
-def server_for(root, directory, font, run):
+def server_for(root, directory, font, run, comparisons=None):
     from tensorboard import program
-    renderer=Renderer(root,directory,font)
+    renderers = {name: Renderer(r, d, font)
+                 for name, (r, d) in {run: (root, directory), **(comparisons or {})}.items()}
+    # TensorBoard uses threads. Bound CPU replay to one request at a time.
+    lock = threading.Lock()
+    for renderer in renderers.values():
+        renderer.lock = lock
     class Server(program.WerkzeugServer):
         def __init__(self,app,flags):
             def wrapped(env,start):
-                where=card_address(env,run)
-                if where is None:return app(env,start)
+                for name, renderer in renderers.items():
+                    where = card_address(env, name)
+                    if where is not None:
+                        break
+                else:
+                    return app(env,start)
                 captured=[]
                 def capture(status,headers,exc_info=None):
                     captured.extend((status,headers))
