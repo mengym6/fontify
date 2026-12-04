@@ -63,8 +63,8 @@ def registration_drift(model, data, challenge, test):
                      if ref["id"] == segment["gt_region_id"])
             anchor = edited["anchors"][k].astype(bool)
             affected_shifts.append(shifts[anchor])
-            removed = model.tensor(target_ink(edited, segment))[None, None]
-            remaining = model.tensor(edited["gen"] > 0.5)[None, None]
+            removed = torch.as_tensor(target_ink(edited, segment), device=before.device, dtype=before.dtype)[None, None]
+            remaining = torch.as_tensor(edited["gen"] > 0.5, device=after.device, dtype=after.dtype)[None, None]
             sampled_removed = F.grid_sample(removed, before, mode="nearest", align_corners=True)
             sampled_remaining = F.grid_sample(remaining, after, mode="nearest", align_corners=True)
             eligible = anchor & sampled_removed[0, 0].bool().cpu().numpy()
