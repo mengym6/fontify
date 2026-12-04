@@ -71,18 +71,19 @@ def region_pen_loss(model, pred, target, support, valid, epoch):
 
 
 def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_WEIGHT):
-    """Experiment B. Average RGB channels, normalize each domain, then average glyphs."""
+    """Weight the F2 global RGB error by valid area and average BF errors per glyph."""
     with torch.autocast(device_type=pred.device.type, enabled=False):
         pred, target = pred.float(), target.float()
         lower = pred.shape[2] // 2
         pg, gt = pred[:, :, lower:], target[:, :, lower:]
-        full = valid[:, :, lower:].bool().all(1, keepdim=True)
+        valid_rgb = valid[:, :, lower:].expand_as(pg).to(pg.dtype)
+        full = valid_rgb.bool().all(1, keepdim=True)
         if bf.shape != full.shape or has_bf.shape != (pred.shape[0],):
             raise ValueError("BF support or label shape differs from the lower glyph batch")
         union = full & bf.bool() & has_bf.to(pred.device).bool()[:, None, None, None]
-        error = pixel_error("smoothl1", pg, gt).mean(1, keepdim=True)
-        pixel = masked_mean(error, full).mean()
-        local = masked_mean(error, union).mean()
+        rgb_error = pixel_error("smoothl1", pg, gt)
+        pixel = (rgb_error * valid_rgb).sum() / (valid_rgb.sum() + 1e-2)
+        local = masked_mean(rgb_error.mean(1, keepdim=True), union).mean()
         edge = masked_mean((model.improved_edge_detection(torch.where(full, pg, gt))
                             - model.improved_edge_detection(gt)).abs(), full).mean()
         return _terms(model, pred, target, pixel, edge, local, epoch, bf_weight)
