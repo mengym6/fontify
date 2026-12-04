@@ -447,15 +447,6 @@
     "source_dataset": "chinese"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/往.png",
-    "target_path": "font/train/new/OuyxBF/images_text_denoised/往.png",
-    "type": "font_OuyxBF",
-    "font_folder": "OuyxBF",
-    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/往.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/source/枝.png",
     "target_path": "font/test_unknown_content/chinese/Zao Zi Gong Fang (Makefont) Brahma Song (Ming) Typeface Chinese Font-Simplified Chinese Fonts/枝.png",
     "type": "font_Zao Zi Gong Fang (Makefont) Brahma Song (Ming) Typeface Chinese Font-Simplified Chinese Fonts",

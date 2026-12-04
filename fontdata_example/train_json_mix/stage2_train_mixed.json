@@ -378,15 +378,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/崗.png",
-    "target_path": "font/train/new/OuyxJT/images_text_denoised/崗.png",
-    "type": "font_OuyxJT",
-    "font_folder": "OuyxJT",
-    "annotation_path": "font/train/new/OuyxJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxJT/semantic_masks/崗.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/SourceHanSansSC-Regular/罪.png",
     "target_path": "font/train/new/OuyxJT/images_text_denoised/罪.png",
     "type": "font_OuyxJT",
@@ -502,15 +493,6 @@
     "target_path": "font/train/chinese/Qi Shan Zhong Handwriting Chinese Font-Simplified Chinese/已.png",
     "type": "font_Qi Shan Zhong Handwriting Chinese Font-Simplified Chinese",
     "source_dataset": "chinese"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/秣.png",
-    "target_path": "font/train/new/ZhaomfJT/images_text_denoised/秣.png",
-    "type": "font_ZhaomfJT",
-    "font_folder": "ZhaomfJT",
-    "annotation_path": "font/train/new/ZhaomfJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/ZhaomfJT/semantic_masks/秣.npy",
-    "source_dataset": "calliphase"
   },
   {
     "image_path": "ttf/source/拥.png",
@@ -1398,15 +1380,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/從.png",
-    "target_path": "font/train/new/ZhaomfBF/images_text_denoised/從.png",
-    "type": "font_ZhaomfBF",
-    "font_folder": "ZhaomfBF",
-    "annotation_path": "font/train/new/ZhaomfBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/ZhaomfBF/semantic_masks/從.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/source/值.png",
     "target_path": "font/train/chinese/Marker pen to write Font-Simplified Chinese+/值.png",
     "type": "font_Marker pen to write Font-Simplified Chinese+",
@@ -1944,15 +1917,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/散.png",
-    "target_path": "font/train/new/LiugqBF/images_text_denoised/散.png",
-    "type": "font_LiugqBF",
-    "font_folder": "LiugqBF",
-    "annotation_path": "font/train/new/LiugqBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/LiugqBF/semantic_masks/散.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/SourceHanSansSC-Regular/尉.png",
     "target_path": "font/train/new/LongmenJT/images_text_denoised/尉.png",
     "type": "font_LongmenJT",
@@ -2208,15 +2172,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/泛.png",
-    "target_path": "font/train/new/ZhaomfJT/images_text_denoised/泛1.png",
-    "type": "font_ZhaomfJT",
-    "font_folder": "ZhaomfJT",
-    "annotation_path": "font/train/new/ZhaomfJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/ZhaomfJT/semantic_masks/泛1.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/SourceHanSansSC-Regular/岡.png",
     "target_path": "font/train/new/ZhaomfBF/images_text_denoised/岡.png",
     "type": "font_ZhaomfBF",
@@ -2280,15 +2235,6 @@
     "font_folder": "DongqcBF",
     "annotation_path": "font/train/new/DongqcBF/annotations/instances_default.json",
     "semantic_mask_path": "font/train/new/DongqcBF/semantic_masks/在.npy",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/髫.png",
-    "target_path": "font/train/new/YanzqJT/images_text_denoised/髫.png",
-    "type": "font_YanzqJT",
-    "font_folder": "YanzqJT",
-    "annotation_path": "font/train/new/YanzqJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/YanzqJT/semantic_masks/髫.npy",
     "source_dataset": "calliphase"
   },
   {
@@ -5007,15 +4953,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/號.png",
-    "target_path": "font/train/new/OuyxJT/images_text_denoised/號.png",
-    "type": "font_OuyxJT",
-    "font_folder": "OuyxJT",
-    "annotation_path": "font/train/new/OuyxJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxJT/semantic_masks/號.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/SourceHanSansSC-Regular/院.png",
     "target_path": "font/train/new/LiugqJT/images_text_denoised/院.png",
     "type": "font_LiugqJT",
@@ -5092,15 +5029,6 @@
     "target_path": "font/train/chinese/Font Housekeeper Phat Girlz Chinese Font-Simplified Chinese Fonts+/师.png",
     "type": "font_Font Housekeeper Phat Girlz Chinese Font-Simplified Chinese Fonts+",
     "source_dataset": "chinese"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/岡.png",
-    "target_path": "font/train/new/OuyxBF/images_text_denoised/岡.png",
-    "type": "font_OuyxBF",
-    "font_folder": "OuyxBF",
-    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/岡.npy",
-    "source_dataset": "calliphase"
   },
   {
     "image_path": "ttf/source/衣.png",
@@ -6258,15 +6186,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/號.png",
-    "target_path": "font/train/new/OuyxBF/images_text_denoised/號.png",
-    "type": "font_OuyxBF",
-    "font_folder": "OuyxBF",
-    "annotation_path": "font/train/new/OuyxBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxBF/semantic_masks/號.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/source/少.png",
     "target_path": "font/train/chinese/Unique Ink Brush (Writing Brush) Chinese Font – Simplified Chinese Fonts/少.png",
     "type": "font_Unique Ink Brush (Writing Brush) Chinese Font – Simplified Chinese Fonts",
@@ -6334,24 +6253,6 @@
     "target_path": "font/train/chinese/Hua Kang Budingti W12 Font/热.png",
     "type": "font_Hua Kang Budingti W12 Font",
     "source_dataset": "chinese"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/是.png",
-    "target_path": "font/train/new/ZhaomfBF/images_text_denoised/是.png",
-    "type": "font_ZhaomfBF",
-    "font_folder": "ZhaomfBF",
-    "annotation_path": "font/train/new/ZhaomfBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/ZhaomfBF/semantic_masks/是.npy",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/往.png",
-    "target_path": "font/train/new/OuyxJT/images_text_denoised/往.png",
-    "type": "font_OuyxJT",
-    "font_folder": "OuyxJT",
-    "annotation_path": "font/train/new/OuyxJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxJT/semantic_masks/往.npy",
-    "source_dataset": "calliphase"
   },
   {
     "image_path": "ttf/source/永.png",
@@ -7039,15 +6940,6 @@
     "target_path": "font/train/chinese/Classic Shu tong Font/师.png",
     "type": "font_Classic Shu tong Font",
     "source_dataset": "chinese"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/昃.png",
-    "target_path": "font/train/new/OuyxJT/images_text_denoised/昃.png",
-    "type": "font_OuyxJT",
-    "font_folder": "OuyxJT",
-    "annotation_path": "font/train/new/OuyxJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/OuyxJT/semantic_masks/昃.npy",
-    "source_dataset": "calliphase"
   },
   {
     "image_path": "ttf/source/父.png",
@@ -8196,15 +8088,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/情.png",
-    "target_path": "font/train/new/ZhaomfJT/images_text_denoised/情.png",
-    "type": "font_ZhaomfJT",
-    "font_folder": "ZhaomfJT",
-    "annotation_path": "font/train/new/ZhaomfJT/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/ZhaomfJT/semantic_masks/情.npy",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/source/没.png",
     "target_path": "font/train/chinese/Bo Le Handwriting Pen(BoLePianXianti) Chinese Font-Simplified Chinese Fonts/没.png",
     "type": "font_Bo Le Handwriting Pen(BoLePianXianti) Chinese Font-Simplified Chinese Fonts",
@@ -9346,15 +9229,6 @@
     "target_path": "font/train/chinese/Fashionable dress Distorted Font¿CSimplified Chinese/负.png",
     "type": "font_Fashionable dress Distorted Font¿CSimplified Chinese",
     "source_dataset": "chinese"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/乗.png",
-    "target_path": "font/train/new/LongmenBF/images_text_denoised/乗.png",
-    "type": "font_LongmenBF",
-    "font_folder": "LongmenBF",
-    "annotation_path": "font/train/new/LongmenBF/annotations/instances_default.json",
-    "semantic_mask_path": "font/train/new/LongmenBF/semantic_masks/乗.npy",
-    "source_dataset": "calliphase"
   },
   {
     "image_path": "ttf/SourceHanSansSC-Regular/若.png",

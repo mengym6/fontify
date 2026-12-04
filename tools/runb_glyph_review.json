@@ -207,5 +207,14 @@
     ],
     "character": "脣",
     "action": "exclude"
+  },
+  {
+    "author": "Dongqc",
+    "sha256": "c61bbd07f873cb91d29ea81b2dbc0ace89399d0e662f0cd17308057c65acd9d4",
+    "ids": [
+      "Dongqc-067"
+    ],
+    "character": "未",
+    "action": "exclude"
   }
 ]

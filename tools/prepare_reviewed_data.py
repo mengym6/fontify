@@ -56,8 +56,8 @@ def prepare(src, val_dir, dst, policy):
     queries = [r for rows in val.values() for r in rows]
     if not fixed_out or Counter(r["target_path"] for r in queries) != Counter(fixed_out.keys()):
         raise ValueError("Fixed validation pairs and queries do not agree")
-    if decisions.keys() - observed:
-        raise ValueError("Reviewed scans missing from source split")
+    if {k for k, v in decisions.items() if v == "keep"} - observed:
+        raise ValueError("A scan explicitly marked for retention is missing from the source split")
     dst.mkdir(parents=True, exist_ok=False)
     write(dst / tr, train_out)
     write(dst / fp, fixed_out)

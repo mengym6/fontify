@@ -9,17 +9,15 @@
     "seed": 42,
     "output": "fontdata_example/stage3_json"
   },
-  "train_records": 1594,
-  "val_seen_records": 286,
-  "val_fraction": 0.15212765957446808,
+  "train_records": 1565,
+  "val_seen_records": 278,
+  "val_fraction": 0.15084102007596312,
   "val_characters": [
     "一",
     "且",
     "乃",
-    "乖",
     "五",
     "亦",
-    "亮",
     "今",
     "仲",
     "伏",
@@ -124,14 +122,12 @@
     "绢",
     "罪",
     "聖",
-    "能",
     "芥",
     "花",
     "芳",
     "苦",
     "茂",
     "菓",
-    "葩",
     "蒼",
     "蟻",
     "袂",
@@ -193,24 +189,24 @@
     },
     "Dongqc": {
       "train": {
-        "records": 151,
-        "characters": 90,
-        "BF": 83,
+        "records": 150,
+        "characters": 89,
+        "BF": 82,
         "JT": 68
       },
       "val_seen": {
-        "records": 28,
-        "characters": 15,
-        "BF": 14,
-        "JT": 14
+        "records": 26,
+        "characters": 14,
+        "BF": 13,
+        "JT": 13
       }
     },
     "Liugq": {
       "train": {
-        "records": 210,
+        "records": 208,
         "characters": 117,
-        "BF": 111,
-        "JT": 99
+        "BF": 110,
+        "JT": 98
       },
       "val_seen": {
         "records": 35,
@@ -221,24 +217,24 @@
     },
     "Longmen": {
       "train": {
-        "records": 131,
-        "characters": 80,
-        "BF": 80,
-        "JT": 51
+        "records": 126,
+        "characters": 77,
+        "BF": 77,
+        "JT": 49
       },
       "val_seen": {
-        "records": 24,
-        "characters": 14,
-        "BF": 14,
-        "JT": 10
+        "records": 19,
+        "characters": 11,
+        "BF": 11,
+        "JT": 8
       }
     },
     "Ouyx": {
       "train": {
-        "records": 152,
-        "characters": 88,
-        "BF": 86,
-        "JT": 66
+        "records": 144,
+        "characters": 83,
+        "BF": 82,
+        "JT": 62
       },
       "val_seen": {
         "records": 25,
@@ -263,10 +259,10 @@
     },
     "Yanzq": {
       "train": {
-        "records": 334,
-        "characters": 217,
+        "records": 333,
+        "characters": 216,
         "BF": 102,
-        "JT": 232
+        "JT": 231
       },
       "val_seen": {
         "records": 64,
@@ -291,16 +287,16 @@
     },
     "Zhaomf": {
       "train": {
-        "records": 257,
-        "characters": 131,
-        "BF": 157,
-        "JT": 100
+        "records": 245,
+        "characters": 124,
+        "BF": 150,
+        "JT": 95
       },
       "val_seen": {
-        "records": 46,
+        "records": 45,
         "characters": 23,
         "BF": 26,
-        "JT": 20
+        "JT": 19
       }
     }
   },

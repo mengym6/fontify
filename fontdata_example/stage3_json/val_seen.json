@@ -405,24 +405,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/能.png",
-    "target_path": "font/train/new/DongqcBF/images_text_denoised/能.png",
-    "type": "BF",
-    "style_id": "Dongqc",
-    "character": "能",
-    "glyph_id": "Dongqc-能",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/能.png",
-    "target_path": "font/train/new/DongqcJT/images_text_denoised/能.png",
-    "type": "JT",
-    "style_id": "Dongqc",
-    "character": "能",
-    "glyph_id": "Dongqc-能",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/SourceHanSansSC-Regular/蒼.png",
     "target_path": "font/train/new/DongqcJT/images_text_denoised/蒼.png",
     "type": "JT",
@@ -792,15 +774,6 @@
     "source_dataset": "calliphase"
   },
   {
-    "image_path": "ttf/SourceHanSansSC-Regular/乖.png",
-    "target_path": "font/train/new/LongmenBF/images_text_denoised/乖.png",
-    "type": "BF",
-    "style_id": "Longmen",
-    "character": "乖",
-    "glyph_id": "Longmen-乖",
-    "source_dataset": "calliphase"
-  },
-  {
     "image_path": "ttf/SourceHanSansSC-Regular/亦.png",
     "target_path": "font/train/new/LongmenBF/images_text_denoised/亦.png",
     "type": "BF",
@@ -816,24 +789,6 @@
     "style_id": "Longmen",
     "character": "亦",
     "glyph_id": "Longmen-亦",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/亮.png",
-    "target_path": "font/train/new/LongmenBF/images_text_denoised/亮.png",
-    "type": "BF",
-    "style_id": "Longmen",
-    "character": "亮",
-    "glyph_id": "Longmen-亮",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/亮.png",
-    "target_path": "font/train/new/LongmenJT/images_text_denoised/亮.png",
-    "type": "JT",
-    "style_id": "Longmen",
-    "character": "亮",
-    "glyph_id": "Longmen-亮",
     "source_dataset": "calliphase"
   },
   {
@@ -978,24 +933,6 @@
     "style_id": "Longmen",
     "character": "茂",
     "glyph_id": "Longmen-茂",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/葩.png",
-    "target_path": "font/train/new/LongmenBF/images_text_denoised/葩.png",
-    "type": "BF",
-    "style_id": "Longmen",
-    "character": "葩",
-    "glyph_id": "Longmen-葩",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/葩.png",
-    "target_path": "font/train/new/LongmenJT/images_text_denoised/葩.png",
-    "type": "JT",
-    "style_id": "Longmen",
-    "character": "葩",
-    "glyph_id": "Longmen-葩",
     "source_dataset": "calliphase"
   },
   {
@@ -2364,15 +2301,6 @@
     "style_id": "Zhaomf",
     "character": "泛",
     "glyph_id": "Zhaomf-泛",
-    "source_dataset": "calliphase"
-  },
-  {
-    "image_path": "ttf/SourceHanSansSC-Regular/泛.png",
-    "target_path": "font/train/new/ZhaomfJT/images_text_denoised/泛1.png",
-    "type": "JT",
-    "style_id": "Zhaomf",
-    "character": "泛",
-    "glyph_id": "Zhaomf-泛1",
     "source_dataset": "calliphase"
   },
   {
