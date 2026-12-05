@@ -1,0 +1,98 @@
+"""Offline fixed-pair Run B quality metrics and historical S for a v7 checkpoint."""
+# ruff: noqa: E402 -- support the existing python tools/script.py convention.
+
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import torch
+from torch.utils.data import DataLoader
+
+from data.dual_dataset import DualDataset
+from stroke_extraction import weight_files, V3_TEACHER_SHA256
+from tools.dual_view_protocol import cache_hash, hash_files, sha256_file
+from tools.evaluate_stroke_rgb_b import validate_reference
+from train_runb_v7 import generator, VERSION, VAL_SHA, CACHE_SHA
+from util.checkpoint import read_rgb_checkpoint
+from util.dual_training import evaluate_dual, historical_score
+from util.masking_generator import MaskingGenerator
+from util.runb_data import validation_files, fixed_counts
+
+
+@torch.no_grad()
+def evaluate(args):
+    root = args.data_path
+    files, fixed = validation_files(root), root / "val_pairs_fixed_clean.json"
+    if fixed_counts(fixed) != (133, 96) or hash_files(files) != VAL_SHA:
+        raise ValueError("v7 evaluation requires the reviewed 229 pairs")
+    if cache_hash(root / "dual_targets_complete") != CACHE_SHA:
+        raise ValueError("wrong reviewed target cache")
+    base = validate_reference(files, fixed, args.eval_coef, args.s_baseline)
+    if hash_files(weight_files(args.teacher)) != V3_TEACHER_SHA256:
+        raise ValueError("expected the frozen v3 epoch-30 teacher")
+    saved = read_rgb_checkpoint(args.checkpoint)
+    if saved.get("version") != VERSION:
+        raise ValueError("expected a v7 checkpoint")
+    epoch = int(saved["epoch"])
+    model = generator(args, saved["model"]).to(args.device).eval()
+    del saved
+    data = DualDataset(
+        root,
+        files,
+        root / "dual_targets_complete",
+        MaskingGenerator((56, 28), 784, max_num_patches=392),
+        is_train=False,
+        fixed_pair_path=fixed,
+        stroke_references=True,
+    )
+    settings = SimpleNamespace(
+        dual_eval_calibration_json=args.eval_coef,
+        jieti_pool=224,
+        jieti_k_max=4,
+        jieti_soft_fg="linear",
+        jieti_pred_mass_ratio=0.1,
+    )
+    stats = evaluate_dual(
+        DataLoader(data, batch_size=args.batch_size, shuffle=False),
+        model,
+        args.device,
+        epoch,
+        settings,
+    )
+    if (stats["n_bf"], stats["n_jt"]) != (133, 96):
+        raise ValueError("incomplete fixed validation")
+    stats["S"] = historical_score(stats, base)
+    if not math.isfinite(stats["S"]):
+        raise FloatingPointError("nonfinite historical S")
+    result = dict(
+        epoch=epoch,
+        checkpoint=sha256_file(args.checkpoint),
+        fixed=sha256_file(fixed),
+        eval_coef=sha256_file(args.eval_coef),
+        baseline=sha256_file(args.s_baseline),
+        teacher=V3_TEACHER_SHA256,
+        metrics=stats,
+    )
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(result, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    return result
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--data-path", type=Path, default=Path("fontdata_runb_reviewed"))
+    p.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
+    p.add_argument("--eval-coef", type=Path, required=True)
+    p.add_argument("--s-baseline", type=Path, required=True)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--output", type=Path, required=True)
+    evaluate(p.parse_args())

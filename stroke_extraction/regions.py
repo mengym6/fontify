@@ -24,6 +24,7 @@ class Domains:
     bf_counts: torch.Tensor  # [matched BF references, all BF references] per glyph.
     bf_extra: torch.Tensor | None = None  # GEN extra-ink support, 448 canvas.
     bf_missing: torch.Tensor | None = None  # GT missing stages + residual fragments.
+    bf_matched: torch.Tensor | None = None  # Exact matched GEN support for optional cards.
 
 
 def _boundary(segmentation, height, width):
@@ -83,7 +84,8 @@ def _ink(image):
 class FrozenStrokeRegions:
     """Separate per-rank inference object, excluded from Fontify optimizer and checkpoints."""
 
-    def __init__(self, weights, data_root):
+    def __init__(self, weights, data_root, *, capture_matched=False):
+        self.capture_matched = capture_matched
         self.weights = Path(weights)
         self.annotations = InstanceRenderer(data_root)
         self.pipeline = None
@@ -134,8 +136,9 @@ class FrozenStrokeRegions:
         if height != 2 * side or side != 448:
             raise ValueError("StrokeExtraction requires the 896 x 448 Run B canvas")
         meta = labels["stroke_reference"]
-        k = labels["instance_valid"].shape[1]
+        k = (labels["instance_valid"] if "instance_valid" in labels else meta["jt_ids"]).shape[1]
         bf = np.zeros((batch, 1, side, side), dtype=bool)
+        bf_matched = np.zeros_like(bf) if getattr(self, "capture_matched", False) else None
         bf_gt = np.zeros_like(bf)
         bf_extra = np.zeros_like(bf)
         bf_missing = np.zeros_like(bf)
@@ -231,6 +234,8 @@ class FrozenStrokeRegions:
                 bf_extra[i, 0] = cv2.resize(
                     extra.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST
                 ).astype(bool)
+                if bf_matched is not None:
+                    bf_matched[i, 0] = cv2.resize(gen_ink.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST)
                 gen_ink |= missing | extra
                 bf[i, 0] |= cv2.resize(
                     gen_ink.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST
@@ -245,4 +250,5 @@ class FrozenStrokeRegions:
             torch.from_numpy(bf_counts).to(device),
             torch.from_numpy(bf_extra).to(device),
             torch.from_numpy(bf_missing).to(device),
+            torch.from_numpy(bf_matched).to(device) if bf_matched is not None else None,
         )

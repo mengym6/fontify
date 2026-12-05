@@ -5,8 +5,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models
 import torchvision.transforms as transforms
-import fvcore.nn.weight_init as weight_init
-from detectron2.layers import CNNBlockBase, Conv2d, get_norm
 from timm.models.layers import DropPath, trunc_normal_
 from timm.models.vision_transformer import Mlp
 
@@ -144,66 +142,6 @@ class Attention(nn.Module):
         return x
 
 
-class ResBottleneckBlock(CNNBlockBase):
-    """
-    The standard bottleneck residual block without the last activation layer.
-    It contains 3 conv layers with kernels 1x1, 3x3, 1x1.
-    """
-
-    def __init__(
-        self,
-        in_channels,
-        out_channels,
-        bottleneck_channels,
-        norm="LN",
-        act_layer=nn.GELU,
-    ):
-        """
-        Args:
-            in_channels (int): Number of input channels.
-            out_channels (int): Number of output channels.
-            bottleneck_channels (int): number of output channels for the 3x3
-                "bottleneck" conv layers.
-            norm (str or callable): normalization for all conv layers.
-                See :func:`layers.get_norm` for supported format.
-            act_layer (callable): activation for all conv layers.
-        """
-        super().__init__(in_channels, out_channels, 1)
-
-        self.conv1 = Conv2d(in_channels, bottleneck_channels, 1, bias=False)
-        self.norm1 = get_norm(norm, bottleneck_channels)
-        self.act1 = act_layer()
-
-        self.conv2 = Conv2d(
-            bottleneck_channels,
-            bottleneck_channels,
-            3,
-            padding=1,
-            bias=False,
-        )
-        self.norm2 = get_norm(norm, bottleneck_channels)
-        self.act2 = act_layer()
-
-        self.conv3 = Conv2d(bottleneck_channels, out_channels, 1, bias=False)
-        self.norm3 = get_norm(norm, out_channels)
-
-        for layer in [self.conv1, self.conv2, self.conv3]:
-            weight_init.c2_msra_fill(layer)
-        for layer in [self.norm1, self.norm2]:
-            layer.weight.data.fill_(1.0)
-            layer.bias.data.zero_()
-        # zero init last norm layer.
-        self.norm3.weight.data.zero_()
-        self.norm3.bias.data.zero_()
-
-    def forward(self, x):
-        out = x
-        for layer in self.children():
-            out = layer(out)
-
-        out = x + out
-        return out
-
 class Block(nn.Module):
     """Transformer blocks with support of window attention and residual propagation blocks"""
 
@@ -258,6 +196,7 @@ class Block(nn.Module):
 
         self.use_residual_block = use_residual_block
         if use_residual_block:
+            from util.residual_block import ResBottleneckBlock
             # Use a residual block with bottleneck channel as dim // 2
             self.residual = ResBottleneckBlock(
                 in_channels=dim,
@@ -1020,7 +959,12 @@ class Fontify(nn.Module):
         )
 
     def forward(self, imgs, tgts, bool_masked_pos=None, valid=None, epoch=0, no_gan=False,
-                voro=None, valid_parts=None, is_jt=None, dual_targets=None):
+                voro=None, valid_parts=None, is_jt=None, dual_targets=None, v7_batch=None):
+        if v7_batch is not None:
+            if self.dual_view or not no_gan:
+                raise ValueError("v7 requires a single-view, no-GAN generator")
+            from util.v7_loss import single_forward
+            return single_forward(self, imgs, tgts, bool_masked_pos, valid, epoch, v7_batch)
         #imgs = self.tps(imgs)
         #tgts = self.tps(tgts)
         if bool_masked_pos is None:

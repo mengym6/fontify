@@ -68,3 +68,10 @@ fontdata_example/train_json_clean_v2/
 !/fontdata_runb_reviewed/font/train/new/*/annotations/instances_default.json
 !/fontdata_runb_reviewed/dual_targets_complete/index.json
 !/fontdata_runb_reviewed/dual_targets_complete/metadata.json
+
+# Worktree-local directory links to data-independent weights and project records.
+/vgg19
+/stroke_extraction/weights_v3_ep30
+/task_md
+/codex_help
+/outputs

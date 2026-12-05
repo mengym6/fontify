@@ -111,7 +111,10 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
             Metrics, collect_quality, preview_png, validation_views, write_previews,
         )
         rgb_metrics = Metrics(device)
-        region_j = torch.zeros((), dtype=torch.float64, device=device)
+        # A headless v7 checkpoint can use the historical offline metrics.
+        # The additional region-J diagnostic exists only for dual-view models.
+        region_j = (torch.zeros((), dtype=torch.float64, device=device)
+                    if not getattr(raw, "runb_v7", False) else None)
         previews = {}
     frames = []
     image_count = 0
@@ -147,11 +150,12 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
                 bf_extra_domain=getattr(domains, "bf_extra", None),
                 bf_missing_domain=getattr(domains, "bf_missing", None),
             )
-            _, details, _ = raw.dual_jieti_loss(
-                pred, target, None, parts & domains.matched, has_jt,
-                region_masks=(domains.gen_parts, domains.gt_parts),
-            )
-            region_j += details["per_sample"].sum()
+            if region_j is not None:
+                _, details, _ = raw.dual_jieti_loss(
+                    pred, target, None, parts & domains.matched, has_jt,
+                    region_masks=(domains.gen_parts, domains.gt_parts),
+                )
+                region_j += details["per_sample"].sum()
             for key, term in (("R_global", full.pixel), ("R_BF", full.bf_local),
                               ("R_BF_extra", full.bf_extra), ("R_BF_missing", full.bf_missing),
                               ("R_global_extra", full.global_extra), ("R_global_missing", full.global_missing),
@@ -206,7 +210,7 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
                 frames.append(frame)
     if misc.is_dist_avail_and_initialized():
         torch.distributed.all_reduce(sums)
-        if region_teacher is not None:
+        if region_teacher is not None and region_j is not None:
             torch.distributed.all_reduce(region_j)
     if not torch.isfinite(sums).all():
         raise FloatingPointError('nonfinite dual-view validation values')
@@ -220,7 +224,8 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
         "n_jt": sums[3].item(), "n_bf": sums[5].item(),
     }
     if region_teacher is not None:
-        result["stroke_region_J"] = (region_j / sums[3]).item()
+        if region_j is not None:
+            result["stroke_region_J"] = (region_j / sums[3]).item()
         result.update(rgb_metrics.result())
         write_previews(previews, log_writer, args, epoch)
     if not all(np.isfinite(value) for value in result.values() if value is not None):

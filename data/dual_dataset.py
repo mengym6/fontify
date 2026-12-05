@@ -304,6 +304,18 @@ class DualDataset(Dataset):
         target = TF.normalize(TF.to_tensor(target), MEAN, STD)
         return image, target, semantic, targets
 
+    def stroke_reference(self, bottom, crop):
+        jt_ids = self._cache_index[bottom["target_path"]]["annotation_ids"] if bottom["has_jt"] else []
+        return {
+            "BF_image": bottom.get("bf_original_path", bottom["target_path"]),
+            "BF_annotation": bottom.get("bf_annotation_path", bottom["annotation_path"]) if bottom["has_bf"] else "",
+            "JT_image": bottom.get("jt_target_path", ""),
+            "JT_annotation": bottom.get("jt_annotation_path", ""),
+            "jt_ids": torch.tensor(jt_ids + [-1] * (4 - len(jt_ids)), dtype=torch.long),
+            "geometry": self.native_geometry,
+            "crop": crop,
+        }
+
     def get_pair(self, index, ref_index=None, augmentation_seed=None):
         """Fetch a deterministic probe; train index denotes the lower query."""
         with fixed_augmentation_seed(augmentation_seed):
@@ -385,16 +397,7 @@ class DualDataset(Dataset):
                               random_mask=torch.from_numpy(random_mask))
             if self.stroke_references:
                 # The validation lower glyph can be a different record from the query.
-                jt_ids = self._cache_index[bottom["target_path"]]["annotation_ids"] if bottom["has_jt"] else []
-                sample["stroke_reference"] = {
-                    "BF_image": bottom.get("bf_original_path", bottom["target_path"]),
-                    "BF_annotation": bottom.get("bf_annotation_path", bottom["annotation_path"]) if bottom["has_bf"] else "",
-                    "JT_image": bottom.get("jt_target_path", ""),
-                    "JT_annotation": bottom.get("jt_annotation_path", ""),
-                    "jt_ids": torch.tensor(jt_ids + [-1] * (4 - len(jt_ids)), dtype=torch.long),
-                    "geometry": self.native_geometry,
-                    "crop": sample["geometry_crop"],
-                }
+                sample["stroke_reference"] = self.stroke_reference(bottom, sample["geometry_crop"])
             sample.update(
                 {name: torch.from_numpy(value) for name, value in lower[3].items()}
             )
