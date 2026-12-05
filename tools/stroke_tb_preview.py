@@ -345,19 +345,16 @@ class Renderer:
         with self.lock:
             if self.params is None:
                 self.params = json.loads((self.run_dir / "hparams.json").read_text())
-            f1_only = epoch < self.params.get("f1_only_epochs", 0)
-            path = None if f1_only else self.checkpoint(epoch)
+            # Keep both reconstruction views and StrokeExtraction for every epoch.
+            # The full card labels the first 30 epochs as F1-path full-mask validation.
+            path = self.checkpoint(epoch)
             key = (hashlib.sha256(raw).digest(), epoch, step, path)
             if key in self.cache:
                 return self.cache[key]
             old = Image.open(io.BytesIO(raw)).convert("RGB")
             if old.size != (896, 1177):
                 return raw
-            if f1_only:
-                names, has_bf = self.f1_sample(step)
-                img = f1_layout(old, names, has_bf, self.font, epoch, self.run_dir.name)
-            else:
-                img = self.render_with_regions(old, epoch, step, path)
+            img = self.render_with_regions(old, epoch, step, path)
             self.cache[key] = img
             if len(self.cache) > 96:
                 self.cache.popitem(last=False)

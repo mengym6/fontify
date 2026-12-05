@@ -73,7 +73,7 @@ def test_complementary_jt_uses_native_scan_and_coco_geometry(tmp_path):
 
 
 @pytest.mark.parametrize("has_bf", [False, True])
-def test_f1_card_uses_saved_mask_and_prediction_without_replay(tmp_path, monkeypatch, has_bf):
+def test_full_card_includes_reconstruction_and_regions_in_both_training_stages(tmp_path, monkeypatch, has_bf):
     logs = tmp_path / "run" / "logs"
     logs.mkdir(parents=True)
     ref = "ref.png"
@@ -104,12 +104,13 @@ def test_f1_card_uses_saved_mask_and_prediction_without_replay(tmp_path, monkeyp
         return b"full-layout"
 
     monkeypatch.setattr(renderer, "render_with_regions", render_with_regions)
-    first = Image.open(io.BytesIO(renderer.render(buffer.getvalue(), 29, 0)))
-    assert first.size == (1060, 286)
-    assert [first.getpixel((x, 125))[0] for x in (450, 660)] == ([20, 40] if has_bf else [60, 80])
-    assert not calls and renderer.data is None
+    assert renderer.render(buffer.getvalue(), 29, 0) == b"full-layout"
+    assert calls == [(29, 0)]
+    # Repeated requests reuse the complete card; the training stage is not hidden.
+    assert renderer.render(buffer.getvalue(), 29, 0) == b"full-layout"
+    assert calls == [(29, 0)]
     assert renderer.render(buffer.getvalue(), 30, 0) == b"full-layout"
-    assert calls == [(30, 0)]
+    assert calls == [(29, 0), (30, 0)]
 
 
 def test_missing_stages_and_fragments_are_projected_as_dashes_on_gen(monkeypatch):
