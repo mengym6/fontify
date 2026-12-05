@@ -25,12 +25,12 @@ from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import full_glyph_loss, pixel_domain
 from util.runb_data import fixed_counts, validation_files
-from util.v7_loss import configure_v7, teacher_row, weighted_parts
+from util.v7_loss import configure_v7, detached_parts, local_batch_objective, teacher_row
 from util.v7_preview import card, png
 from util.v7_stroke_card import validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7-single-forward-1"
+VERSION = "runb-v7-rgb-local-batch-2"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -178,6 +178,7 @@ def validate(raw, loader, device, epoch, world):
                 sums.new_ones(()),
             )
         )
+        rgb_sums, groups = [], []
         for i, index in enumerate(batch["fixed_index"].tolist()):
             sl = slice(i, i + 1)
             shown = index in range(0, 80, 2)
@@ -199,13 +200,16 @@ def validate(raw, loader, device, epoch, world):
                 epoch,
                 bf_extra_domain=extra,
                 bf_missing_domain=missing,
+                rgb_sums=rgb_sums,
             )
-            full_sums[0] += terms.total.double()
-            full_sums[1:] += weighted_parts(raw, terms, epoch)
+            groups.append((1, terms))
             if shown:
                 frames[index] = validation_card(
                     batch, i, pred, raw.stroke_regions, raw.patch_size, epoch, captured=capture
                 )
+        batch_loss, parts = local_batch_objective(raw, rgb_sums, groups, epoch)
+        full_sums[0] += batch_loss.double() * len(pred)
+        full_sums[1:] += detached_parts(parts) * len(pred)
     if world > 1:
         dist.all_reduce(sums)
         dist.all_reduce(full_sums)
@@ -258,6 +262,8 @@ def fit(args, rank, world, device):
     signature = dict(
         **files[3],
         version=VERSION,
+        rgb_reduction="valid_rgb_channels_per_rank_per_forward",
+        smooth_l1_beta=0.01,
         batch_size=args.batch_size,
         effective_batch=64,
         epochs=args.epochs,

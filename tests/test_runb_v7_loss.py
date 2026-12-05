@@ -89,11 +89,12 @@ def test_one_encoder_decoder_and_no_disabled_networks(modes, epoch):
 
 
 @pytest.mark.parametrize("batch_size", [2, 3])
-def test_bf_matches_post30_region_pen_loss_value_and_all_generator_gradients(batch_size):
+def test_bf_uses_original_batch_rgb_with_regional_edge_and_full_style(batch_size):
     m, teacher = model_and_teacher()
     ref, _ = model_and_teacher()
     ref.load_state_dict(m.state_dict())
     im, gt, mask, valid = layout(["BF"] * batch_size)
+    gt = gt + 32  # keep the legacy blank-reference guard out of this RGB comparison
     mask[0, :6] = True  # different effective areas in the same BF batch
     valid[1, :, 4:6] = 0
     with patch.object(m, "forward_loss", side_effect=AssertionError("wrong v6 F1-only loss")):
@@ -101,13 +102,31 @@ def test_bf_matches_post30_region_pen_loss_value_and_all_generator_gradients(bat
     p = ref.forward_decoder(ref.forward_encoder(im, gt, mask.flatten(1)))
     area = pixel_domain(mask, gt, ref.patch_size)
     old = region_pen_loss(ref, p, gt, area, valid, 30)
-    torch.testing.assert_close(new, old.total, rtol=0, atol=0)
+    original_rgb = ref.forward_loss(
+        im, p, gt, mask.flatten(1), valid.clone(), epoch=30, no_gan=True
+    )[1]
+    expected = (
+        original_rgb + ref.style_weight * old.style + ref.get_dynamic_loss_weights(30)[1] * old.edge
+    )
+    sums = []
+    region_pen_loss(ref, p, gt, area, valid, 30, rgb_sums=sums)
+    numerator, count = sums[0]
+    new_rgb = numerator / (count + 0.01)
+    torch.testing.assert_close(new_rgb, original_rgb, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(new_rgb, p, retain_graph=True)[0],
+        torch.autograd.grad(original_rgb, p, retain_graph=True)[0],
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(new, expected, rtol=0, atol=0)
     new.backward()
-    old.total.backward()
+    expected.backward()
     for (key, a), (_, b) in zip(m.named_parameters(), ref.named_parameters()):
         assert (a.grad is None) == (b.grad is None), key
         if b.grad is not None:
-            torch.testing.assert_close(a.grad, b.grad, rtol=0, atol=0)
+            # Independent graphs combine RGB, VGG and Edge gradients in a different FP32 order.
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-6, atol=5e-7)
     # Outside-mask changes affect full-canvas style only.
     other = region_pen_loss(ref, p.detach() + 2 * (~area), gt, area, valid, 30)
     assert old.pixel == other.pixel and old.edge == other.edge and old.style != other.style
@@ -187,7 +206,49 @@ def test_jt_uses_mixed_teacher_image_and_has_zero_gradient_outside_removed_patch
     torch.testing.assert_close(outside, loss, rtol=0, atol=0)
 
 
-def test_mixed_batch_gives_equal_weight_to_different_sizes_and_zero_empty_jt():
+def independent_rgb(pred, gt, area, valid, modes):
+    weight = torch.ones_like(pred)
+    for i, mode in enumerate(modes):
+        if mode != "BF":
+            weight[i] = torch.where(pred[i] < gt[i], 1.5, 1.0)
+    channels = (area & valid.bool()).expand_as(pred)
+    error = F.smooth_l1_loss(pred, gt, reduction="none", beta=0.01)
+    return (weight * error * channels).sum() / (channels.sum() + 0.01)
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [("BF", "BF"), ("BF", "JT"), ("BF", "FULL"), ("JT", "FULL"), ("JT", "JT"), ("FULL", "FULL")],
+)
+def test_two_glyph_rgb_shares_unweighted_channel_count_and_matches_gradients(modes):
+    m, _ = model_and_teacher()
+    m.style_weight = 0.0
+    m.get_dynamic_loss_weights = lambda epoch: (0.0, 0.0)
+    _, gt, mask, valid = layout(modes)
+    valid[0, :, :, 1:] = 0  # force unequal area, including all-FULL case
+    valid[1, 1, ::2, :] = 0  # channel-specific validity
+    delta = gt.new_tensor([[-0.004, 0.07, -0.2], [-0.25, 0.003, 0.6]])[:, :, None, None]
+    p = (gt + delta).requires_grad_()
+    flags = [mode == "BF" for mode in modes]  # isolate global RGB (no local annotations on F2)
+    loss, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(modes, flags))
+    area = pixel_domain(mask, gt, m.patch_size)
+    want = independent_rgb(p, gt, area, valid, modes)
+    torch.testing.assert_close(loss, want, rtol=2e-6, atol=1e-7)
+    (grad,) = torch.autograd.grad(loss, p)
+    (expected_grad,) = torch.autograd.grad(want, p)
+    torch.testing.assert_close(grad, expected_grad, rtol=1e-6, atol=1e-8)
+    per_glyph = torch.stack(
+        [
+            independent_rgb(p[i : i + 1], gt[i : i + 1], area[i : i + 1], valid[i : i + 1], [mode])
+            for i, mode in enumerate(modes)
+        ]
+    ).mean()
+    assert not torch.isclose(want, per_glyph, atol=1e-3)
+    # No weighted count, per-mode mean, DDP collective or accumulation window in this reduction.
+    assert torch.count_nonzero(grad.masked_select(~(area & valid.bool()))) == 0
+
+
+def test_only_rgb_uses_area_weighting_and_empty_domains_stay_finite():
     modes = ["BF", "JT", "JT", "FULL"]
     m, _ = model_and_teacher()
     _, gt, mask, valid = layout(modes)
@@ -195,24 +256,47 @@ def test_mixed_batch_gives_equal_weight_to_different_sizes_and_zero_empty_jt():
     mask[2, 4:] = True
     valid[2].zero_()
     has = [True, True, False, True]
-    loss, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(modes, has))
-    terms = [
-        mixed_objective(
-            m,
-            p[i : i + 1],
-            gt[i : i + 1],
-            mask[i : i + 1],
-            valid[i : i + 1],
-            30,
-            meta([mode], [has[i]]),
-        )[0]
-        for i, mode in enumerate(modes)
-    ]
-    torch.testing.assert_close(loss, torch.stack(terms).mean())
-    # R_recon and R_BF are zero on an empty valid domain. Style can still
-    # compare an actual removed image region, as in the historical F2 definition.
-    mask[2].zero_()
-    assert (
-        mixed_objective(m, p[2:3], gt[2:3], mask[2:3], valid[2:3], 30, meta(["JT"], [False]))[0]
-        == 0
+    parts = []
+    loss, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(modes, has), part_sums=parts)
+    area = pixel_domain(mask, gt, m.patch_size)
+    expected_rgb = independent_rgb(p, gt, area, valid, modes)
+    nonrgb = []
+    for i, mode in enumerate(modes):
+        sl = slice(i, i + 1)
+        if mode == "BF":
+            term = region_pen_loss(m, p[sl], gt[sl], area[sl], valid[sl], 30)
+        else:
+            img, v = p[sl], valid[sl]
+            if mode == "JT":
+                img, v = torch.where(area[sl], img, gt[sl]), v.bool() & area[sl]
+            d = domain(img)
+            term = full_glyph_loss(
+                m,
+                img,
+                gt[sl],
+                v,
+                d.bf,
+                torch.tensor([has[i]]),
+                30,
+                bf_extra_domain=d.bf_extra,
+                bf_missing_domain=d.bf_missing,
+            )
+        nonrgb.append(
+            torch.stack(
+                (
+                    m.style_weight * term.style,
+                    m.get_dynamic_loss_weights(30)[1] * term.edge,
+                    term.bf_local,
+                )
+            )
+        )
+    others = torch.stack(nonrgb).mean(0)
+    want = expected_rgb + others.sum()
+    torch.testing.assert_close(loss, want)
+    torch.testing.assert_close(parts[0] / len(p), torch.cat((expected_rgb[None], others)).double())
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, p, retain_graph=True)[0], torch.autograd.grad(want, p)[0]
     )
+    mask[2].zero_()
+    empty, _ = mixed_objective(m, p[2:3], gt[2:3], mask[2:3], valid[2:3], 30, meta(["JT"], [False]))
+    assert empty.item() == 0 and not torch.autograd.grad(empty, p)[0].any()

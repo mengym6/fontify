@@ -72,7 +72,15 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                 (g,) = torch.autograd.grad(candidate, p)
             torch.testing.assert_close(loss, candidate, rtol=0, atol=0)
             if mode == "BF":
-                base = region_pen_loss(raw, p, gt, area, valid, 30).total
+                terms = region_pen_loss(raw, p, gt, area, valid, 30)
+                channels = (area & valid.bool()).expand_as(p)
+                err = torch.nn.functional.smooth_l1_loss(p, gt, reduction="none", beta=0.01)
+                rgb = (err * channels).sum() / (channels.sum() + 0.01)
+                base = (
+                    rgb
+                    + raw.style_weight * terms.style
+                    + raw.get_dynamic_loss_weights(30)[1] * terms.edge
+                )
             elif mode == "FULL":
                 d = regions[0]
                 base = full_glyph_loss(
@@ -92,4 +100,8 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                 continue
             (baseline_grad,) = torch.autograd.grad(base, p)
             torch.testing.assert_close(candidate, base, rtol=0, atol=0)
-            torch.testing.assert_close(g, baseline_grad, rtol=0, atol=0)
+            if mode == "BF":
+                # The independent RGB and VGG/Edge reference graphs sum gradients in a different order.
+                torch.testing.assert_close(g, baseline_grad, rtol=2e-6, atol=1e-10)
+            else:
+                torch.testing.assert_close(g, baseline_grad, rtol=0, atol=0)

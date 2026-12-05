@@ -9,6 +9,7 @@ def configure_v7(model, teacher):
     if getattr(model, "dual_view", False):
         raise ValueError("construct the generator with dual_view=False")
     model.runb_v7 = True
+    model.loss_func = "smoothl1"
     model.style_weight = 14.73
     model.edge_warmup_epochs, model.loss_warmup_duration, model.edge_weight_final = 10, 8, 0.2
     model.fusion_lambda = 0.5
@@ -28,17 +29,33 @@ def teacher_row(batch, i):
     }
 
 
-def weighted_parts(model, terms, epoch):
-    """Detached additive contributions in the same order as dashboard.PARTS."""
+def local_batch_objective(model, rgb_sums, groups, epoch):
+    """One RGB denominator per physical forward. Other terms retain their per-glyph means.
+
+    Each group is (number of glyphs, PenLoss). Only RGB crosses mode boundaries
+    by area. DDP and gradient accumulation operate on the already reduced loss.
+    """
+    numerators, counts = zip(*rgb_sums)
+    rgb = sum(numerators) / (sum(counts) + 0.01)
+    n = sum(k for k, _ in groups)
+
+    def glyph_mean(attr, weight=1.0):
+        if len(groups) == 1:
+            return weight * getattr(groups[0][1], attr)
+        return sum(k * (weight * getattr(terms, attr)) for k, terms in groups) / n
+
     _, edge_weight = model.get_dynamic_loss_weights(epoch)
-    return torch.stack(
-        (
-            terms.pixel.detach(),
-            model.style_weight * terms.style.detach(),
-            edge_weight * terms.edge.detach(),
-            terms.bf_local.detach(),
-        )
-    ).double()
+    parts = (
+        rgb,
+        glyph_mean("style", model.style_weight),
+        glyph_mean("edge", edge_weight),
+        glyph_mean("bf_local"),
+    )
+    return sum(parts), parts
+
+
+def detached_parts(parts):
+    return torch.stack([v.detach() for v in parts]).double()
 
 
 def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums=None):
@@ -47,20 +64,21 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
     if len(modes) != len(pred):
         raise ValueError("one mode is required for every prediction")
     domains = [None] * len(pred)
-    contributions = []
+    rgb_sums, groups = [], []
     bf_rows = [i for i, mode in enumerate(modes) if mode == "BF"]
     if bf_rows:
         if not batch["has_bf"][bf_rows].all():
             raise ValueError("BF mask requires a BF label")
         pen = region_pen_loss(
-            model, pred[bf_rows], target[bf_rows], area[bf_rows], valid[bf_rows], epoch
+            model,
+            pred[bf_rows],
+            target[bf_rows],
+            area[bf_rows],
+            valid[bf_rows],
+            epoch,
+            rgb_sums=rgb_sums,
         )
-        if part_sums is not None:
-            part_sums.append(weighted_parts(model, pen, epoch) * len(bf_rows))
-        if len(bf_rows) == len(pred):
-            # Preserve the exact legacy reduction, also for odd-sized batches.
-            return pen.total, domains
-        contributions.append(pen.total * len(bf_rows))
+        groups.append((len(bf_rows), pen))
     for i, mode in enumerate(modes):
         if mode == "BF":
             continue
@@ -83,8 +101,8 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         else:
             union = torch.zeros_like(m[:, :, gt.shape[2] // 2 :])
             extra = missing = union
-        # v6.3 normalizes global RGB over its caller batch and BF over each
-        # glyph. Singleton calls give each v7 draw one vote, even for small JT masks.
+        # The teacher and local BF union remain per glyph. RGB contributes its
+        # numerator and channel count to the same forward as the BF rows above.
         terms = full_glyph_loss(
             model,
             p,
@@ -96,11 +114,13 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
             bf_weight=1.0,
             bf_extra_domain=extra,
             bf_missing_domain=missing,
+            rgb_sums=rgb_sums,
         )
-        if part_sums is not None:
-            part_sums.append(weighted_parts(model, terms, epoch))
-        contributions.append(terms.total)
-    return sum(contributions) / len(pred), domains
+        groups.append((1, terms))
+    loss, parts = local_batch_objective(model, rgb_sums, groups, epoch)
+    if part_sums is not None:
+        part_sums.append(detached_parts(parts) * len(pred))
+    return loss, domains
 
 
 def single_forward(model, image, target, mask, valid, epoch, batch):

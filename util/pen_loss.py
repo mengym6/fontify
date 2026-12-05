@@ -73,26 +73,38 @@ def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight,
                    zero if bf_missing_boost is None else bf_missing_boost)
 
 
-def region_pen_loss(model, pred, target, support, valid, epoch):
+def region_pen_loss(model, pred, target, support, valid, epoch, *, rgb_sums=None):
     """Forward 1 keeps the original masked pixel and contextual Edge terms."""
     with torch.autocast(device_type=pred.device.type, enabled=False):
         pred, target = pred.float(), target.float()
+        error = pixel_error(model.loss_func, pred, target)
+        if rgb_sums is not None:
+            # v7 pools the raw error and unweighted count across all modes on this rank.
+            rgb_valid = (support.bool() & valid.bool()).expand_as(error)
+            numerator, channels = (error * rgb_valid).sum(), rgb_valid.sum()
+            rgb_sums.append((numerator, channels))
         support = support.bool() & valid.bool().all(1, keepdim=True)
         composite = torch.where(support, pred, target)
-        pixel = masked_mean(pixel_error(model.loss_func, pred, target).mean(1, True), support).mean()
+        if rgb_sums is None:
+            pixel = masked_mean(error.mean(1, True), support).mean()
+        else:
+            pixel = numerator / (channels + 1e-2)
         edge = masked_mean((model.improved_edge_detection(composite)
                             - model.improved_edge_detection(target)).abs(), support).mean()
         return _terms(model, pred, target, pixel, edge, pred.new_zeros(()), epoch, 0.0)
 
 
 def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_WEIGHT,
-                    *, bf_extra_domain=None, bf_missing_domain=None):
+                    *, bf_extra_domain=None, bf_missing_domain=None, rgb_sums=None):
     """Weight the F2 global RGB error by valid area and average BF errors per glyph."""
     with torch.autocast(device_type=pred.device.type, enabled=False):
         pred, target = pred.float(), target.float()
         lower = pred.shape[2] // 2
         pg, gt = pred[:, :, lower:], target[:, :, lower:]
-        valid_rgb = valid[:, :, lower:].expand_as(pg).to(pg.dtype)
+        valid_rgb = valid[:, :, lower:].expand_as(pg)
+        if rgb_sums is not None:
+            valid_rgb = valid_rgb.bool()  # count active channels, independent of their error weights
+        valid_rgb = valid_rgb.to(pg.dtype)
         full = valid_rgb.bool().all(1, keepdim=True)
         if bf.shape != full.shape or has_bf.shape != (pred.shape[0],):
             raise ValueError("BF support or label shape differs from the lower glyph batch")
@@ -106,8 +118,12 @@ def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_
         global_k = getattr(model, "f2_extra_ink_weight", 1.0)
         global_error = (rgb_error if global_k == 1.0 else
                         torch.where(extra_ink, global_k * rgb_error, rgb_error))
-        global_denominator = valid_rgb.sum() + 1e-2
-        pixel = (global_error * valid_rgb).sum() / global_denominator
+        global_numerator = (global_error * valid_rgb).sum()
+        valid_channels = valid_rgb.sum()
+        if rgb_sums is not None:
+            rgb_sums.append((global_numerator, valid_channels))
+        global_denominator = valid_channels + 1e-2
+        pixel = global_numerator / global_denominator
         global_extra = (extra_error * valid_rgb).sum() / global_denominator
         global_missing = (missing_error * valid_rgb).sum() / global_denominator
         bf_extra = masked_mean(extra_error.mean(1, keepdim=True), union).mean()

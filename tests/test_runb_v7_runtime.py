@@ -167,6 +167,100 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     )
 
 
+class AreaProbe(torch.nn.Module):
+    patch_size = 1
+    loss_func = "smoothl1"
+    style_weight = 0.0
+    f2_extra_ink_weight = bf_defect_ink_weight = 1.5
+    bf_extra_ink_weight = 1.0
+    bf_overlap_policy = "independent"
+
+    def __init__(self):
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.tensor(0.3))
+
+    def get_dynamic_loss_weights(self, epoch):
+        return 0.0, 0.0
+
+    def vgg_loss(self, p, t):
+        return p.new_zeros(())
+
+    def improved_edge_detection(self, v):
+        return v[:, :1]
+
+    @staticmethod
+    def inputs(rank, step):
+        features = torch.ones(2, 3, 4, 2) * (0.15 + rank + 0.05 * step)
+        features[1, 0] *= -2.0
+        mask = torch.zeros((2, 4, 2), dtype=torch.bool)
+        mask[0, 0, 0] = True
+        mask[1, 2:] = True
+        valid = torch.ones_like(features)
+        if rank == 0 or step < 4:
+            valid[1].zero_()
+            valid[1, 0, 2, 1] = 1
+        return features, mask, valid
+
+    def forward(self, rank, step):
+        from util.v7_loss import mixed_objective
+
+        f, m, v = self.inputs(rank, step)
+        return mixed_objective(
+            self,
+            self.scale * f,
+            torch.zeros_like(f),
+            m,
+            v,
+            0,
+            {"mode": ["BF", "FULL"], "has_bf": torch.tensor([True, False])},
+        )[0]
+
+
+def check_ddp_accumulation_area(rank):
+    from contextlib import nullcontext
+    import torch.nn.functional as F
+
+    wrapped = torch.nn.parallel.DistributedDataParallel(AreaProbe())
+    # Two ranks, two real samples per local forward, and 16 accumulation steps.
+    for j in range(16):
+        with wrapped.no_sync() if j < 15 else nullcontext():
+            (wrapped(rank, j) / 16).backward()
+    scale = torch.tensor(0.3, requires_grad=True)
+    local = []
+    global_micro = []
+    all_num = []
+    all_count = []
+    for j in range(16):
+        nums = []
+        counts = []
+        for r in range(2):
+            f, m, v = AreaProbe.inputs(r, j)
+            p = scale * f
+            active = (m[:, None] & v.bool()).expand_as(p)
+            weights = torch.ones_like(p)
+            weights[1] = torch.where(p[1] < 0, 1.5, 1.0)
+            num = (
+                F.smooth_l1_loss(p, torch.zeros_like(p), reduction="none", beta=0.01)
+                * weights
+                * active
+            ).sum()
+            count = active.sum()
+            local.append(num / (count + 0.01))
+            nums.append(num)
+            counts.append(count)
+        global_micro.append(sum(nums) / (sum(counts) + 0.01))
+        all_num.extend(nums)
+        all_count.extend(counts)
+
+    def grad(x):
+        return torch.autograd.grad(x, scale, retain_graph=True)[0]
+
+    got = wrapped.module.scale.grad
+    torch.testing.assert_close(got, grad(sum(local) / 32), rtol=2e-6, atol=1e-7)
+    assert not torch.isclose(got, grad(sum(global_micro) / 16), rtol=1e-3)
+    assert not torch.isclose(got, grad(sum(all_num) / (sum(all_count) + 0.01)), rtol=1e-3)
+
+
 def _rank(rank, folder):
     dist = torch.distributed
     torch.set_num_threads(1)
@@ -191,6 +285,7 @@ def _rank(rank, folder):
         weights = [torch.zeros_like(model.module.decoder_pred[-1].weight) for _ in range(2)]
         dist.all_gather(weights, model.module.decoder_pred[-1].weight)
         assert torch.equal(*weights)
+        check_ddp_accumulation_area(rank)
     finally:
         dist.destroy_process_group()
 
@@ -258,3 +353,76 @@ def test_offline_historical_quality_and_s_match_on_common_predictions(tmp_path):
     denom = dict(L1_BF=0.8, L1_JT=0.7, J=1.3)
     assert historical_score(v7, denom) == historical_score(old, denom)
     assert all(p.grad is None for p in raw.parameters())
+
+
+def test_validation_uses_per_forward_rgb_while_historical_l1_stays_per_glyph(monkeypatch):
+    from torch.utils.data import DataLoader, default_collate
+    import torch.nn.functional as F
+
+    class FixedProbe(AreaProbe):
+        def predict_full(self, image, target, mask):
+            return image
+
+        def stroke_regions(self, p, t, b, *, capture=None):
+            z = torch.zeros_like(p[:, :1, 2:], dtype=torch.bool)
+            return SimpleNamespace(bf=z, bf_extra=z, bf_missing=z)
+
+    items = []
+    for i in range(229):
+        gt = torch.zeros((3, 4, 2))
+        v = torch.ones_like(gt)
+        if i % 2 == 0:
+            v.zero_()
+            v[0, 2, 0] = 1
+        im = torch.ones_like(gt) * (0.8 if i % 2 else -0.1)
+        mask = torch.zeros((4, 2), dtype=torch.bool)
+        mask[2:] = True
+        items.append(
+            dict(
+                image=im,
+                target=gt,
+                valid=v,
+                mask=mask,
+                has_bf=i < 133,
+                has_jt=i >= 133,
+                fixed_index=i,
+                stroke_reference={},
+            )
+        )
+    monkeypatch.setattr(train, "validation_card", lambda *a, **kw: b"unit test card")
+    stats, _ = train.validate(
+        FixedProbe(), DataLoader(items, batch_size=2), torch.device("cpu"), 10, 1
+    )
+    rgb, historic, old = 0.0, 0.0, 0.0
+    for start in range(0, len(items), 2):
+        b = default_collate(items[start : start + 2])
+        pred, gt = b["image"], b["target"]
+        active = b["valid"].bool() & b["mask"][:, None]
+        num = (
+            (
+                F.smooth_l1_loss(pred, gt, reduction="none", beta=0.01)
+                * torch.where(pred < gt, 1.5, 1.0)
+                * active
+            )
+            .flatten(1)
+            .sum(1)
+        )
+        count = active.flatten(1).sum(1)
+        rgb += float(num.sum() / (count.sum() + 0.01)) * len(pred)
+        old += float((num / (count + 0.01)).sum())
+        historic += float((((pred - gt).abs() * active).flatten(1).sum(1) / (count + 0.01)).sum())
+    assert stats["components"]["RGB"] == pytest.approx(rgb / 229, abs=1e-7)
+    assert stats["objective"] == pytest.approx(rgb / 229, abs=1e-7)
+    assert stats["loss"] == pytest.approx(historic / 229, abs=1e-7)
+    assert abs(stats["objective"] - old / 229) > 0.1
+
+
+def test_reject_retired_rgb_protocol_for_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(train, "check_inputs", shim)
+    monkeypatch.setattr(train, "datasets", lambda *args: (TinyRecords(), TinyRecords(True)))
+    args = train.parser().parse_args(["--resume", "--device", "cpu", "--output", str(tmp_path)])
+    torch.save(
+        {"version": "runb-v7-single-forward-1", "signature": {}}, tmp_path / "checkpoint-last.pth"
+    )
+    with pytest.raises(ValueError, match="compatible v7 checkpoint"):
+        train.fit(args, 0, 1, torch.device("cpu"))
