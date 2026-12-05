@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader
 
 from data.dual_dataset import DualDataset
-from data.v7_dataset import V7TrainDataset
+from data.v7_dataset import BF_MASK_REGIONS, V7TrainDataset
 from data.v7_sampler import ModeSampler, epoch_draw_count
 from stroke_extraction import RGB_PARENT_SHA256, V3_TEACHER_SHA256, weight_files
 from stroke_extraction.regions import FrozenStrokeRegions
@@ -27,7 +27,7 @@ from util.pen_loss import full_glyph_loss, pixel_domain
 from util.runb_data import fixed_counts, validation_files
 from util.v7_loss import configure_v7, detached_parts, local_batch_objective, teacher_row
 from util.v7_preview import card, png
-from util.v7_stroke_card import validation_card
+from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
 VERSION = "runb-v7-rgb-local-batch-2"
@@ -97,7 +97,7 @@ def generator(args, state=None):
     if state is None:
         state = read_rgb_checkpoint(args.parent)["model"]
     model.load_state_dict(state, strict=True)
-    teacher = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True)
+    teacher = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True, bf_only=True)
     return configure_v7(model, teacher)
 
 
@@ -285,6 +285,9 @@ def fit(args, rank, world, device):
                 dict(
                     **signature,
                     optimizer="AdamW",
+                    bf_mask_regions_per_glyph=BF_MASK_REGIONS,
+                    bf_short_glyph_policy="use_all_available",
+                    jt_training_preview="bf_only_inside_actual_patch_mask",
                     betas=[0.9, 0.999],
                     weight_decay=0.1,
                     layer_decay=0.8,
@@ -387,16 +390,16 @@ def fit(args, rank, world, device):
                 for i in range(len(im)) if rank == 0 else ():
                     slot = slots.get(start + i * world)
                     if slot is not None:
-                        local["train_previews"][slot] = png(
-                            card(
-                                batch,
-                                i,
-                                pred,
-                                regions[i],
-                                raw.patch_size,
-                                caption=f"Epoch {epoch + 1:02d}   #{slot + 1}/{len(slots)}   |   ",
+                        caption = f"Epoch {epoch + 1:02d}   #{slot + 1}/{len(slots)}   |   "
+                        if batch["mode"][i] == "JT":
+                            blob = jt_training_card(
+                                batch, i, pred, raw.stroke_regions, raw.patch_size, caption
                             )
-                        )
+                        else:
+                            blob = png(
+                                card(batch, i, pred, regions[i], raw.patch_size, caption=caption)
+                            )
+                        local["train_previews"][slot] = blob
                 local["component_sums"] = [
                     a + b for a, b in zip(local["component_sums"], part_sums.tolist())
                 ]

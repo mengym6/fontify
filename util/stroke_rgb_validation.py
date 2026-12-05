@@ -79,7 +79,8 @@ def collect_quality(metrics, pred, target, valid, domains, has_jt_parts):
             metrics.add(name, common, int((denom & mask).sum()))
     bf_counts = domains.bf_counts.sum(0)
     metrics.add("BF_match_coverage", bf_counts[0], bf_counts[1])
-    metrics.add("JT_match_coverage", (domains.matched & has_jt_parts).sum(), has_jt_parts.sum())
+    if has_jt_parts is not None:
+        metrics.add("JT_match_coverage", (domains.matched & has_jt_parts).sum(), has_jt_parts.sum())
 
 
 def validation_views(raw, batch, image, target, valid, epoch, metrics):

@@ -172,7 +172,7 @@ def _missing_on_gen(base, grid_xy, stages, segments, matched_bf, font_path):
     return image
 
 
-def stroke_layers(pipe, sample, result, added=None):
+def stroke_layers(pipe, sample, result, added=None, *, bf_only=False):
     from util.calli_labels import BF_CLASSES, JT_CLASSES
     from stroke_extraction.pair import SIZE, polygon_mask
     refs = sample["refs"]
@@ -181,19 +181,24 @@ def stroke_layers(pipe, sample, result, added=None):
     missing_stages = []
     matched_bf = np.zeros((SIZE, SIZE), dtype=bool)
     for i,v in enumerate(refs):
+        if bf_only and v["level"] != "BF":
+            continue
         j=0 if v['level']=='BF' else 2
         color=(COLORS[i] if i<len(COLORS) else tuple(round(255*c) for c in colorsys.hsv_to_rgb((i*.618034)%1,.65,.75)))
         name=(BF_CLASSES if j==0 else JT_CLASSES)[v['class_id']]
         legend.append((color,f"{i+1} {name}"))
-        layers[j].append((polygon_mask([v['polygon']],(448,448),(448,448)),color))
+        native = (sample["native_regions"][i] if "native_regions" in sample else
+                  polygon_mask([v['polygon']],(448,448),(448,448)))
+        layers[j].append((native,color))
         m=matched[v['id']]
         if m['status']=='matched':
-            region=m['target_mask'] if j==0 else polygon_mask(m['target_polygons'],(448,448),(448,448))
+            region = m['target_mask'] if j==0 else polygon_mask(m['target_polygons'],(448,448),(448,448))
             layers[j+1].append((region,color))
             if j == 0:
                 matched_bf |= region.astype(bool)
         elif j == 0 and m['status'] == 'missing' and m.get('expected_polygon') is not None:
-            expected = polygon_mask([m['expected_polygon']], (448, 448))
+            expected = (sample["regions"][i] if "native_regions" in sample else
+                        polygon_mask([m['expected_polygon']], (448, 448)))
             missing_stages.append((i + 1, expected))
     missing_segments = [item['target_mask'] for item in result.get('missing_segments', ())]
     gt_to_gen_xy = result.get("gt_to_gen_xy")
@@ -210,39 +215,79 @@ def stroke_layers(pipe, sample, result, added=None):
                                 gt_to_gen_xy=gt_to_gen_xy, matched_bf=matched_bf)
 
 def stroke_section(gt, gen, layers, legend, provenance, font_path, *,
-                   missing_stages=(), missing_segments=(), gt_to_gen_xy=None, matched_bf=None):
+                   missing_stages=(), missing_segments=(), gt_to_gen_xy=None, matched_bf=None,
+                   support=None, bf_only=False, has_bf=True):
     """The v6.3 four panels and legend, shared by both versions."""
     nrows = max(1, (len(legend) + 4) // 5)
     visible_segments = (_visible_missing_segments(missing_segments, gt_to_gen_xy, matched_bf)
                         if gt_to_gen_xy is not None else [])
+    if support is not None and gt_to_gen_xy is not None:
+        # Local defects are projected GT -> GEN. Drop projections outside the
+        # actual removed patches before counting or drawing them.
+        h, w = gt_to_gen_xy.shape[:2]
+        roi = cv2.resize(support.astype(np.uint8), (w,h), interpolation=cv2.INTER_NEAREST).astype(bool)
+        visible_segments = [m & roi for m in visible_segments if (m & roi).any()]
+        finite = np.isfinite(gt_to_gen_xy).all(axis=2)
+        xy = np.rint(np.where(finite[..., None], gt_to_gen_xy, 0)).astype(np.int64)
+        x,y = xy[...,0],xy[...,1]
+        allowed = (finite & (x>=0) & (x<w) & (y>=0) & (y<h) &
+                   roi[np.clip(y,0,h-1),np.clip(x,0,w-1)])
+        missing_stages = [(k,m & allowed) for k,m in missing_stages if (m & allowed).any()]
     has_missing = gt_to_gen_xy is not None and bool(missing_stages or visible_segments)
     missing_height = 30 if has_missing else 0
-    page = Image.new("RGB", (1060, 315 + missing_height + 29 * nrows), (245, 247, 249))
+    side = 288 if bf_only else 224
+    offset = side - 224
+    page = Image.new("RGB", (1060, 315 + offset + missing_height + 29 * (nrows if legend or not bf_only else 0)), (245, 247, 249))
     draw = ImageDraw.Draw(page)
     def title(x, y, text, size=19, color=(35, 48, 61)):
         draw.text((x, y), text, font=ImageFont.truetype(str(font_path), size), fill=color)
     def tile(x, y, side, caption, image):
         title(x, y, caption, 16)
-        page.paste(image.resize((side, side), Image.Resampling.LANCZOS), (x, y + 24))
+        stencil = None
+        if support is not None:
+            stencil = Image.fromarray(support.astype(np.uint8)*255).resize(image.size,Image.Resampling.NEAREST)
+            image = Image.composite(image, Image.new("RGB", image.size, "white"), stencil)
+            if bf_only:
+                # Magnify only the finished display, with one identical crop for GT/GEN.
+                # Inference and GT -> GEN registration have already used native coordinates.
+                left,top,right,bottom = stencil.getbbox()
+                box_side = min(image.width, max(right-left,bottom-top)+24)
+                origin_x = min(max(0,(left+right-box_side)//2), image.width-box_side)
+                origin_y = min(max(0,(top+bottom-box_side)//2), image.height-box_side)
+                box = (origin_x,origin_y,origin_x+box_side,origin_y+box_side)
+                image,stencil = image.crop(box),stencil.crop(box)
+        resized = image.resize((side, side), Image.Resampling.LANCZOS)
+        if stencil is not None:
+            # Clip interpolated pixels, antialiasing, outlines and dashes at the display resolution.
+            resized = Image.composite(resized,Image.new("RGB",(side,side),"white"),
+                                      stencil.resize((side,side),Image.Resampling.NEAREST))
+        page.paste(resized, (x, y+24))
 
-    title(18,0,"04   StrokeExtraction    同色对应同一 GT 区域；无标注或无匹配时只显示原字",19)
-    for col,(name,base,regions) in enumerate(zip(
-            ("GT 笔法标注","GEN 笔法识别","GT 结体标注","GEN 结体识别"),
-            (gt,gen,gt,gen),layers)):
+    if bf_only:
+        title(18,0,("遮盖内笔法对照 · 同范围放大" if support is not None else "整字笔法对照")
+              + ("    同色对应同一 GT 标注" if has_bf else "    无 BF 标注，未运行笔法识别"),19)
+        names = ("GT 笔法标注","GEN 笔法识别") if has_bf else ("GT 墨迹","GEN 墨迹")
+        panels = zip((121,651),names,(gt,gen),layers[:2])
+    else:
+        title(18,0,"04   StrokeExtraction    同色对应同一 GT 区域；无标注或无匹配时只显示原字",19)
+        panels = zip((18,278,538,798),("GT 笔法标注","GEN 笔法识别","GT 结体标注","GEN 结体识别"),
+                     (gt,gen,gt,gen),layers)
+    for col,(x,name,base,regions) in enumerate(panels):
         panel = _colored(base, regions)
         if col == 1 and has_missing:
             panel = _missing_on_gen(panel, gt_to_gen_xy, missing_stages, visible_segments, matched_bf, font_path)
-        tile(18+col*260,33,224,name,panel)
+        tile(x,33,side,name,panel)
     if has_missing:
         if missing_stages:
-            title(18,284,f"橙色虚线框 · 整阶段缺失 {len(missing_stages)}",16,MISSING_STAGE_COLOR)
+            label = "遮盖内未匹配阶段" if support is not None else "整阶段缺失"
+            title(18,284+offset,f"橙色虚线框 · {label} {len(missing_stages)}",16,MISSING_STAGE_COLOR)
         if visible_segments:
-            title(334 if missing_stages else 18,284,
+            title(334 if missing_stages else 18,284+offset,
                   f"蓝色虚线 · 局部缺损 {len(visible_segments)}",16,MISSING_SEGMENT_COLOR)
-        title(703,284,"少笔位置由 GT 配准到 GEN",16)
-    title(18,284 + missing_height,provenance,16)
+        title(703,284+offset,"少笔位置由 GT 配准到 GEN",16)
+    title(18,284 + offset + missing_height,provenance,16)
     for i,(color,name) in enumerate(legend):
-        x,y=18+(i%5)*206,315+missing_height+(i//5)*29
+        x,y=18+(i%5)*206,315+offset+missing_height+(i//5)*29
         draw.rectangle((x,y+3,x+14,y+17),fill=color);title(x+22,y,name,15)
     return page
 

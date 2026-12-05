@@ -96,6 +96,14 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     )
     monkeypatch.setattr(train, "check_inputs", shim)
     monkeypatch.setattr(train, "datasets", lambda *unused: (TinyRecords(), TinyRecords(True)))
+    # This integration fixture has no COCO source. The scoped recognizer is covered separately.
+    monkeypatch.setattr(
+        train,
+        "jt_training_card",
+        lambda b, i, p, t, patch, caption: train.png(
+            train.card(b, i, p, None, patch, caption=caption)
+        ),
+    )
     args = train.parser().parse_args(
         [
             "--device",

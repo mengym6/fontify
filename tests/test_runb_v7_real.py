@@ -10,7 +10,8 @@ from torch.utils.data import default_collate
 from data.v7_sampler import Draw
 from train_runb_v7 import check_inputs, datasets, generator, parser
 from util.pen_loss import full_glyph_loss, pixel_domain, region_pen_loss
-from util.v7_loss import mixed_objective
+from util.v7_loss import mixed_objective, teacher_row
+from stroke_extraction.regions import FrozenStrokeRegions
 
 
 @pytest.mark.skipif(
@@ -64,6 +65,21 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                     )
                     for p in net.parameters()
                 )
+            if regions[0] is not None:
+                # Disabling JT decoding cannot alter BF matching, anomaly attribution or the loss union.
+                jointly = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True)
+                jointly.pipeline = real_teacher.pipeline
+                teacher_input = torch.where(area, pred, gt) if mode == "JT" else pred
+                old = jointly(teacher_input, gt, teacher_row(batch, 0))
+                for k in ("bf", "bf_gt", "bf_extra", "bf_missing", "bf_matched", "bf_counts"):
+                    assert torch.equal(getattr(regions[0], k), getattr(old, k)), k
+                assert not regions[0].matched.any() and not regions[0].gen_parts.any()
+                with patch.object(
+                    real_teacher.pipeline.model.base,
+                    "jt_polygons",
+                    side_effect=AssertionError("v7 must not decode JT"),
+                ):
+                    real_teacher(teacher_input, gt, teacher_row(batch, 0))
             teacher.reset_mock()
             p = pred.detach().requires_grad_()
             # Exercise the actual VGG, actual frozen domains and actual image-domain gradients.

@@ -21,6 +21,8 @@ def font_path():
             raise FileNotFoundError(requested)
         return requested
     for path in (
+        str(Path(__file__).resolve().parents[1] / "fonts" / "LXGWWenKai-Regular.ttf"),
+        str(Path.home() / "Library/Fonts/LXGWWenKai-Regular.ttf"),
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
         "/System/Library/Fonts/PingFang.ttc",
@@ -81,13 +83,20 @@ def card(batch, i, pred, domains, patch_size, *, caption="", large=False):
 
     draw.rectangle((0, 0, width, 55), fill="#1b3443")
     label((margin, 3), f"{caption}{mode}   |   {ref}  /  {glyph}{component}", 20, "white")
-    label(
-        (margin, 32),
-        f"{author}  {identity}   |   BF {'yes' if has_bf else 'no'}   |   JT {'yes' if has_jt else 'no'}"
-        f"   |   Lower target masked {100 * area[len(gt) // 2 :].mean():.1f}%",
-        14,
-        "#d2e7ea",
-    )
+    pct = 100 * area[len(gt) // 2 :].mean()
+    if mode == "BF" and "bf_selected_ids" in batch:
+        selected = (batch["bf_selected_ids"][i] >= 0).sum(1).tolist()
+        available = batch["bf_available"][i].tolist()
+        metadata = (
+            f"{author} {identity}   |   BF regions  ref {selected[0]}/{available[0]}, "
+            f"target {selected[1]}/{available[1]}   |   masked {pct:.1f}%"
+        )
+    else:
+        metadata = (
+            f"{author}  {identity}   |   BF {'yes' if has_bf else 'no'}   |   "
+            f"JT {'yes' if has_jt else 'no'}   |   Lower target masked {pct:.1f}%"
+        )
+    label((margin, 32), metadata, 14, "#d2e7ea")
 
     def tile(n, name, x, y, h):
         left = margin + n * (side + gap)

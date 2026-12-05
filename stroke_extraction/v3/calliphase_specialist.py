@@ -105,7 +105,8 @@ class SpecialistPipeline(PairPipeline):
                 )
                 for i, prob in zip(indices[selection], exists.sigmoid().cpu().tolist()):
                     presence[i] = prob
-        polygons = self.jt_polygons(s, field[0]) if field is not None else {}
+        polygons = (self.jt_polygons(s, field[0]) if field is not None
+                    and any(ref["level"] == "JT" for ref in s["refs"]) else {})
         result = decode(s, masks, [], [], polygons, presence)
         extras = extra_components(extra[0, 0], s["gen"] > 0.5)
         registered = []

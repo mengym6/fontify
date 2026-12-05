@@ -11,6 +11,9 @@ from util.calli_labels import JT_CLASSES
 from util.dual_targets import load_cached_targets
 
 
+BF_MASK_REGIONS = 11
+
+
 def affine_row(image, target, semantic, translate, scale):
     """One affine in native square coordinates, before patch quantization."""
 
@@ -37,8 +40,25 @@ def _normalize(image):
 
 
 class V7TrainDataset(DualDataset):
-    def __init__(self, *args, augment_bf=True, color_jitter=False, **kwargs):
-        super().__init__(*args, is_train=True, pixel_masking=False, **kwargs)
+    def __init__(
+        self,
+        *args,
+        augment_bf=True,
+        color_jitter=False,
+        num_mask_annotations_bf=BF_MASK_REGIONS,
+        **kwargs,
+    ):
+        if num_mask_annotations_bf != BF_MASK_REGIONS:
+            raise ValueError(
+                "v7 BF masking uses 11 distinct annotation regions per glyph where available"
+            )
+        super().__init__(
+            *args,
+            is_train=True,
+            pixel_masking=False,
+            num_mask_annotations_bf=BF_MASK_REGIONS,
+            **kwargs,
+        )
         self.augment_bf, self.color_jitter = augment_bf, color_jitter
 
     def jt_component(self, row):
@@ -80,8 +100,15 @@ class V7TrainDataset(DualDataset):
             targets = [self._load_image(r["target_path"], is_target=True) for r in rows]
             grid = self.image_size // self.patch_size
             component_id, component = -1, ""
+            bf_ids = torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long)
+            bf_available = torch.zeros(2, dtype=torch.long)
             if mode == "BF":
-                layers = [self._bf_mask(r) for r in rows]
+                draws = [self._bf_mask(r, with_selection=True) for r in rows]
+                layers = []
+                for j, (layer, ids, available) in enumerate(draws):
+                    layers.append(layer)
+                    bf_ids[j, : len(ids)] = torch.tensor(ids)
+                    bf_available[j] = available
                 if self.augment_bf:
                     shift = int(self.image_size * 0.05)
                     translate = [random.randint(-shift, shift) for _ in range(2)]
@@ -122,6 +149,8 @@ class V7TrainDataset(DualDataset):
                 reference_path=top["target_path"],
                 has_bf=bottom["has_bf"],
                 has_jt=bottom["has_jt"],
+                bf_selected_ids=bf_ids,
+                bf_available=bf_available,
                 component_id=component_id,
                 component=component,
                 stroke_reference=self.stroke_reference(bottom, crop),

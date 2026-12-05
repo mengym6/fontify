@@ -163,7 +163,8 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
                               ("R_BF_missing_boost", full.bf_missing_boost),
                               ("E_global", full.edge), ("S_global", full.style), ("L_full", full.total)):
                 rgb_metrics.add(key, term * len(l1), len(l1))
-            collect_quality(rgb_metrics, pred, target, valid, domains, parts)
+            collect_quality(rgb_metrics, pred, target, valid, domains,
+                            None if getattr(region_teacher, "bf_only", False) else parts)
             views = validation_views(raw, batch, image, target, valid, epoch, rgb_metrics)
             if log_writer is not None or getattr(args, "vis_every_epoch", False) or getattr(args, "log_dir", None):
                 for i, sample_index in enumerate(batch["fixed_index"].tolist()):

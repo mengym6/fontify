@@ -20,22 +20,33 @@ def rgb_image(value):
 
 @torch.no_grad()
 def validation_card(batch, i, pred, teacher, patch_size, epoch, *, captured=None, archived=False):
-    # Complementary annotations are allowed only for display after checking
-    # the exact original scan bytes, just as in the v6.3 detailed renderer.
-    row = teacher_row(batch, i)
-    row["target_path"] = batch["target_path"][i : i + 1]
-    refs, added = display_references(teacher, row)
     gt = batch["target"][i : i + 1].to(pred.device)
     side = gt.shape[-1]
-    target = gt[:, :, side:]
-    gen = pred[i : i + 1, :, side:]
-    if captured and added is None:
+    target, gen = gt[:, :, side:], pred[i : i + 1, :, side:]
+    has_bf = bool(batch["has_bf"][i])
+    layers, legend, missing = [[], [], [], []], [], {}
+    added = None
+    if captured and has_bf:
         sample, result = captured[0]
     else:
-        sample, result = teacher.predict_references(
-            gen[0], target[0], refs, any(r["level"] == "BF" for r in refs)
+        row = teacher_row(batch, i)
+        meta = row["stroke_reference"]
+        refs = []
+        if has_bf:
+            refs = teacher._references(meta, 0, side)
+        elif meta.get("JT_annotation", [""])[0]:
+            # Legacy fixed pairs are single-label records. Preserve a genuine BF donor
+            # only after the native scan identity check; this never enters validation loss.
+            row["target_path"] = batch["target_path"][i : i + 1]
+            refs, added = display_references(teacher, row)
+        refs = [r for r in refs if r["level"] == "BF"]
+        has_bf = bool(refs)
+        if has_bf:
+            sample, result = teacher.predict_references(gen[0], target[0], refs, True)
+    if has_bf:
+        layers, legend, missing = stroke_layers(
+            teacher.pipeline, sample, result, added, bf_only=True
         )
-    layers, legend, missing = stroke_layers(teacher.pipeline, sample, result, added)
     provenance = (
         "来源：本轮已存 158 像素 GEN 预览重新识别，边界可能与原生输出不同。"
         if archived
@@ -43,7 +54,15 @@ def validation_card(batch, i, pred, teacher, patch_size, epoch, *, captured=None
     )
     font = font_path() or "DejaVuSans.ttf"
     strip = stroke_section(
-        rgb_image(target), rgb_image(gen), layers, legend, provenance, font, **missing
+        rgb_image(target),
+        rgb_image(gen),
+        layers,
+        legend,
+        provenance if has_bf else "无 BF 标注，显示实际 GT 和 GEN 墨迹，未调用提取器。",
+        font,
+        bf_only=True,
+        has_bf=has_bf,
+        **missing,
     )
     top = Image.fromarray(
         card(batch, i, pred, None, patch_size, large=True, caption=f"Epoch {epoch + 1:02d}   |   ")
@@ -80,3 +99,61 @@ def archived_prediction(blob, batch):
         / 255
     )
     return ((v - v.new_tensor(MEAN)[:, None, None]) / v.new_tensor(STD)[:, None, None])[None]
+
+
+@torch.no_grad()
+def jt_training_card(batch, i, pred, teacher, patch_size, caption):
+    """Independent display-only teacher pass on the real masked lower glyph."""
+    from stroke_extraction.masked_preview import recognize_masked_bf
+    from util.pen_loss import pixel_domain
+
+    gt = batch["target"][i : i + 1]
+    pixels = pixel_domain(batch["mask"][i : i + 1], gt, patch_size)
+    side = gt.shape[-1]
+    support = (
+        (pixels & batch["valid"][i : i + 1].bool().all(1, keepdim=True))[0, 0, side:].cpu().numpy()
+    )
+    top = Image.fromarray(card(batch, i, pred, None, patch_size, large=True, caption=caption))
+    if not support.any():
+        return png(np.asarray(top))  # no in-scope pixels, no recognition
+    target = gt[0, :, side:].to(pred.device)
+    gen = pred[i, :, side:]
+    has_label = bool(batch["has_bf"][i])
+    layers, legend, missing = [[], [], [], []], [], {}
+    has_bf = False
+    if has_label:
+        refs = teacher._references(teacher_row(batch, i)["stroke_reference"], 0, side)
+        devices = [gen.device.index] if gen.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            sample, result = recognize_masked_bf(teacher, gen, target, support, refs)
+        has_bf = bool(len(sample["bf_indices"]))
+        if has_bf:
+            layers, legend, missing = stroke_layers(teacher.pipeline, sample, result, bf_only=True)
+    if has_bf:
+        note = "只在实际遮盖内配对笔法 GT 与 GEN，仅用于展示。"
+    elif has_label:
+        note = "遮盖内没有可配对的 BF 墨迹，未运行笔法识别。"
+    else:
+        note = "此字无 BF 标注，显示遮盖内的实际 GT 和 GEN 墨迹，未调用提取器。"
+    stencil = Image.fromarray(support.astype(np.uint8) * 255)
+
+    def masked_image(t):
+        picture = rgb_image(t[None])
+        return Image.composite(picture, Image.new("RGB", picture.size, "white"), stencil)
+
+    strip = stroke_section(
+        masked_image(target),
+        masked_image(gen),
+        layers,
+        legend,
+        note,
+        font_path() or "DejaVuSans.ttf",
+        support=support,
+        bf_only=True,
+        has_bf=has_bf,
+        **missing,
+    )
+    page = Image.new("RGB", (top.width, top.height + strip.height), "white")
+    page.paste(top)
+    page.paste(strip, (0, top.height))
+    return png(np.asarray(page))

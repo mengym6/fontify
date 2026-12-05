@@ -84,7 +84,8 @@ def _ink(image):
 class FrozenStrokeRegions:
     """Separate per-rank inference object, excluded from Fontify optimizer and checkpoints."""
 
-    def __init__(self, weights, data_root, *, capture_matched=False):
+    def __init__(self, weights, data_root, *, capture_matched=False, bf_only=False):
+        self.bf_only = bf_only
         self.capture_matched = capture_matched
         self.weights = Path(weights)
         self.annotations = InstanceRenderer(data_root)
@@ -93,13 +94,13 @@ class FrozenStrokeRegions:
     def _references(self, meta, index, side):
         crop = meta["crop"][index].tolist()
         geometry = meta["geometry"][index]
-        slots = {
+        slots = {} if getattr(self, "bf_only", False) else {
             int(key): i
             for i, key in enumerate(meta["jt_ids"][index].tolist())
             if key >= 0
         }
         refs = []
-        for level in ("BF", "JT"):
+        for level in (("BF",) if getattr(self, "bf_only", False) else ("BF", "JT")):
             source = meta[level + "_annotation"][index]
             if not source:
                 continue
@@ -177,12 +178,14 @@ class FrozenStrokeRegions:
     @torch.no_grad()
     def __call__(self, prediction, target, labels, *, capture=None):
         device = prediction.device
-        self._ensure_pipeline(device)
         batch, _, height, side = prediction.shape
         if height != 2 * side or side != 448:
             raise ValueError("StrokeExtraction requires the 896 x 448 Run B canvas")
         meta = labels["stroke_reference"]
-        k = (labels["instance_valid"] if "instance_valid" in labels else meta["jt_ids"]).shape[1]
+        if getattr(self, "bf_only", False):
+            k = 0  # The BF-only path does not allocate or transfer four unused 448x448 JT planes.
+        else:
+            k = (labels["instance_valid"] if "instance_valid" in labels else meta["jt_ids"]).shape[1]
         bf = np.zeros((batch, 1, side, side), dtype=bool)
         bf_matched = np.zeros_like(bf) if getattr(self, "capture_matched", False) else None
         bf_gt = np.zeros_like(bf)
@@ -192,14 +195,16 @@ class FrozenStrokeRegions:
         gen_parts = np.zeros((batch, k, side, side), dtype=np.uint8)
         gt_parts = np.zeros_like(gen_parts)
         matched = np.zeros((batch, k), dtype=bool)
-        joint_missing = getattr(self.pipeline, "joint_missing", False)
         with torch.autocast(device_type=device.type, enabled=False):
             for i in range(batch):
                 has_bf = bool(labels["has_bf"][i])
+                if getattr(self, "bf_only", False) and not has_bf:
+                    continue
                 refs = self._references(meta, i, side)
                 if not has_bf:
                     refs = [r for r in refs if r["level"] != "BF"]
                 sample, result = self.predict_references(prediction[i, :, side:], target[i, :, side:], refs, has_bf)
+                joint_missing = getattr(self.pipeline, "joint_missing", False)
                 wh = sample["wh"]
                 if capture is not None:
                     capture.append((sample, result))

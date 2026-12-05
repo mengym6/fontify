@@ -236,7 +236,7 @@ class DualDataset(Dataset):
             )
         return image
 
-    def _bf_mask(self, pair):
+    def _bf_mask(self, pair, *, with_selection=False):
         path = self.root / pair["bf_semantic_mask_path"]
         layers = np.load(path, allow_pickle=False)
         if layers.ndim != 3 or layers.shape[1:] != (self.image_size, self.image_size):
@@ -246,7 +246,18 @@ class DualDataset(Dataset):
         selected = random.sample(
             range(len(layers)), min(self.num_mask_annotations_bf, len(layers))
         )
-        return np.any(layers[selected] > 0, axis=0).astype(np.uint8)
+        drawn = layers[selected] > 0
+        merged = drawn.any(axis=0).astype(np.uint8)
+        if not with_selection:
+            return merged
+        # The cache seals the native COCO annotation ID for each NPY layer.
+        ids = self._cache_metadata["bf_coordinate_audit"]["records"][pair["target_path"]]["annotation_ids"]
+        if len(ids) != len(layers) or not drawn.reshape(len(selected), -1).any(1).all():
+            raise ValueError(f"Invalid BF layer/annotation mapping: {path}")
+        selected_ids = [ids[j] for j in selected]
+        if len(set(selected_ids)) != len(selected):
+            raise ValueError(f"Repeated BF annotation ID: {path}")
+        return merged, selected_ids, len(ids)
 
     def _semantic_mask(self, upper, lower):
         if upper is None or lower is None:

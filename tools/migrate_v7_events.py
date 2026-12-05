@@ -59,7 +59,7 @@ def worker_init(root, weights, threads):
         fixed_pair_path=root / "val_pairs_fixed_clean.json",
         stroke_references=True,
     )
-    TEACHER = FrozenStrokeRegions(weights, root)
+    TEACHER = FrozenStrokeRegions(weights, root, bf_only=True)
     ROWS = {}
 
 
