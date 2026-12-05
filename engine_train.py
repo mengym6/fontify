@@ -476,7 +476,8 @@ def train_one_epoch(model: torch.nn.Module,
             metric_logger.update(jieti_shield=jieti_reduce["shield"])
             if getattr(args, "dual_view", False):
                 if "R_global" in jieti_extra:
-                    for key in ("R_pen", "E_pen", "S_pen", "R_global", "E_global", "S_global", "R_BF"):
+                    for key in ("R_pen", "E_pen", "S_pen", "R_global", "E_global", "S_global", "R_BF",
+                                "R_BF_extra", "R_BF_missing"):
                         rgb_detail[key] = misc.all_reduce_mean(jieti_extra[key].detach().item())
                     metric_logger.update(**rgb_detail)
                 for key in ("L_pen", "L_full", "L_H"):

@@ -129,6 +129,8 @@ def get_args_parser():
                         help='BF polygon pixels union background; pixel reconstruction')
     parser.add_argument('--stroke-region-weights', '--stroke_region_weights', default=None,
                         help='Frozen CalliPhase teacher weights for regional Run B supervision')
+    parser.add_argument('--bf-extra-ink-weight', type=float, default=1.0,
+                        help='F2 local BF excess-ink weight; missing ink stays at 1')
     parser.add_argument('--dual_target_cache', default=None,
                         help='448 JT 实例/text 层缓存目录')
     parser.add_argument('--dual_calibration_json', default=None,
@@ -429,6 +431,7 @@ def main(args, ds_init):
         from tools.dual_view_protocol import validate_training_inputs
         validate_training_inputs(args)
         model = models_train.__dict__[args.model](dual_view=True)
+        model.bf_extra_ink_weight = args.bf_extra_ink_weight
         model.f1_only_epochs = args.f1_only_epochs
         model.f1_full_probability = args.f1_full_probability
         if args.stroke_region_weights:

@@ -15,7 +15,7 @@ from util.pen_loss import masked_mean, pixel_domain, region_pen_loss
 class Metrics:
     """Keep numerator and denominator until all validation shards have finished."""
 
-    names = ("R_global", "R_BF", "E_global", "S_global", "L_full",
+    names = ("R_global", "R_BF", "R_BF_extra", "R_BF_missing", "E_global", "S_global", "L_full",
              "R_pen", "E_pen", "S_pen", "L_pen", "F1_masked_L1",
              "F1_BF_masked_L1", "F1_random_masked_L1", "background_L1",
              "far_background_brightness", "BF_foreground_L1", "BF_background_L1",

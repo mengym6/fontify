@@ -19,6 +19,8 @@ class PenLoss(NamedTuple):
     edge: torch.Tensor
     adv: torch.Tensor
     bf_local: torch.Tensor
+    bf_extra: torch.Tensor
+    bf_missing: torch.Tensor
 
 
 def pixel_error(kind, pred, target):
@@ -46,7 +48,8 @@ def masked_mean(error, mask):
     return (error * mask).sum((1, 2, 3)) / (mask.sum((1, 2, 3)) + EPS)
 
 
-def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight):
+def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight,
+           bf_extra=None, bf_missing=None):
     def vgg_input(canvas):
         return F.interpolate(canvas, size=(224, 224), mode="bilinear",
                              align_corners=False, antialias=True)
@@ -55,7 +58,10 @@ def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight):
     _, edge_weight = model.get_dynamic_loss_weights(epoch)
     total = (pixel + getattr(model, "style_weight", 1.0) * style
              + edge_weight * edge + bf_weight * local)
-    return PenLoss(total, pixel, style, edge, pred.new_zeros(()), local)
+    zero = pred.new_zeros(())
+    return PenLoss(total, pixel, style, edge, zero, local,
+                   zero if bf_extra is None else bf_extra,
+                   zero if bf_missing is None else bf_missing)
 
 
 def region_pen_loss(model, pred, target, support, valid, epoch):
@@ -83,10 +89,21 @@ def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_
         union = full & bf.bool() & has_bf.to(pred.device).bool()[:, None, None, None]
         rgb_error = pixel_error("smoothl1", pg, gt)
         pixel = (rgb_error * valid_rgb).sum() / (valid_rgb.sum() + 1e-2)
-        local = masked_mean(rgb_error.mean(1, keepdim=True), union).mean()
+        # Normalization has positive channel scales, so the sign also holds in RGB.
+        # Both directions use the SAME original union area, including zero errors.
+        extra_ink = pg < gt
+        extra_error = torch.where(extra_ink, rgb_error, 0.0)
+        missing_error = torch.where(extra_ink, 0.0, rgb_error)
+        bf_extra = masked_mean(extra_error.mean(1, keepdim=True), union).mean()
+        bf_missing = masked_mean(missing_error.mean(1, keepdim=True), union).mean()
+        k = getattr(model, "bf_extra_ink_weight", 1.0)
+        # Keep the original reduction order exactly when k=1.
+        local_error = torch.where(extra_ink, k * rgb_error, rgb_error)
+        local = masked_mean(local_error.mean(1, keepdim=True), union).mean()
         edge = masked_mean((model.improved_edge_detection(torch.where(full, pg, gt))
                             - model.improved_edge_detection(gt)).abs(), full).mean()
-        return _terms(model, pred, target, pixel, edge, local, epoch, bf_weight)
+        return _terms(model, pred, target, pixel, edge, local, epoch, bf_weight,
+                      bf_extra, bf_missing)
 
 
 @contextmanager

@@ -25,6 +25,8 @@ VAL_IMAGE_LIMIT=76
 if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then
     PREFLIGHT_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
     TRAIN_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
+    PREFLIGHT_MODE+=(--bf-extra-ink-weight "${BF_EXTRA_INK_WEIGHT:-1.0}")
+    TRAIN_MODE+=(--bf-extra-ink-weight "${BF_EXTRA_INK_WEIGHT:-1.0}")
     REGION_CALIBRATION_SUFFIX="_stroke_rgb_b"
     VAL_IMAGE_LIMIT=40
 fi

@@ -149,6 +149,7 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
             )
             region_j += details["per_sample"].sum()
             for key, term in (("R_global", full.pixel), ("R_BF", full.bf_local),
+                              ("R_BF_extra", full.bf_extra), ("R_BF_missing", full.bf_missing),
                               ("E_global", full.edge), ("S_global", full.style), ("L_full", full.total)):
                 rgb_metrics.add(key, term * len(l1), len(l1))
             collect_quality(rgb_metrics, pred, target, valid, domains, parts)

@@ -749,6 +749,8 @@ def region_protocol(args):
         return None
     from stroke_extraction import BF_WEIGHT, V3_BF_MISSING_SUPPORT, V3_BRANCH_FILE, weight_files
 
+    k = float(getattr(args, "bf_extra_ink_weight", 1.0))
+    _positive(k, "bf_extra_ink_weight")
     directory = Path(weights)
     protocol = {
         "definition": "runb-rgb-b-global-local-v2",
@@ -756,6 +758,11 @@ def region_protocol(args):
         "teacher_sha256": hash_files(weight_files(directory)),
         "pixel_masking": bool(getattr(args, "dual_pixel_mask", False)),
     }
+    if k != 1.0:
+        protocol["bf_directional_loss"] = {
+            "extra_weight": k, "missing_weight": 1.0,
+            "normalization": "shared-bf-union-per-glyph-rgb-mean",
+        }
     if (directory / V3_BRANCH_FILE).is_file():
         protocol["bf_missing_support"] = V3_BF_MISSING_SUPPORT
     return protocol
@@ -925,6 +932,7 @@ def calibrate(args):
     )
     if getattr(args, "stroke_region_weights", None):
         model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
+        model.bf_extra_ink_weight = getattr(args, "bf_extra_ink_weight", 1.0)
     warm = checkpoint.get("dual_warmup", {})
     if (
         warm.get("status") != "validated"
@@ -1025,6 +1033,56 @@ def calibrate(args):
             indent=2,
         )
     )
+
+
+def remeasure_fixed(args):
+    """Measure an explicitly frozen coefficient set without fitting other losses."""
+    from tools.dual_gradient_probe import measure_batches
+
+    prior = validate_calibration(args.prior_calibration)
+    hashes = current_hashes(args)
+    # This mode allows only the regional loss protocol to differ. Reuse is not
+    # a way to carry coefficients across a new dataset, warm-up or evaluation.
+    for name, digest in hashes.items():
+        if name != "stroke_regions" and prior.get(name) != digest:
+            raise ValueError(f"fixed coefficient input changed: {name}")
+    samples = check_samples(args.samples, args)
+    check_eval_inputs(args, hashes)
+    sidecar = read_json(args.checkpoint + ".json")
+    if sidecar.get("status") != "validated":
+        raise ValueError("validated warm-up required")
+    weights = {key: prior[key] for key in ("lambda_full", "w_j", "w_h", "coef")}
+    dataset = build_dataset(args)
+    model, checkpoint = load_dual_model(args.checkpoint, args.device, args.seed)
+    warm = checkpoint.get("dual_warmup", {})
+    for name in ("parent_checkpoint_sha256", "sample_manifest_sha256",
+                 "train_manifest_sha256", "target_cache_sha256"):
+        if sidecar.get(name) != hashes[name] or warm.get(name) != hashes[name]:
+            raise ValueError(f"fixed coefficient warm-up mismatch: {name}")
+    model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
+    model.bf_extra_ink_weight = args.bf_extra_ink_weight
+    apply_weights(model, weights)
+    records = measure_batches(model, dataset, samples, args.device, epoch=0)
+    stage = save_calibration_stage(args.output, "fixed_remeasurement", records,
+                                   hashes, weights)
+    summaries = weight_summary(records, weights)
+    for group in ("jt", "bf_only", "mixed"):
+        for module in ("vit", "decoder"):
+            _positive(summaries[group][module]["norms"]["base"]["mean"],
+                      f"{group}/{module}/base")
+    result = {
+        "schema": SCHEMA, "purpose": "training", "status": "validated",
+        "coefficient_policy": "fixed-prior-remeasured-not-refitted",
+        "prior_calibration_sha256": sha256_file(args.prior_calibration),
+        "edge_weight": 0, "train_mode": True, "autocast": "bfloat16",
+        "norm_rule": "ratio_of_mean_batch_norms",
+        "ratio_targets_enforced": False,
+        "validation": "same input hashes; finite measured gradient matrices; nonzero base gradients",
+        "measurement_stage_files": {"fixed_remeasurement": stage},
+        "summary": summaries, **weights, **hashes,
+    }
+    write_new_json(args.output, result)
+    print(json.dumps({"status": "fixed_coefficients_remeasured", **weights}))
 
 
 def preflight(args):
@@ -1138,6 +1196,7 @@ def validate_training_inputs(args):
         checkpoint=args.finetune,
         parent_checkpoint=args.dual_parent_checkpoint,
         stroke_region_weights=getattr(args, "stroke_region_weights", None),
+        bf_extra_ink_weight=getattr(args, "bf_extra_ink_weight", 1.0),
         dual_pixel_mask=getattr(args, "dual_pixel_mask", False),
         fixed_pair_path=args.fixed_pair_path,
         eval_coef=args.dual_eval_calibration_json,
@@ -1166,14 +1225,15 @@ def validate_training_inputs(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("samples", "warmup", "calibrate", "preflight"):
+    for command in ("samples", "warmup", "calibrate", "remeasure-fixed", "preflight"):
         sub = commands.add_parser(command)
         sub.add_argument("--data-path", required=True)
         sub.add_argument("--json-path", nargs="+", required=True)
         sub.add_argument("--target-cache", required=True)
         sub.add_argument("--seed", type=int, default=0)
-        if command in ("calibrate", "preflight"):
+        if command in ("calibrate", "remeasure-fixed", "preflight"):
             sub.add_argument("--stroke-region-weights")
+            sub.add_argument("--bf-extra-ink-weight", type=float, default=1.0)
             sub.add_argument("--dual-pixel-mask", action="store_true")
         if command == "samples":
             sub.add_argument("--targets", type=int, default=96)
@@ -1185,12 +1245,14 @@ def main():
             sub.add_argument("--device", default="cuda")
         if command == "warmup":
             sub.add_argument("--batch-size", type=int, default=2)
-        if command in ("calibrate", "preflight"):
+        if command in ("calibrate", "remeasure-fixed", "preflight"):
             sub.add_argument("--parent-checkpoint", required=True)
             sub.add_argument("--val-json-path", nargs="+", required=True)
             sub.add_argument("--fixed-pair-path", required=True)
             sub.add_argument("--eval-coef", required=True)
             sub.add_argument("--s-baseline", required=True)
+        if command == "remeasure-fixed":
+            sub.add_argument("--prior-calibration", required=True)
         if command == "preflight":
             sub.add_argument("--calibration", required=True)
         else:
@@ -1202,6 +1264,7 @@ def main():
         "samples": create_samples,
         "warmup": warmup,
         "calibrate": calibrate,
+        "remeasure-fixed": remeasure_fixed,
         "preflight": preflight,
     }[args.command](args)
 

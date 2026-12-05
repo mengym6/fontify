@@ -998,7 +998,8 @@ class Fontify(nn.Module):
         if region_teacher is not None:
             extra.update(R_pen=pen.pixel, E_pen=pen.edge, S_pen=pen.style,
                          R_global=full.pixel, E_global=full.edge, S_global=full.style,
-                         R_BF=full.bf_local)
+                         R_BF=full.bf_local, R_BF_extra=full.bf_extra,
+                         R_BF_missing=full.bf_missing)
             full_pixel = full.pixel + BF_WEIGHT * full.bf_local
         if probe_rgb:
             from util.pen_loss import rgb_gradient_diagnostics

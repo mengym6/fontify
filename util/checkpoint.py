@@ -108,6 +108,7 @@ def build_checkpoint_model(checkpoint, architecture=None, model_module=None):
     model = getattr(model_module, architecture)(dual_view=dual)
     model.fusion_lambda = args.get("fusion_lambda", 0.5)
     if dual:
+        model.bf_extra_ink_weight = args.get("bf_extra_ink_weight", 1.0)
         model.f1_only_epochs = args.get("f1_only_epochs", 0)
         model.f1_full_probability = args.get("f1_full_probability", 0.1)
         model.checkpoint_f1_only = (
