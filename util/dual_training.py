@@ -142,7 +142,11 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
             domains = region_teacher(pred, target, batch)
             has_bf = batch["has_bf"].to(device)
             parts = batch["instance_valid"].to(device) & has_jt[:, None]
-            full = full_glyph_loss(raw, pred, target, valid, domains.bf, has_bf, epoch)
+            full = full_glyph_loss(
+                raw, pred, target, valid, domains.bf, has_bf, epoch,
+                bf_extra_domain=getattr(domains, "bf_extra", None),
+                bf_missing_domain=getattr(domains, "bf_missing", None),
+            )
             _, details, _ = raw.dual_jieti_loss(
                 pred, target, None, parts & domains.matched, has_jt,
                 region_masks=(domains.gen_parts, domains.gt_parts),
@@ -150,6 +154,9 @@ def evaluate_dual(data_loader, model, device, epoch, args, log_writer=None):
             region_j += details["per_sample"].sum()
             for key, term in (("R_global", full.pixel), ("R_BF", full.bf_local),
                               ("R_BF_extra", full.bf_extra), ("R_BF_missing", full.bf_missing),
+                              ("R_global_extra", full.global_extra), ("R_global_missing", full.global_missing),
+                              ("R_BF_extra_boost", full.bf_extra_boost),
+                              ("R_BF_missing_boost", full.bf_missing_boost),
                               ("E_global", full.edge), ("S_global", full.style), ("L_full", full.total)):
                 rgb_metrics.add(key, term * len(l1), len(l1))
             collect_quality(rgb_metrics, pred, target, valid, domains, parts)

@@ -751,6 +751,12 @@ def region_protocol(args):
 
     k = float(getattr(args, "bf_extra_ink_weight", 1.0))
     _positive(k, "bf_extra_ink_weight")
+    global_k = float(getattr(args, "f2_extra_ink_weight", 1.0))
+    defect_k = float(getattr(args, "bf_defect_ink_weight", 1.0))
+    _positive(global_k, "f2_extra_ink_weight")
+    _positive(defect_k, "bf_defect_ink_weight")
+    if defect_k != 1.0 and k != 1.0:
+        raise ValueError("regional BF weighting requires uniform bf_extra_ink_weight=1")
     directory = Path(weights)
     protocol = {
         "definition": "runb-rgb-b-global-local-v2",
@@ -763,6 +769,20 @@ def region_protocol(args):
             "extra_weight": k, "missing_weight": 1.0,
             "normalization": "shared-bf-union-per-glyph-rgb-mean",
         }
+    if defect_k != 1.0:
+        from stroke_extraction import BF_DEFECT_SUPPORT
+        policy = getattr(args, "bf_overlap_policy", "independent")
+        if policy not in ("independent", "extra", "missing"):
+            raise ValueError(f"Unknown BF overlap policy: {policy}")
+        protocol["bf_defect_directional_loss"] = {
+            "extra_region_extra_weight": defect_k,
+            "missing_region_missing_weight": defect_k,
+            "other_weight": 1.0, "support": BF_DEFECT_SUPPORT,
+            "overlap_policy": policy,
+            "normalization": "shared-bf-union-per-glyph-rgb-mean",
+        }
+    if global_k != 1.0:
+        protocol["f2_global_directional_loss"] = {"extra_weight": global_k, "missing_weight": 1.0}
     if (directory / V3_BRANCH_FILE).is_file():
         protocol["bf_missing_support"] = V3_BF_MISSING_SUPPORT
     return protocol
@@ -933,6 +953,9 @@ def calibrate(args):
     if getattr(args, "stroke_region_weights", None):
         model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
         model.bf_extra_ink_weight = getattr(args, "bf_extra_ink_weight", 1.0)
+        model.bf_defect_ink_weight = getattr(args, "bf_defect_ink_weight", 1.0)
+        model.bf_overlap_policy = getattr(args, "bf_overlap_policy", "independent")
+        model.f2_extra_ink_weight = getattr(args, "f2_extra_ink_weight", 1.0)
     warm = checkpoint.get("dual_warmup", {})
     if (
         warm.get("status") != "validated"
@@ -1061,6 +1084,9 @@ def remeasure_fixed(args):
             raise ValueError(f"fixed coefficient warm-up mismatch: {name}")
     model.enable_stroke_regions(args.stroke_region_weights, args.data_path)
     model.bf_extra_ink_weight = args.bf_extra_ink_weight
+    model.bf_defect_ink_weight = getattr(args, "bf_defect_ink_weight", 1.0)
+    model.bf_overlap_policy = getattr(args, "bf_overlap_policy", "independent")
+    model.f2_extra_ink_weight = getattr(args, "f2_extra_ink_weight", 1.0)
     apply_weights(model, weights)
     records = measure_batches(model, dataset, samples, args.device, epoch=0)
     stage = save_calibration_stage(args.output, "fixed_remeasurement", records,
@@ -1197,6 +1223,9 @@ def validate_training_inputs(args):
         parent_checkpoint=args.dual_parent_checkpoint,
         stroke_region_weights=getattr(args, "stroke_region_weights", None),
         bf_extra_ink_weight=getattr(args, "bf_extra_ink_weight", 1.0),
+        bf_defect_ink_weight=getattr(args, "bf_defect_ink_weight", 1.0),
+        bf_overlap_policy=getattr(args, "bf_overlap_policy", "independent"),
+        f2_extra_ink_weight=getattr(args, "f2_extra_ink_weight", 1.0),
         dual_pixel_mask=getattr(args, "dual_pixel_mask", False),
         fixed_pair_path=args.fixed_pair_path,
         eval_coef=args.dual_eval_calibration_json,
@@ -1234,6 +1263,10 @@ def main():
         if command in ("calibrate", "remeasure-fixed", "preflight"):
             sub.add_argument("--stroke-region-weights")
             sub.add_argument("--bf-extra-ink-weight", type=float, default=1.0)
+            sub.add_argument("--bf-defect-ink-weight", type=float, default=1.0)
+            sub.add_argument("--bf-overlap-policy", choices=("independent", "extra", "missing"),
+                             default="independent")
+            sub.add_argument("--f2-extra-ink-weight", type=float, default=1.0)
             sub.add_argument("--dual-pixel-mask", action="store_true")
         if command == "samples":
             sub.add_argument("--targets", type=int, default=96)

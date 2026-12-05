@@ -208,6 +208,11 @@ def test_union_keeps_missing_gt_shifted_gen_and_independent_extras(monkeypatch):
     )
     np.testing.assert_array_equal(domains.bf[0, 0], expected)
     np.testing.assert_array_equal(domains.bf_gt[0, 0], gt_region)
+    np.testing.assert_array_equal(domains.bf_extra[0, 0], cv2.resize(
+        extra.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST).astype(bool))
+    np.testing.assert_array_equal(domains.bf_missing[0, 0],
+        polygon_mask([refs[1]["polygon"]], wh, wh).astype(bool) | cv2.resize(
+            fragment.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST).astype(bool))
     assert domains.bf_counts.tolist() == [[1, 2]]
     # White ground, transition, missed GT and extra GEN all get real RGB gradients.
     pred = (target + 0.3).requires_grad_()
@@ -242,6 +247,7 @@ def test_jt_only_skips_bf_extras_but_retains_registration(monkeypatch):
                            "instance_valid": torch.ones(1, 4)})
     assert d.matched[0, 1] and d.gen_parts.any()
     assert not d.bf.any() and not d.bf_gt.any() and not d.bf_counts.any()
+    assert not d.bf_extra.any() and not d.bf_missing.any()
 
 
 def test_v3_f2_keeps_only_uncovered_gt_defect_pixels_in_the_loss(monkeypatch):
@@ -286,6 +292,8 @@ def test_v3_f2_keeps_only_uncovered_gt_defect_pixels_in_the_loss(monkeypatch):
     expected = fixed | high(matched | extra | residual)
     np.testing.assert_array_equal(domains.bf[0, 0], expected)
     np.testing.assert_array_equal(domains.bf_gt[0, 0], fixed)
+    np.testing.assert_array_equal(domains.bf_extra[0, 0], high(extra))
+    np.testing.assert_array_equal(domains.bf_missing[0, 0], high(residual))
     assert domains.bf_counts.tolist() == [[1, 1]]
 
     pred = (target + 0.3).requires_grad_()

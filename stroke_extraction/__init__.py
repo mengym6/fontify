@@ -7,6 +7,7 @@ RGB_PARENT_SHA256 = "339ae9781f4f3831b9c97a19f3c5160c72fa790dbc82157d1d7d6ddf7be
 V3_BRANCH_FILE = "stage_relocalizer_v3.pth"
 V3_TEACHER_SHA256 = "191deb19c9c4a11e5345dcf787ffa39148ba128f446c67e1905dff6a1a9195cf"
 V3_BF_MISSING_SUPPORT = "gt-missing-residual-after-matched-gen-bf-v1"
+BF_DEFECT_SUPPORT = "gen-extras-and-gt-missing-stages-plus-residual-v1"
 
 
 def weight_files(directory):

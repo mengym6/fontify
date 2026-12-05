@@ -22,6 +22,8 @@ class Domains:
     matched: torch.Tensor
     bf_gt: torch.Tensor  # Fixed annotation support for evaluation.
     bf_counts: torch.Tensor  # [matched BF references, all BF references] per glyph.
+    bf_extra: torch.Tensor | None = None  # GEN extra-ink support, 448 canvas.
+    bf_missing: torch.Tensor | None = None  # GT missing stages + residual fragments.
 
 
 def _boundary(segmentation, height, width):
@@ -135,6 +137,8 @@ class FrozenStrokeRegions:
         k = labels["instance_valid"].shape[1]
         bf = np.zeros((batch, 1, side, side), dtype=bool)
         bf_gt = np.zeros_like(bf)
+        bf_extra = np.zeros_like(bf)
+        bf_missing = np.zeros_like(bf)
         bf_counts = np.zeros((batch, 2), dtype=np.int64)
         gen_parts = np.zeros((batch, k, side, side), dtype=np.uint8)
         gt_parts = np.zeros_like(gen_parts)
@@ -191,6 +195,8 @@ class FrozenStrokeRegions:
                         if item["status"] == "matched":
                             bf_counts[i, 0] += 1
                             gen_ink |= item["target_mask"]
+                        elif item["status"] == "missing":
+                            bf_missing[i, 0] |= expected.astype(bool)
                     else:
                         slot = r["slot"]
                         gt_parts[i, slot] = expected
@@ -216,9 +222,16 @@ class FrozenStrokeRegions:
                         None, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
                     ).astype(bool)
                     missing &= ~covered
-                gen_ink |= missing
+                bf_missing[i, 0] |= cv2.resize(
+                    missing.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST
+                ).astype(bool)
+                extra = np.zeros_like(gen_ink)
                 for item in result["extras"]:
-                    gen_ink |= item["target_mask"]
+                    extra |= item["target_mask"]
+                bf_extra[i, 0] = cv2.resize(
+                    extra.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST
+                ).astype(bool)
+                gen_ink |= missing | extra
                 bf[i, 0] |= cv2.resize(
                     gen_ink.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST
                 ).astype(bool)
@@ -230,4 +243,6 @@ class FrozenStrokeRegions:
             torch.from_numpy(matched).to(device),
             torch.from_numpy(bf_gt).to(device),
             torch.from_numpy(bf_counts).to(device),
+            torch.from_numpy(bf_extra).to(device),
+            torch.from_numpy(bf_missing).to(device),
         )

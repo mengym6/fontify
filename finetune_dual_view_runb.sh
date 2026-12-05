@@ -27,6 +27,10 @@ if [[ -n "${STROKE_REGION_WEIGHTS:-}" ]]; then
     TRAIN_MODE+=(--stroke-region-weights "$STROKE_REGION_WEIGHTS")
     PREFLIGHT_MODE+=(--bf-extra-ink-weight "${BF_EXTRA_INK_WEIGHT:-1.0}")
     TRAIN_MODE+=(--bf-extra-ink-weight "${BF_EXTRA_INK_WEIGHT:-1.0}")
+    PREFLIGHT_MODE+=(--bf-defect-ink-weight "${BF_DEFECT_INK_WEIGHT:-1.0}" --f2-extra-ink-weight "${F2_EXTRA_INK_WEIGHT:-1.0}")
+    TRAIN_MODE+=(--bf-defect-ink-weight "${BF_DEFECT_INK_WEIGHT:-1.0}" --f2-extra-ink-weight "${F2_EXTRA_INK_WEIGHT:-1.0}")
+    PREFLIGHT_MODE+=(--bf-overlap-policy "${BF_OVERLAP_POLICY:-independent}")
+    TRAIN_MODE+=(--bf-overlap-policy "${BF_OVERLAP_POLICY:-independent}")
     REGION_CALIBRATION_SUFFIX="_stroke_rgb_b"
     VAL_IMAGE_LIMIT=40
 fi

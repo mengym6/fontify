@@ -131,6 +131,12 @@ def get_args_parser():
                         help='Frozen CalliPhase teacher weights for regional Run B supervision')
     parser.add_argument('--bf-extra-ink-weight', type=float, default=1.0,
                         help='F2 local BF excess-ink weight; missing ink stays at 1')
+    parser.add_argument('--bf-defect-ink-weight', type=float, default=1.0,
+                        help='F2 local matching-direction weight only in extra/missing domains')
+    parser.add_argument('--bf-overlap-policy', choices=('independent', 'extra', 'missing'),
+                        default='independent', help='Overlapping extra/missing BF support')
+    parser.add_argument('--f2-extra-ink-weight', type=float, default=1.0,
+                        help='F2 global RGB excess-ink weight; missing ink stays at 1')
     parser.add_argument('--dual_target_cache', default=None,
                         help='448 JT 实例/text 层缓存目录')
     parser.add_argument('--dual_calibration_json', default=None,
@@ -432,6 +438,9 @@ def main(args, ds_init):
         validate_training_inputs(args)
         model = models_train.__dict__[args.model](dual_view=True)
         model.bf_extra_ink_weight = args.bf_extra_ink_weight
+        model.bf_defect_ink_weight = args.bf_defect_ink_weight
+        model.bf_overlap_policy = args.bf_overlap_policy
+        model.f2_extra_ink_weight = args.f2_extra_ink_weight
         model.f1_only_epochs = args.f1_only_epochs
         model.f1_full_probability = args.f1_full_probability
         if args.stroke_region_weights:

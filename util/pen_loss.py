@@ -21,6 +21,10 @@ class PenLoss(NamedTuple):
     bf_local: torch.Tensor
     bf_extra: torch.Tensor
     bf_missing: torch.Tensor
+    global_extra: torch.Tensor
+    global_missing: torch.Tensor
+    bf_extra_boost: torch.Tensor
+    bf_missing_boost: torch.Tensor
 
 
 def pixel_error(kind, pred, target):
@@ -49,7 +53,8 @@ def masked_mean(error, mask):
 
 
 def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight,
-           bf_extra=None, bf_missing=None):
+           bf_extra=None, bf_missing=None, global_extra=None, global_missing=None,
+           bf_extra_boost=None, bf_missing_boost=None):
     def vgg_input(canvas):
         return F.interpolate(canvas, size=(224, 224), mode="bilinear",
                              align_corners=False, antialias=True)
@@ -61,7 +66,11 @@ def _terms(model, pred, target, pixel, edge, local, epoch, bf_weight,
     zero = pred.new_zeros(())
     return PenLoss(total, pixel, style, edge, zero, local,
                    zero if bf_extra is None else bf_extra,
-                   zero if bf_missing is None else bf_missing)
+                   zero if bf_missing is None else bf_missing,
+                   zero if global_extra is None else global_extra,
+                   zero if global_missing is None else global_missing,
+                   zero if bf_extra_boost is None else bf_extra_boost,
+                   zero if bf_missing_boost is None else bf_missing_boost)
 
 
 def region_pen_loss(model, pred, target, support, valid, epoch):
@@ -76,7 +85,8 @@ def region_pen_loss(model, pred, target, support, valid, epoch):
         return _terms(model, pred, target, pixel, edge, pred.new_zeros(()), epoch, 0.0)
 
 
-def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_WEIGHT):
+def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_WEIGHT,
+                    *, bf_extra_domain=None, bf_missing_domain=None):
     """Weight the F2 global RGB error by valid area and average BF errors per glyph."""
     with torch.autocast(device_type=pred.device.type, enabled=False):
         pred, target = pred.float(), target.float()
@@ -88,22 +98,55 @@ def full_glyph_loss(model, pred, target, valid, bf, has_bf, epoch, bf_weight=BF_
             raise ValueError("BF support or label shape differs from the lower glyph batch")
         union = full & bf.bool() & has_bf.to(pred.device).bool()[:, None, None, None]
         rgb_error = pixel_error("smoothl1", pg, gt)
-        pixel = (rgb_error * valid_rgb).sum() / (valid_rgb.sum() + 1e-2)
         # Normalization has positive channel scales, so the sign also holds in RGB.
         # Both directions use the SAME original union area, including zero errors.
         extra_ink = pg < gt
         extra_error = torch.where(extra_ink, rgb_error, 0.0)
         missing_error = torch.where(extra_ink, 0.0, rgb_error)
+        global_k = getattr(model, "f2_extra_ink_weight", 1.0)
+        global_error = (rgb_error if global_k == 1.0 else
+                        torch.where(extra_ink, global_k * rgb_error, rgb_error))
+        global_denominator = valid_rgb.sum() + 1e-2
+        pixel = (global_error * valid_rgb).sum() / global_denominator
+        global_extra = (extra_error * valid_rgb).sum() / global_denominator
+        global_missing = (missing_error * valid_rgb).sum() / global_denominator
         bf_extra = masked_mean(extra_error.mean(1, keepdim=True), union).mean()
         bf_missing = masked_mean(missing_error.mean(1, keepdim=True), union).mean()
         k = getattr(model, "bf_extra_ink_weight", 1.0)
         # Keep the original reduction order exactly when k=1.
         local_error = torch.where(extra_ink, k * rgb_error, rgb_error)
+        defect_k = getattr(model, "bf_defect_ink_weight", 1.0)
+        bf_extra_boost = bf_missing_boost = pred.new_zeros(())
+        if defect_k != 1.0:
+            if k != 1.0:
+                raise ValueError("regional BF weighting requires uniform bf_extra_ink_weight=1")
+            if (bf_extra_domain is None or bf_missing_domain is None
+                    or bf_extra_domain.shape != union.shape
+                    or bf_missing_domain.shape != union.shape):
+                raise ValueError("regional BF weighting requires extra and missing masks")
+            extra_domain = bf_extra_domain.detach().to(pred.device).bool() & union
+            missing_domain = bf_missing_domain.detach().to(pred.device).bool() & union
+            policy = getattr(model, "bf_overlap_policy", "independent")
+            if policy == "extra":
+                missing_domain = missing_domain & ~extra_domain
+            elif policy == "missing":
+                extra_domain = extra_domain & ~missing_domain
+            elif policy != "independent":
+                raise ValueError(f"Unknown BF overlap policy: {policy}")
+            # Count each RGB error once, retaining the original union denominator.
+            boost_extra = extra_ink & extra_domain
+            boost_missing = ~extra_ink & missing_domain
+            local_error = torch.where(boost_extra | boost_missing, defect_k * rgb_error, rgb_error)
+            bf_extra_boost = (defect_k - 1.0) * masked_mean(
+                extra_error.mean(1, keepdim=True) * extra_domain, union).mean()
+            bf_missing_boost = (defect_k - 1.0) * masked_mean(
+                missing_error.mean(1, keepdim=True) * missing_domain, union).mean()
         local = masked_mean(local_error.mean(1, keepdim=True), union).mean()
         edge = masked_mean((model.improved_edge_detection(torch.where(full, pg, gt))
                             - model.improved_edge_detection(gt)).abs(), full).mean()
         return _terms(model, pred, target, pixel, edge, local, epoch, bf_weight,
-                      bf_extra, bf_missing)
+                      bf_extra, bf_missing, global_extra, global_missing,
+                      bf_extra_boost, bf_missing_boost)
 
 
 @contextmanager

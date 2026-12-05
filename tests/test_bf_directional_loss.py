@@ -164,3 +164,30 @@ def test_fixed_remeasurement_preserves_coefficients(monkeypatch, tmp_path):
     prior["train_manifest_sha256"] = "c" * 64
     with pytest.raises(ValueError, match="fixed coefficient input changed"):
         protocol.remeasure_fixed(args)
+
+
+def test_v63_global_weight_does_not_change_unconfigured_local_or_f1():
+    torch.manual_seed(63)
+    pred = torch.randn(2, 3, 32, 16, requires_grad=True)
+    target = torch.randn_like(pred)
+    valid = torch.ones_like(pred)
+    valid[0, :, 16:20] = 0
+    bf = torch.rand(2, 1, 16, 16) > .5
+    flags = torch.tensor([True, False])
+    model = loss_model()
+    base = full_glyph_loss(model, pred, target, valid, bf, flags, 30)
+    first = region_pen_loss(model, pred, target, valid[:, :1].bool(), valid, 30)
+    model.f2_extra_ink_weight = 1.5
+    changed = full_glyph_loss(model, pred, target, valid, bf, flags, 30)
+    torch.testing.assert_close(changed.pixel, 1.5 * base.global_extra + base.global_missing)
+    torch.testing.assert_close(changed.total - base.total, .5 * base.global_extra)
+    for field in ("bf_local", "style", "edge"):
+        torch.testing.assert_close(getattr(changed, field), getattr(base, field), rtol=0, atol=0)
+    for actual, expected in zip(region_pen_loss(model, pred, target, valid[:, :1].bool(), valid, 30), first):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    e = F.smooth_l1_loss(pred[:, :, 16:], target[:, :, 16:], reduction="none", beta=.01)
+    reference = (torch.where(pred[:, :, 16:] < target[:, :, 16:], 1.5 * e, e)
+                 * valid[:, :, 16:]).sum() / (valid[:, :, 16:].sum() + 1e-2)
+    torch.testing.assert_close(changed.pixel, reference, rtol=0, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(changed.pixel, pred, retain_graph=True)[0],
+                               torch.autograd.grad(reference, pred)[0], rtol=0, atol=0)
