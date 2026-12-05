@@ -1,5 +1,6 @@
 """Render actual v7 predictions and optional teacher regions without a model call."""
 
+import os
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -12,8 +13,13 @@ from util.pen_loss import pixel_domain
 from util.stroke_rgb_validation import rgb01
 
 
-@lru_cache(maxsize=4)
-def _font(size):
+@lru_cache(maxsize=2)
+def font_path():
+    requested = os.environ.get("FONTIFY_PREVIEW_FONT")
+    if requested:
+        if not Path(requested).is_file():
+            raise FileNotFoundError(requested)
+        return requested
     for path in (
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -21,12 +27,18 @@ def _font(size):
         "/System/Library/Fonts/STHeiti Light.ttc",
     ):
         if Path(path).is_file():
-            return ImageFont.truetype(path, size), True
-    return ImageFont.load_default(), False
+            return path
+    return None
+
+
+@lru_cache(maxsize=8)
+def _font(size):
+    path = font_path()
+    return (ImageFont.truetype(path, size), True) if path else (ImageFont.load_default(), False)
 
 
 @torch.no_grad()
-def card(batch, i, pred, domains, patch_size):
+def card(batch, i, pred, domains, patch_size, *, caption="", large=False):
     def rgb(x):
         return np.rint(255 * rgb01(x[i : i + 1])[0].permute(1, 2, 0).cpu().numpy()).astype(np.uint8)
 
@@ -54,7 +66,7 @@ def card(batch, i, pred, domains, patch_size):
         if mode == "JT"
         else ""
     )
-    side, margin, gap = 158, 12, 6
+    side, margin, gap = (254, 13, 6) if large else (158, 12, 6)
     width = side * 4 + gap * 3 + margin * 2
     sheet = Image.new(
         "RGB", (width, 90 + side * 2 + (side + 41 if domains is not None else 0)), "#eff3f5"
@@ -68,7 +80,7 @@ def card(batch, i, pred, domains, patch_size):
         draw.text(pos, msg, font=font, fill=color)
 
     draw.rectangle((0, 0, width, 55), fill="#1b3443")
-    label((margin, 3), f"{mode}   |   {ref}  /  {glyph}{component}", 20, "white")
+    label((margin, 3), f"{caption}{mode}   |   {ref}  /  {glyph}{component}", 20, "white")
     label(
         (margin, 32),
         f"{author}  {identity}   |   BF {'yes' if has_bf else 'no'}   |   JT {'yes' if has_jt else 'no'}"
@@ -113,6 +125,7 @@ def png(frame):
 
 
 def write_images(writer, epoch, train_frame, fixed_png):
+    """Legacy v1 event format for archived pre-training preview tools."""
     if train_frame is not None:
         writer.add_image("train/sample", train_frame, epoch, dataformats="HWC")
     for index, blob in sorted(fixed_png.items()):
@@ -123,5 +136,6 @@ def write_images(writer, epoch, train_frame, fixed_png):
 
 
 def write_losses(writer, epoch, train_loss, val_loss):
+    """Legacy v1 event format. Live v7 uses v7_dashboard.Dashboard."""
     writer.add_scalar("train/loss", train_loss, epoch)
     writer.add_scalar("val/loss", val_loss, epoch)

@@ -68,7 +68,7 @@ def tiny_generator(args=None, state=None):
     )
     raw.improved_edge_detection = lambda x: x.mean(1, True)
 
-    def teacher(p, t, b):
+    def teacher(p, t, b, *, capture=None):
         m = p[:, :1, 8:] < t[:, :1, 8:]
         return SimpleNamespace(bf=m, bf_extra=m, bf_missing=~m, bf_matched=m)
 
@@ -86,6 +86,14 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(train, "generator", tiny_generator)
+    # Synthetic eight-pixel glyphs have no COCO references or real teacher.
+    monkeypatch.setattr(
+        train,
+        "validation_card",
+        lambda batch, i, pred, teacher, patch, epoch, **kw: train.png(
+            train.card(batch, i, pred, None, patch)
+        ),
+    )
     monkeypatch.setattr(train, "check_inputs", shim)
     monkeypatch.setattr(train, "datasets", lambda *unused: (TinyRecords(), TinyRecords(True)))
     args = train.parser().parse_args(
@@ -100,6 +108,8 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
             "16",
             "--save-every-updates",
             "1",
+            "--train-preview-count",
+            "8",
         ]
     )
     args.output = tmp_path / "uninterrupted"
@@ -133,19 +143,28 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
         assert left == right and left["train_samples"] == 128 and left["optimizer_updates"] == 2
         assert left["train_generator_batch_calls"] == 8
         assert left["validation"]["samples"] == 229
-    tb = EventAccumulator(str(args.output / "logs"), size_guidance={"images": 0}).Reload()
-    assert set(tb.Tags()["scalars"]) == {"train/loss", "val/loss"}
-    assert set(tb.Tags()["images"]) == {
-        "train/sample",
-        "epoch:000/validation",
-        "epoch:001/validation",
-    }
-    assert [i.step for i in tb.Images("train/sample")] == [0, 1]
-    # The JT card includes the teacher row, while a BF card has no empty panels.
-    train_cards = tb.Images("train/sample")
-    assert train_cards[0].height < train_cards[1].height
+    from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, TRAIN_TAG, HISTORICAL_L1
+    from math import fsum
+
+    directory = args.output / DASHBOARD
+    tb = EventAccumulator(str(directory), size_guidance={"images": 0}).Reload()
+    assert set(tb.Tags()["scalars"]) == {"train/total", "val/total", HISTORICAL_L1}
+    assert set(tb.Tags()["images"]) == {TRAIN_TAG, "epoch:000/validation", "epoch:001/validation"}
+    assert [i.step for i in tb.Images(TRAIN_TAG)] == [
+        e * TRAIN_SLOTS + i for e in range(2) for i in range(8)
+    ]
     for tag in ("epoch:000/validation", "epoch:001/validation"):
         assert [i.step for i in tb.Images(tag)] == list(range(40))
+    series = {k: EventAccumulator(str(directory / k)).Reload() for k in PARTS}
+    for split in ("train", "val"):
+        for ep in range(2):
+            sub = [series[k].Scalars(f"{split}/components")[ep].value for k in PARTS]
+            assert fsum(sub) == pytest.approx(tb.Scalars(f"{split}/total")[ep].value, rel=2e-6)
+    assert tb.Scalars(HISTORICAL_L1)[-1].value == pytest.approx(right["validation"]["loss"])
+    assert right["validation"]["objective"] != right["validation"]["loss"]
+    assert got["progress"]["best_val"] == pytest.approx(
+        min(x.value for x in tb.Scalars(HISTORICAL_L1))
+    )
 
 
 def _rank(rank, folder):

@@ -11,11 +11,10 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
-from torch.utils.tensorboard import SummaryWriter
 
 from data.dual_dataset import DualDataset
 from data.v7_dataset import V7TrainDataset
-from data.v7_sampler import MODES, ModeSampler, epoch_draw_count
+from data.v7_sampler import ModeSampler, epoch_draw_count
 from stroke_extraction import RGB_PARENT_SHA256, V3_TEACHER_SHA256, weight_files
 from stroke_extraction.regions import FrozenStrokeRegions
 from tools.dual_view_protocol import cache_hash, hash_files, sha256_file
@@ -24,10 +23,12 @@ from util.lr_decay import param_groups_lrd
 from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
-from util.pen_loss import pixel_domain
+from util.pen_loss import full_glyph_loss, pixel_domain
 from util.runb_data import fixed_counts, validation_files
-from util.v7_loss import configure_v7, teacher_row
-from util.v7_preview import card, png, write_images, write_losses
+from util.v7_loss import configure_v7, teacher_row, weighted_parts
+from util.v7_preview import card, png
+from util.v7_stroke_card import validation_card
+from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
 VERSION = "runb-v7-single-forward-1"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
@@ -157,9 +158,10 @@ def samples_to(batch, device):
 
 @torch.no_grad()
 def validate(raw, loader, device, epoch, world):
-    """Historical full-mask, fp32, lower RGB L1. No padded validation samples."""
+    """One full-mask prediction for both the historical L1 and the v7 FULL objective."""
     raw.eval()
     sums = torch.zeros(5, device=device, dtype=torch.float64)
+    full_sums = torch.zeros(1 + len(PARTS), device=device, dtype=torch.float64)
     frames = {}
     for batch in loader:
         im, gt, mask, valid = samples_to(batch, device)
@@ -177,14 +179,36 @@ def validate(raw, loader, device, epoch, world):
             )
         )
         for i, index in enumerate(batch["fixed_index"].tolist()):
-            if index not in range(0, 80, 2):
-                continue
-            d = None
-            if batch["has_bf"][i]:
-                d = raw.stroke_regions(pred[i : i + 1], gt[i : i + 1], teacher_row(batch, i))
-            frames[index] = png(card(batch, i, pred, d, raw.patch_size))
+            sl = slice(i, i + 1)
+            shown = index in range(0, 80, 2)
+            capture = [] if shown else None
+            flags = batch["has_bf"][sl].to(device)
+            if bool(batch["has_bf"][i]):
+                d = raw.stroke_regions(pred[sl], gt[sl], teacher_row(batch, i), capture=capture)
+                union, extra, missing = d.bf, d.bf_extra, d.bf_missing
+            else:
+                union = torch.zeros_like(area[sl, :1, gt.shape[2] // 2 :], dtype=torch.bool)
+                extra = missing = union
+            terms = full_glyph_loss(
+                raw,
+                pred[sl],
+                gt[sl],
+                valid[sl],
+                union,
+                flags,
+                epoch,
+                bf_extra_domain=extra,
+                bf_missing_domain=missing,
+            )
+            full_sums[0] += terms.total.double()
+            full_sums[1:] += weighted_parts(raw, terms, epoch)
+            if shown:
+                frames[index] = validation_card(
+                    batch, i, pred, raw.stroke_regions, raw.patch_size, epoch, captured=capture
+                )
     if world > 1:
         dist.all_reduce(sums)
+        dist.all_reduce(full_sums)
     shards = gather(frames, world)
     bf_sum, bf_n, jt_sum, jt_n, calls = sums.tolist()
     if (bf_n, jt_n) != (133, 96):
@@ -200,13 +224,25 @@ def validate(raw, loader, device, epoch, world):
         generator_batch_calls=int(calls),
         samples=int(bf_n + jt_n),
     )
+    full_means = (full_sums / (bf_n + jt_n)).tolist()
+    stats.update(objective=full_means[0], components=parts_dict(full_means[1:]))
+    if not math.isclose(math.fsum(full_means[1:]), full_means[0], rel_tol=2e-6, abs_tol=1e-7):
+        raise ValueError("validation components do not reproduce the full-glyph objective")
     return stats, (
         {i: frame for d in shards for i, frame in d.items()} if shards is not None else {}
     )
 
 
 def empty_partial():
-    return dict(loss_sum=0.0, samples=0, generator_calls=0, updates=0, train_png=None)
+    return dict(
+        loss_sum=0.0,
+        samples=0,
+        generator_calls=0,
+        updates=0,
+        train_previews={},
+        component_sums=[0.0] * len(PARTS),
+        parts_complete=True,
+    )
 
 
 def fit(args, rank, world, device):
@@ -298,22 +334,22 @@ def fit(args, rank, world, device):
         scaler.load_state_dict(saved["scaler"])
         progress = saved["progress"]
         shard = saved["shards"][rank]
-        local = shard["partial"]
+        previous = shard["partial"]
+        local.update(previous)
+        if "component_sums" not in previous and previous["samples"]:
+            local["parts_complete"] = False
+        local.pop("train_png", None)
         torch.set_rng_state(shard["cpu_rng"])
         if device.type == "cuda":
             torch.cuda.set_rng_state(shard["cuda_rng"], device)
         del saved, shard
-    writer = SummaryWriter(str(out / "logs")) if rank == 0 else None
+    writer = Dashboard(out / DASHBOARD) if rank == 0 else None
     try:
         for epoch in range(progress["next_epoch"], args.epochs):
             raw.train()
             size = epoch_draw_count(epoch, len(train), 64)
             sampler.begin(epoch, size)
-            # Choose a real rank-zero draw; the mode rotates across epoch cards.
-            preferred = MODES[epoch % 3]
-            card_step = next(
-                (j for j in range(0, size, world) if sampler.plan[j].mode == preferred), 0
-            )
+            slots = train_slots(sampler.plan, world, args.train_preview_count) if rank == 0 else {}
             loader = make_loader(train, sampler.shard(rank, world), args, device, args.seed + epoch)
             opt.zero_grad(set_to_none=True)
             for step, batch in enumerate(loader):
@@ -326,7 +362,8 @@ def fit(args, rank, world, device):
                     with torch.autocast(
                         device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
                     ):
-                        loss, pred, regions = model(
+                        batch["report_loss_parts"] = True
+                        loss, pred, regions, part_sums = model(
                             im, gt, mask, valid, epoch=epoch, no_gan=True, v7_batch=batch
                         )
                     value = loss.detach().item()
@@ -341,9 +378,22 @@ def fit(args, rank, world, device):
                         update_grad=update,
                     )
                 start = sampler.cursor + (step % accum) * args.batch_size * world
-                if rank == 0 and start <= card_step < start + len(im) * world:
-                    i = (card_step - start) // world
-                    local["train_png"] = png(card(batch, i, pred, regions[i], raw.patch_size))
+                for i in range(len(im)) if rank == 0 else ():
+                    slot = slots.get(start + i * world)
+                    if slot is not None:
+                        local["train_previews"][slot] = png(
+                            card(
+                                batch,
+                                i,
+                                pred,
+                                regions[i],
+                                raw.patch_size,
+                                caption=f"Epoch {epoch + 1:02d}   #{slot + 1}/{len(slots)}   |   ",
+                            )
+                        )
+                local["component_sums"] = [
+                    a + b for a, b in zip(local["component_sums"], part_sums.tolist())
+                ]
                 local["loss_sum"] += value * len(im)
                 local["samples"] += len(im)
                 local["generator_calls"] += 1
@@ -371,13 +421,14 @@ def fit(args, rank, world, device):
                         )
 
             epoch_totals = torch.tensor(
-                [local[k] for k in ("loss_sum", "samples", "generator_calls")],
+                [local[k] for k in ("loss_sum", "samples", "generator_calls")]
+                + [int(local["parts_complete"]), *local["component_sums"]],
                 dtype=torch.float64,
                 device=device,
             )
             if world > 1:
                 dist.all_reduce(epoch_totals)
-            loss_sum, samples, calls = epoch_totals.tolist()
+            loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
             if samples != size or sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
             train_loss = loss_sum / samples
@@ -390,17 +441,18 @@ def fit(args, rank, world, device):
             best = val_stats["loss"] < progress["best_val"]
             progress["best_val"] = min(progress["best_val"], val_stats["loss"])
             if rank == 0:
-                from PIL import Image
-                import numpy as np
-                from io import BytesIO
-
-                with Image.open(BytesIO(local["train_png"])) as im_card:
-                    write_images(writer, epoch, np.asarray(im_card), frames)
-                write_losses(writer, epoch, train_loss, val_stats["loss"])
-                writer.flush()
+                train_parts = (
+                    parts_dict(x / samples for x in component_sums) if complete == world else None
+                )
+                if train_parts is not None and not math.isclose(
+                    math.fsum(train_parts.values()), train_loss, rel_tol=2e-6, abs_tol=1e-7
+                ):
+                    raise ValueError("training components do not reproduce actual mixed loss")
                 report = dict(
                     epoch=epoch,
                     train_loss=train_loss,
+                    train_components=train_parts,
+                    train_image_count=len(local["train_previews"]),
                     validation=val_stats,
                     optimizer_updates=local["updates"],
                     train_samples=int(samples),
@@ -408,6 +460,7 @@ def fit(args, rank, world, device):
                     cumulative=dict(progress),
                     sampling=sampler.statistics(),
                 )
+                writer.epoch(epoch, report, local["train_previews"], frames)
                 (out / "epochs" / f"epoch-{epoch:03d}.json").write_text(
                     json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
                 )
@@ -453,6 +506,12 @@ def parser():
         type=int,
         default=10,
         help="epoch interval for model-only offline evaluation snapshots",
+    )
+    p.add_argument(
+        "--train-preview-count",
+        type=int,
+        default=TRAIN_SLOTS,
+        help="real rank-zero samples per epoch (1–128)",
     )
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--workers", type=int, default=4)

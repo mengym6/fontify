@@ -125,13 +125,59 @@ class FrozenStrokeRegions:
                 refs.append(ref)
         return refs
 
-    @torch.no_grad()
-    def __call__(self, prediction, target, labels):
-        device = prediction.device
+    def _ensure_pipeline(self, device):
         if self.pipeline is None or self.pipeline.device != device:
             # Loading the frozen nets must not advance the generator's dropout RNG.
             with torch.random.fork_rng(devices=[]):
                 self.pipeline = frozen_pipeline(self.weights, device)
+
+    @torch.no_grad()
+    def predict_references(self, prediction, target, refs, has_bf):
+        """Run the frozen teacher on one lower glyph using explicit references."""
+        self._ensure_pipeline(prediction.device)
+        side = target.shape[-1]
+        joint_missing = getattr(self.pipeline, "joint_missing", False)
+        with torch.autocast(device_type=prediction.device.type, enabled=False):
+            original = _ink(target)
+            generated = _ink(prediction)
+            gt = cv2.resize(original, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+            gen = cv2.resize(generated, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+            wh = (side, side)
+            regions = np.array(
+                [polygon_mask([r["polygon"]], wh) for r in refs], dtype=np.uint8
+            ).reshape(-1, SIZE, SIZE)
+            anchors = regions & (gt > 0.5)
+            indices = [
+                j
+                for j, r in enumerate(refs)
+                if r["level"] == "BF" and anchors[j].any()
+            ]
+            sample = dict(
+                gt=gt,
+                gen=gen,
+                refs=refs,
+                wh=wh,
+                regions=regions,
+                anchors=anchors,
+                bf_indices=np.asarray(indices, dtype=np.int64),
+                bf_types=np.asarray(
+                    [STROKE_IDS[refs[j]["stroke_type"]] for j in indices],
+                    dtype=np.int64,
+                ),
+            )
+            if joint_missing:
+                result = self.pipeline.predict(
+                    sample, include_extras=has_bf, include_local_missing=has_bf,
+                    include_registration=has_bf,
+                )
+            else:
+                result = self.pipeline.predict(sample, include_extras=has_bf)
+            return sample, result
+
+    @torch.no_grad()
+    def __call__(self, prediction, target, labels, *, capture=None):
+        device = prediction.device
+        self._ensure_pipeline(device)
         batch, _, height, side = prediction.shape
         if height != 2 * side or side != 448:
             raise ValueError("StrokeExtraction requires the 896 x 448 Run B canvas")
@@ -153,40 +199,10 @@ class FrozenStrokeRegions:
                 refs = self._references(meta, i, side)
                 if not has_bf:
                     refs = [r for r in refs if r["level"] != "BF"]
-                original = _ink(target[i, :, side:])
-                generated = _ink(prediction[i, :, side:])
-                gt = cv2.resize(original, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
-                gen = cv2.resize(generated, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
-                wh = (side, side)
-                regions = np.array(
-                    [polygon_mask([r["polygon"]], wh) for r in refs], dtype=np.uint8
-                ).reshape(-1, SIZE, SIZE)
-                anchors = regions & (gt > 0.5)
-                indices = [
-                    j
-                    for j, r in enumerate(refs)
-                    if r["level"] == "BF" and anchors[j].any()
-                ]
-                sample = dict(
-                    gt=gt,
-                    gen=gen,
-                    refs=refs,
-                    wh=wh,
-                    regions=regions,
-                    anchors=anchors,
-                    bf_indices=np.asarray(indices, dtype=np.int64),
-                    bf_types=np.asarray(
-                        [STROKE_IDS[refs[j]["stroke_type"]] for j in indices],
-                        dtype=np.int64,
-                    ),
-                )
-                if joint_missing:
-                    result = self.pipeline.predict(
-                        sample, include_extras=has_bf, include_local_missing=has_bf,
-                        include_registration=has_bf,
-                    )
-                else:
-                    result = self.pipeline.predict(sample, include_extras=has_bf)
+                sample, result = self.predict_references(prediction[i, :, side:], target[i, :, side:], refs, has_bf)
+                wh = sample["wh"]
+                if capture is not None:
+                    capture.append((sample, result))
                 by_id = {item["gt_region_id"]: item for item in result["by_ref"]}
                 gen_ink = np.zeros((SIZE, SIZE), dtype=bool)
                 for r in refs:

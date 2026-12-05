@@ -28,7 +28,20 @@ def teacher_row(batch, i):
     }
 
 
-def mixed_objective(model, pred, target, mask, valid, epoch, batch):
+def weighted_parts(model, terms, epoch):
+    """Detached additive contributions in the same order as dashboard.PARTS."""
+    _, edge_weight = model.get_dynamic_loss_weights(epoch)
+    return torch.stack(
+        (
+            terms.pixel.detach(),
+            model.style_weight * terms.style.detach(),
+            edge_weight * terms.edge.detach(),
+            terms.bf_local.detach(),
+        )
+    ).double()
+
+
+def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums=None):
     area = pixel_domain(mask, target, model.patch_size)
     modes = batch["mode"]
     if len(modes) != len(pred):
@@ -42,6 +55,8 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch):
         pen = region_pen_loss(
             model, pred[bf_rows], target[bf_rows], area[bf_rows], valid[bf_rows], epoch
         )
+        if part_sums is not None:
+            part_sums.append(weighted_parts(model, pen, epoch) * len(bf_rows))
         if len(bf_rows) == len(pred):
             # Preserve the exact legacy reduction, also for odd-sized batches.
             return pen.total, domains
@@ -82,6 +97,8 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch):
             bf_extra_domain=extra,
             bf_missing_domain=missing,
         )
+        if part_sums is not None:
+            part_sums.append(weighted_parts(model, terms, epoch))
         contributions.append(terms.total)
     return sum(contributions) / len(pred), domains
 
@@ -92,5 +109,8 @@ def single_forward(model, image, target, mask, valid, epoch, batch):
     if mask.shape != (len(target), slots):
         raise ValueError("v7 expects the actual patch mask for every sample")
     pred = model.forward_decoder(model.forward_encoder(image, target, mask))
-    loss, domains = mixed_objective(model, pred, target, mask, valid, epoch, batch)
+    parts = [] if batch.get("report_loss_parts", False) else None
+    loss, domains = mixed_objective(model, pred, target, mask, valid, epoch, batch, part_sums=parts)
+    if parts is not None:
+        return loss, pred.detach(), domains, torch.stack(parts).sum(0)
     return loss, pred.detach(), domains

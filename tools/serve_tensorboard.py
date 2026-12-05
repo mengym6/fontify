@@ -116,6 +116,7 @@ def main():
                         help='Optional archived run shown until the first live event')
     parser.add_argument('--stroke-preview-root', type=Path, help='RGB experiment root for the four-section validation card')
     parser.add_argument('--preview-font', type=Path, help='Font with Chinese character coverage')
+    parser.add_argument('--image-retention', type=int, default=60, help='maximum image steps kept per tag')
     parser.add_argument('--port', type=int, default=6007)
     args = parser.parse_args()
     name, directory = args.run_name, args.run_dir.resolve()
@@ -150,7 +151,7 @@ def main():
         app = program.TensorBoard(assets_zip_provider=dashboard_assets(bool(args.stroke_preview_root)), server_class=server_class)
         app.configure(argv=[
             'tensorboard', '--logdir', view.name, '--load_fast=false',
-            '--samples_per_plugin', 'images=60,scalars=100000', '--reload_interval', '5',
+            '--samples_per_plugin', f'images={args.image_retention},scalars=100000', '--reload_interval', '5',
             '--max_reload_threads', str(min(4, 1 + len(comparisons))),
             '--host', '127.0.0.1', '--port', str(args.port),
         ])

@@ -43,9 +43,22 @@ Smooth L1 的 beta 为 0.01，Style 权重为 14.73，局部 BF 权重为 1。Ed
 固定验证与图卡
 --------------
 
-按旧验证清单顺序运行 ``val_pairs_fixed_clean.json`` 的 229 个固定配对（133 BF、96 JT），上半原 query、下半固定 partner。无增强、无 DDP 补样。仅 TensorBoard 标量 ``train/loss`` 与 ``val/loss``。前者是混合训练目标，后者是历史 fp32 下半全遮、逐字归一的未加权 RGB L1，两者绝对值不能作同一目标相减。每轮普通日志另存两个子集的 L1。
+按旧清单顺序计算 229 个固定配对（133 BF、96 JT），上半是原 query，下半是固定 partner。验证不做增强，不补重复样本。每个验证样本只做一次整字全遮生成。
 
-``train/sample`` 只有一个标签，逐轮轮换优先展示的模式，从当前真实训练前向取图。``epoch:NNN/validation`` 的 Step 0–39 固定对应旧图卡的全局样本索引 0、2、…、78。各卡展示参考/目标、电脑字、实际遮盖、GEN、GT 与模式信息。实际执行教师时才增加教师输入、匹配 GEN、多笔 GEN、少笔 GT。JT 的识别以混合图为底图。图卡渲染不再调用生成器。
+Time Series 的 ``train/total``、``val/total`` 分别表示混合训练目标与整字全遮验证目标。``train/components``、``val/components`` 各在一张原生折线图里比较四条实际加权贡献，分别为 RGB Smooth L1、VGG Style（×14.73）、Edge（乘本轮 warmup 权重）和局部 BF（×1）。每张图的四项相加应与对应总损失一致。验证中无 BF 标注的记录仍计入分母，其局部 BF 为零。原固定集未加权 RGB L1 保留在单独的 ``historical/L1``，继续用于最低 L1 选模。逐轮 JSON 的 ``validation.loss`` 保持这一历史含义，``validation.objective`` 存新的验证总损失。
+
+``train_samples/sample`` 是独立的训练图卡组。默认每轮从真实 rank 0 抽样序列按三种模式的实际占比择取 128 个点，覆盖轮初至轮末，来自已经执行的前向。全程共用一个滑条，Step 为零基 epoch × 128 + 本轮零基样本序号。图头标注轮次、样本序号、模式与字形。可用 ``--train-preview-count`` 减少每轮数量。轮末一次发布，轮内恢复保留已采集的预览和分项累计值。
+
+``epoch:NNN/validation`` 每轮一张图卡，Step 0–39 对应原固定索引 0、2、…、78。上方保留 v7 单前向输入、遮盖、GEN 和 GT。下方复用 v6.3 的四面板与图例，GT/GEN 笔法、GT/GEN 结体同色对应，额外墨迹标红，整阶段缺失使用橙色虚线框，局部缺损使用蓝色虚线，配准去重后画在 GEN 上。同一扫描的补充标注只用于显示。新轮次直接识别本轮原生 448 像素输出，可设置 ``FONTIFY_PREVIEW_FONT`` 为含中文字形的 TTF/TTC。
+
+事件存入 ``models/fontify-stroke-v7/tensorboard-v2/``。分项各有一个同名标量的子目录，TensorBoard 由此在同一图内叠加四条线。查看时勾选主运行和其四个分项。服务须保留足够的图像事件，默认 51 轮可用以下入口。
+
+.. code-block:: bash
+
+    python tools/serve_tensorboard.py --run-name fontify-stroke-v7 \
+      --run-dir models/fontify-stroke-v7/tensorboard-v2 --image-retention 10000 --port 16017
+
+对旧 v7 事件，``tools/migrate_v7_events.py --run-dir models/fontify-stroke-v7 --through N`` 从第 0 至第 N 轮迁移已保存的图片与标量，原 ``logs/`` 保持不动。历史轮次每轮只有一张真实训练图。详细验证图根据本轮已保存的 158 像素 GEN 预览重新识别，先核对固定配对像素，在图中标注来源。旧版未记录的分项留空，不以当前模型的结果冒充历史训练损失。
 
 实时最低 L1 的模型单独命名 ``checkpoint-best-val-l1.pth``。如需按历史 S 对**全部**轮次离线排序，用 ``--snapshot-every 1`` 保存逐轮候选（默认每 10 轮另存一份模型快照）。离线入口严格检查审核版评价标定及 S 分母，使用历史独立 J、旧 BF/JT 分组与质量指标，只写指定 JSON，不向训练图或 TensorBoard 注入 J。
 
