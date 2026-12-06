@@ -11,10 +11,10 @@ from data.v7_sampler import Draw
 from stroke_extraction.regions import FrozenStrokeRegions
 from train_runb_v7 import check_inputs, datasets, generator, parser
 from util.pen_loss import (
-    effective_edge_loss,
-    fg_bg_rgb_loss,
     local_bf_loss,
     pixel_domain,
+    sharp_edge_loss,
+    uniform_rgb_loss,
     vgg_style_per_sample,
 )
 from util.v7_loss import bf_local_weight, mixed_objective, teacher_row
@@ -97,32 +97,42 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
             _, edge_w = raw.get_dynamic_loss_weights(30)
             style_ref = raw.style_weight * vgg_style_per_sample(raw, p, gt)[0]
             if mode == "BF":
-                rgb_ref, _, _ = fg_bg_rgb_loss(
-                    p, gt, area & valid.bool(), beta=raw.smooth_l1_beta, fg_weight=raw.rgb_fg_weight
-                )
-                edge_ref = effective_edge_loss(
-                    p, gt, area & valid.bool().all(1, keepdim=True),
-                    beta=raw.edge_beta, edge_band_weight=raw.edge_band_weight, edge_threshold=raw.edge_threshold,
+                rgb_ref = uniform_rgb_loss(p, gt, area & valid.bool(), beta=raw.smooth_l1_beta)
+                edge_ref = sharp_edge_loss(
+                    p,
+                    gt,
+                    area & valid.bool().all(1, keepdim=True),
+                    beta=raw.edge_beta,
+                    pool_size=raw.edge_pool_size,
                 )
                 base = rgb_ref[0] + style_ref + edge_w * edge_ref[0]
             else:
                 v_eff = (valid.bool() & area) if mode == "JT" else valid.bool()
                 pg, gt_l, v_l = p[:, :, 448:], gt[:, :, 448:], v_eff[:, :, 448:]
-                rgb_ref, _, _ = fg_bg_rgb_loss(
-                    pg, gt_l, v_l, beta=raw.smooth_l1_beta, fg_weight=raw.rgb_fg_weight
-                )
-                edge_ref = effective_edge_loss(
-                    pg, gt_l, v_l.all(1, keepdim=True),
-                    beta=raw.edge_beta, edge_band_weight=raw.edge_band_weight, edge_threshold=raw.edge_threshold,
+                rgb_ref = uniform_rgb_loss(pg, gt_l, v_l, beta=raw.smooth_l1_beta)
+                edge_ref = sharp_edge_loss(
+                    pg,
+                    gt_l,
+                    v_l.all(1, keepdim=True),
+                    beta=raw.edge_beta,
+                    pool_size=raw.edge_pool_size,
                 )
                 bf_ref = p.new_zeros(())
                 if regions[0] is not None:
                     d = regions[0]
                     bf_ps, _ = local_bf_loss(
-                        pg, gt_l, v_l, d.bf, batch["has_bf"],
-                        bf_extra_domain=d.bf_extra, bf_missing_domain=d.bf_missing,
-                        defect_k=raw.bf_defect_ink_weight, overlap_policy=raw.bf_overlap_policy,
-                        beta=raw.smooth_l1_beta, min_support_pixels=raw.bf_min_support_pixels,
+                        pg,
+                        gt_l,
+                        v_l,
+                        d.bf,
+                        batch["has_bf"],
+                        bf_extra_domain=d.bf_extra,
+                        bf_missing_domain=d.bf_missing,
+                        defect_k=raw.bf_defect_ink_weight,
+                        overlap_policy=raw.bf_overlap_policy,
+                        beta=raw.smooth_l1_beta,
+                        min_support_pixels=raw.bf_min_support_pixels,
+                        norm_mode=raw.bf_norm_mode,
                     )
                     bf_ref = bf_local_weight(raw, 30) * bf_ps[0]
                 base = rgb_ref[0] + style_ref + edge_w * edge_ref[0] + bf_ref

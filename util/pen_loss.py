@@ -53,6 +53,97 @@ def linear_gray01(image, *, clamp=False):
     return (rgb * luma).sum(dim=1, keepdim=True)
 
 
+def uniform_rgb_loss(pred, target, support, *, beta=0.01):
+    """Per-sample uniform Smooth L1 reconstruction inside valid masked channels.
+
+    Keeps symmetric foreground/background pixel weight (Bayes median threshold = 0.5)
+    so stroke thickness never bloats on larger masks (JT/FULL) while still decoupling
+    each sample's denominator across modes.
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred_f, target_f = pred.float(), target.float()
+        sup = support.bool().expand_as(pred_f)
+        err = F.smooth_l1_loss(pred_f, target_f, reduction="none", beta=beta)
+        all_n = sup.sum(dim=(1, 2, 3))
+        return torch.where(all_n > 0, (err * sup).sum(dim=(1, 2, 3)) / (all_n + EPS), pred_f.new_zeros(()))
+
+
+def sharp_edge_loss(
+    pred,
+    target,
+    support,
+    *,
+    beta=0.02,
+    pool_size=4,
+    charbonnier_eps=1e-3,
+):
+    """Shift-tolerant multi-scale Sobel edge alignment + sharpness conservation.
+
+    Combines 4x4 pooled directional+magnitude Sobel Smooth L1 (tolerating +-3px
+    calligraphic placement shift without double-penalizing crisp shifted strokes)
+    with mean & RMS Sobel magnitude conservation (explicitly penalizing gray blur).
+    support: bool [B, 1, H, W]. Returns per-sample edge loss [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred_gray = linear_gray01(pred, clamp=False)
+        gt_gray = linear_gray01(target.detach(), clamp=True)
+        sup = support.bool()
+        comp_gray = torch.where(sup, pred_gray, gt_gray)
+
+        kx = pred_gray.new_tensor(
+            [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]
+        ).view(1, 1, 3, 3) / 8.0
+        ky = kx.transpose(-2, -1).contiguous()
+
+        comp_pad = F.pad(comp_gray, (1, 1, 1, 1), mode="replicate")
+        gt_pad = F.pad(gt_gray, (1, 1, 1, 1), mode="replicate")
+        gx_p = F.conv2d(comp_pad, kx)
+        gy_p = F.conv2d(comp_pad, ky)
+        gx_g = F.conv2d(gt_pad, kx)
+        gy_g = F.conv2d(gt_pad, ky)
+
+        eps2 = charbonnier_eps * charbonnier_eps
+        mag_p = torch.sqrt(gx_p.square() + gy_p.square() + eps2)
+        mag_g = torch.sqrt(gx_g.square() + gy_g.square() + eps2)
+
+        sup_f = sup.float()
+        all_n = sup_f.sum(dim=(1, 2, 3))
+        area = all_n + EPS
+
+        # 1) Multi-scale pooled directional + magnitude alignment (shift-tolerant).
+        k = int(pool_size)
+        if k > 1 and pred_gray.shape[-2] >= k and pred_gray.shape[-1] >= k:
+            p_gxp = F.avg_pool2d(gx_p * sup_f, k, stride=k)
+            p_gyp = F.avg_pool2d(gy_p * sup_f, k, stride=k)
+            p_mp = F.avg_pool2d(mag_p * sup_f, k, stride=k)
+            p_gxg = F.avg_pool2d(gx_g * sup_f, k, stride=k)
+            p_gyg = F.avg_pool2d(gy_g * sup_f, k, stride=k)
+            p_mg = F.avg_pool2d(mag_g * sup_f, k, stride=k)
+            p_sup = (F.avg_pool2d(sup_f, k, stride=k) > 0.1).float()
+        else:
+            p_gxp, p_gyp, p_mp = gx_p, gy_p, mag_p
+            p_gxg, p_gyg, p_mg = gx_g, gy_g, mag_g
+            p_sup = sup_f
+        p_n = p_sup.sum(dim=(1, 2, 3)) + EPS
+        ms_err = (
+            0.25 * F.smooth_l1_loss(p_gxp, p_gxg, reduction="none", beta=beta)
+            + 0.25 * F.smooth_l1_loss(p_gyp, p_gyg, reduction="none", beta=beta)
+            + 0.50 * F.smooth_l1_loss(p_mp, p_mg, reduction="none", beta=beta)
+        )
+        ms_loss = (ms_err * p_sup).sum(dim=(1, 2, 3)) / p_n
+
+        # 2) Edge sharpness conservation (mean & RMS magnitude): blurring strokes reduces mag_p -> penalized.
+        mean_p = (mag_p * sup_f).sum(dim=(1, 2, 3)) / area
+        mean_g = (mag_g * sup_f).sum(dim=(1, 2, 3)) / area
+        rms_p = torch.sqrt(((mag_p.square() * sup_f).sum(dim=(1, 2, 3)) / area) + eps2)
+        rms_g = torch.sqrt(((mag_g.square() * sup_f).sum(dim=(1, 2, 3)) / area) + eps2)
+        sharp_loss = (
+            F.smooth_l1_loss(mean_p, mean_g, reduction="none", beta=0.01)
+            + F.smooth_l1_loss(rms_p, rms_g, reduction="none", beta=0.01)
+        )
+        return torch.where(all_n > 0, ms_loss + sharp_loss, pred_gray.new_zeros(()))
+
+
 def fg_bg_rgb_loss(pred, target, support, *, beta=0.05, fg_weight=0.5, ink_threshold=0.5):
     """Per-sample foreground/background decoupled Smooth L1 reconstruction.
 
@@ -154,11 +245,15 @@ def local_bf_loss(
     bf_missing_domain=None,
     defect_k=1.5,
     overlap_policy="independent",
-    beta=0.05,
+    beta=0.01,
     min_support_pixels=64,
+    norm_mode="full",
 ):
-    """Per-sample pure Local BF loss with weighted denominator and minimum support guard.
+    """Per-sample pure Local BF loss with bounded full-area (default) or union denominator.
 
+    Using norm_mode='full' normalizes by total valid lower-glyph channels (same scale as
+    uniform RGB), bounding per-pixel emphasis smoothly (~1.8x-2.2x) and eliminating the
+    teacher gray=0.50 threshold cliff that caused 16x16 gray blocks under union norm.
     Returns (per_sample_loss [B], active_mask [B]).
     """
     with torch.autocast(device_type=pred_lower.device.type, enabled=False):
@@ -195,8 +290,16 @@ def local_bf_loss(
             weight = torch.where(boost & base_mask, weight.new_tensor(float(defect_k)), weight)
 
         w_sum = weight.sum(dim=(1, 2, 3))
+        if norm_mode == "full":
+            denom = valid_rgb.to(pg.dtype).sum(dim=(1, 2, 3))
+        elif norm_mode == "union":
+            denom = w_sum
+        else:
+            raise ValueError(f"Unknown Local BF norm_mode: {norm_mode}")
         loss = torch.where(
-            w_sum > 0, (rgb_error * weight).sum(dim=(1, 2, 3)) / (w_sum + EPS), pg.new_zeros(())
+            (w_sum > 0) & (denom > 0),
+            (rgb_error * weight).sum(dim=(1, 2, 3)) / (denom + EPS),
+            pg.new_zeros(()),
         )
         return loss, (w_sum > 0)
 

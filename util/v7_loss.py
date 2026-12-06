@@ -1,30 +1,29 @@
-"""v7.4 loss routing: patch/pixel masking, YingXu124 style, FG/BG RGB, pure Local BF & effective Edge."""
+"""v7.5 loss routing: uniform per-sample RGB, YingXu124 style, full-area Local BF & sharp Edge."""
 
 import torch
 
 from util.pen_loss import (
-    effective_edge_loss,
-    fg_bg_rgb_loss,
     local_bf_loss,
     pixel_domain,
+    sharp_edge_loss,
+    uniform_rgb_loss,
     vgg_style_per_sample,
 )
 
 
 GLOBAL_RGB_EXTRA_WEIGHT = 1.0
-SMOOTH_L1_BETA = 0.05
-RGB_FG_WEIGHT = 0.5
+SMOOTH_L1_BETA = 0.01
 EDGE_BETA = 0.02
-EDGE_BAND_WEIGHT = 0.7
-EDGE_THRESHOLD = 0.05
-EDGE_WARMUP_EPOCHS = 10
-EDGE_WARMUP_DURATION = 8
-EDGE_WEIGHT_FINAL = 1.8
-STYLE_WEIGHT_FINAL = 4.0
+EDGE_POOL_SIZE = 4
+EDGE_WARMUP_EPOCHS = 5
+EDGE_WARMUP_DURATION = 5
+EDGE_WEIGHT_FINAL = 1.0
+STYLE_WEIGHT_FINAL = 14.73
 BF_WARMUP_EPOCHS = 5
 BF_WARMUP_DURATION = 5
-BF_WEIGHT_FINAL = 0.15
+BF_WEIGHT_FINAL = 0.20
 BF_MIN_SUPPORT_PIXELS = 64
+BF_NORM_MODE = "full"
 DEFAULT_MODE_WEIGHTS = {"BF": 0.7, "JT": 0.2, "FULL": 0.1}
 
 
@@ -34,18 +33,17 @@ def configure_v7(model, teacher):
     model.runb_v7 = True
     model.loss_func = "smoothl1"
     model.smooth_l1_beta = SMOOTH_L1_BETA
-    model.rgb_fg_weight = RGB_FG_WEIGHT
     model.style_weight = STYLE_WEIGHT_FINAL
     model.edge_warmup_epochs = EDGE_WARMUP_EPOCHS
     model.loss_warmup_duration = EDGE_WARMUP_DURATION
     model.edge_weight_final = EDGE_WEIGHT_FINAL
     model.edge_beta = EDGE_BETA
-    model.edge_band_weight = EDGE_BAND_WEIGHT
-    model.edge_threshold = EDGE_THRESHOLD
+    model.edge_pool_size = EDGE_POOL_SIZE
     model.bf_warmup_epochs = BF_WARMUP_EPOCHS
     model.bf_warmup_duration = BF_WARMUP_DURATION
     model.bf_weight_final = BF_WEIGHT_FINAL
     model.bf_min_support_pixels = BF_MIN_SUPPORT_PIXELS
+    model.bf_norm_mode = BF_NORM_MODE
     model.mode_weights = dict(DEFAULT_MODE_WEIGHTS)
     model.fp32_decoder_pred = True
     model.fusion_lambda = 0.5
@@ -85,12 +83,14 @@ def detached_parts(parts):
 def per_sample_losses(model, pred, target, mask, valid, batch):
     """Compute unweighted per-sample (rgb, style, edge, bf_local) and teacher domains.
 
-    - RGB: per-sample foreground/background decoupled Smooth L1 (symmetric 1:1).
+    - RGB: per-sample uniform Smooth L1 (beta=0.01, symmetric 1:1 FG/BG) — preserves exact
+      0.5 Bayes ink threshold so larger masks (JT/FULL) never bloat stroke thickness.
     - Style: original Fontify (YingXu124) raw full-canvas 896x448 -> 224x224 5-layer Gram L1
-      uniformly across BF, JT and FULL.
-    - Edge: non-saturated [0,1] directional+magnitude Sobel with 70/30 dilated-band decoupling.
-    - Local BF: pure frozen-teacher stroke domain (no smudge penalty hack), weighted denominator,
-      minimum support guard, active on JT/FULL with has_bf=True.
+      uniformly across BF, JT and FULL (weight 14.73).
+    - Edge: shift-tolerant 4x4 pooled Sobel alignment + mean/RMS edge-sharpness conservation
+      (penalizes gray blur rather than double-penalizing crisp shifted strokes).
+    - Local BF: pure frozen-teacher stroke domain normalized by full valid area (bounded
+      1.8x-2.2x pixel emphasis, eliminating the gray=0.50 threshold cliff).
     """
     area = pixel_domain(mask, target, model.patch_size)
     modes = batch["mode"]
@@ -99,13 +99,12 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
         raise ValueError("one mode is required for every prediction")
 
     beta = float(getattr(model, "smooth_l1_beta", SMOOTH_L1_BETA))
-    fg_weight = float(getattr(model, "rgb_fg_weight", RGB_FG_WEIGHT))
     edge_beta = float(getattr(model, "edge_beta", EDGE_BETA))
-    edge_band_weight = float(getattr(model, "edge_band_weight", EDGE_BAND_WEIGHT))
-    edge_threshold = float(getattr(model, "edge_threshold", EDGE_THRESHOLD))
+    edge_pool_size = int(getattr(model, "edge_pool_size", EDGE_POOL_SIZE))
     defect_k = float(getattr(model, "bf_defect_ink_weight", 1.5))
     overlap_policy = getattr(model, "bf_overlap_policy", "independent")
     min_support = int(getattr(model, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
+    bf_norm_mode = getattr(model, "bf_norm_mode", BF_NORM_MODE)
 
     # Original YingXu124 VGG Style on raw full 896x448 canvas for ALL three modes.
     style_ps = vgg_style_per_sample(model, pred, target)
@@ -121,17 +120,14 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
         if not batch["has_bf"][bf_rows].all():
             raise ValueError("BF mask requires a BF label")
         rgb_valid = area[bf_rows] & valid[bf_rows].bool()
-        rgb_bf, _, _ = fg_bg_rgb_loss(
-            pred[bf_rows], target[bf_rows], rgb_valid, beta=beta, fg_weight=fg_weight
-        )
+        rgb_bf = uniform_rgb_loss(pred[bf_rows], target[bf_rows], rgb_valid, beta=beta)
         edge_sup = area[bf_rows] & valid[bf_rows].bool().all(dim=1, keepdim=True)
-        edge_bf = effective_edge_loss(
+        edge_bf = sharp_edge_loss(
             pred[bf_rows],
             target[bf_rows],
             edge_sup,
             beta=edge_beta,
-            edge_band_weight=edge_band_weight,
-            edge_threshold=edge_threshold,
+            pool_size=edge_pool_size,
         )
         for pos, i in enumerate(bf_rows):
             rgb_list[i] = rgb_bf[pos]
@@ -152,14 +148,13 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
             v_eff = v
             p_teacher = p_raw
         pg, gt_l, v_l = p_raw[:, :, lower:], gt[:, :, lower:], v_eff[:, :, lower:]
-        rgb_i, _, _ = fg_bg_rgb_loss(pg, gt_l, v_l, beta=beta, fg_weight=fg_weight)
-        edge_i = effective_edge_loss(
+        rgb_i = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
+        edge_i = sharp_edge_loss(
             pg,
             gt_l,
             v_l.all(dim=1, keepdim=True),
             beta=edge_beta,
-            edge_band_weight=edge_band_weight,
-            edge_threshold=edge_threshold,
+            pool_size=edge_pool_size,
         )
         rgb_list[i] = rgb_i[0]
         edge_list[i] = edge_i[0]
@@ -182,6 +177,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
                 overlap_policy=overlap_policy,
                 beta=beta,
                 min_support_pixels=min_support,
+                norm_mode=bf_norm_mode,
             )
             bf_list[i] = bf_i[0]
 

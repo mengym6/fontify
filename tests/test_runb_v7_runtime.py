@@ -1,4 +1,4 @@
-"""End-to-end CPU tests of the real v7.3 trainer, DDP routing, checkpoints and event tags."""
+"""End-to-end CPU tests of the real v7.5 trainer, DDP routing, checkpoints and event tags."""
 
 import json
 from pathlib import Path
@@ -200,11 +200,17 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     assert hparams["version"] == train.VERSION
     assert hparams["modes"] == [0.7, 0.2, 0.1]
     assert hparams["pixel_masking"] is False
+    assert hparams["smooth_l1_beta"] == pytest.approx(0.01)
+    assert hparams["style_weight"] == pytest.approx(14.73)
     assert hparams["bf_warmup_epochs"] == 5
     assert hparams["bf_warmup_duration"] == 5
     assert hparams["bf_weight_final"] == pytest.approx(BF_WEIGHT_FINAL)
-    assert hparams["edge_warmup_epochs"] == 10
-    assert hparams["edge_warmup_duration"] == 8
+    assert hparams["bf_norm_mode"] == "full"
+    assert hparams["edge_warmup_epochs"] == 5
+    assert hparams["edge_warmup_duration"] == 5
+    assert hparams["edge_pool_size"] == 4
+    assert hparams["lr"] == pytest.approx(5e-4)
+    assert hparams["warmup_epochs"] == 5
     assert hparams["fp32_decoder_pred"] is True
     assert hparams["input_tokens_lrd_layer0"] is True
     assert hparams["bf16_grad_scaler_enabled"] is False
@@ -213,17 +219,18 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
 class WindowProbe(torch.nn.Module):
     patch_size = 1
     loss_func = "smoothl1"
-    smooth_l1_beta = 0.05
-    rgb_fg_weight = 0.5
+    smooth_l1_beta = 0.01
     style_weight = 0.0
     edge_weight_final = 0.0
+    edge_pool_size = 4
     bf_warmup_epochs = 0
     bf_warmup_duration = 0
-    bf_weight_final = 0.25
+    bf_weight_final = 0.20
+    bf_norm_mode = "full"
     bf_defect_ink_weight = 1.5
     bf_overlap_policy = "independent"
     bf_min_support_pixels = 1
-    mode_weights = {"BF": 0.5, "JT": 0.1, "FULL": 0.4}
+    mode_weights = {"BF": 0.7, "JT": 0.2, "FULL": 0.1}
 
     def __init__(self):
         super().__init__()
@@ -285,7 +292,7 @@ class WindowProbe(torch.nn.Module):
 
 def check_ddp_window_equivalence(rank):
     from contextlib import nullcontext
-    from util.pen_loss import fg_bg_rgb_loss, local_bf_loss
+    from util.pen_loss import local_bf_loss, uniform_rgb_loss
 
     wrapped = torch.nn.parallel.DistributedDataParallel(WindowProbe())
     # Two ranks, 16 homogeneous microbatches of size 2 => 64-sample window (28 active Local BF).
@@ -302,12 +309,10 @@ def check_ddp_window_equivalence(rank):
             p = scale * f
             gt = torch.zeros_like(p)
             if mode == "BF":
-                vals, _, _ = fg_bg_rgb_loss(p, gt, m[:, None] & v.bool(), beta=0.05, fg_weight=0.5)
+                vals = uniform_rgb_loss(p, gt, m[:, None] & v.bool(), beta=0.01)
             else:
                 v_eff = (v.bool() & m[:, None]) if mode == "JT" else v.bool()
-                vals, _, _ = fg_bg_rgb_loss(
-                    p[:, :, 2:], gt[:, :, 2:], v_eff[:, :, 2:], beta=0.05, fg_weight=0.5
-                )
+                vals = uniform_rgb_loss(p[:, :, 2:], gt[:, :, 2:], v_eff[:, :, 2:], beta=0.01)
                 bf_dom = torch.ones((2, 1, 2, 2), dtype=torch.bool)
                 z_dom = torch.zeros_like(bf_dom)
                 bf_vals, _ = local_bf_loss(
@@ -319,8 +324,9 @@ def check_ddp_window_equivalence(rank):
                     bf_extra_domain=z_dom,
                     bf_missing_domain=z_dom,
                     defect_k=1.5,
-                    beta=0.05,
+                    beta=0.01,
                     min_support_pixels=1,
+                    norm_mode="full",
                 )
                 for idx in range(2):
                     if has_bf[idx]:
@@ -430,12 +436,12 @@ def test_offline_historical_quality_and_s_match_on_common_predictions(tmp_path):
     assert all(p.grad is None for p in raw.parameters())
 
 
-def test_validation_uses_per_sample_fg_bg_rgb_and_conditional_local_bf(monkeypatch):
+def test_validation_uses_per_sample_uniform_rgb_and_conditional_local_bf(monkeypatch):
     from torch.utils.data import DataLoader, default_collate
-    from util.pen_loss import fg_bg_rgb_loss
+    from util.pen_loss import uniform_rgb_loss
 
     class FixedProbe(WindowProbe):
-        bf_weight_final = 0.25
+        bf_weight_final = 0.20
         bf_min_support_pixels = 1
 
         def predict_full(self, image, target, mask):
@@ -478,19 +484,21 @@ def test_validation_uses_per_sample_fg_bg_rgb_and_conditional_local_bf(monkeypat
         b = default_collate([item])
         pred, gt = b["image"], b["target"]
         active = b["valid"].bool() & b["mask"][:, None]
-        val_rgb, _, _ = fg_bg_rgb_loss(pred[:, :, 2:], gt[:, :, 2:], b["valid"][:, :, 2:].bool(), beta=0.05)
+        val_rgb = uniform_rgb_loss(pred[:, :, 2:], gt[:, :, 2:], b["valid"][:, :, 2:].bool(), beta=0.01)
         rgb_sum += float(val_rgb[0])
         if i < 133:
-            bf_sum += float(val_rgb[0])  # all-zero gt is uniform FG; defect_k=1.5 unused since extra/missing=0
+            bf_sum += float(val_rgb[0])  # full-area bf=1 everywhere with extra/missing=0 equals uniform RGB
         historic += float(((pred - gt).abs() * active).sum() / (active.sum() + 0.01))
     assert stats["components"]["RGB"] == pytest.approx(rgb_sum / 229, rel=1e-6)
     # Conditional active mean divides by 133 active BF pairs, NOT 229!
-    assert stats["components"]["Local BF"] == pytest.approx(0.25 * bf_sum / 133, rel=1e-6)
+    assert stats["components"]["Local BF"] == pytest.approx(0.20 * bf_sum / 133, rel=1e-6)
     assert stats["objective"] == pytest.approx(
         stats["components"]["RGB"] + stats["components"]["Local BF"], rel=1e-6
     )
     assert stats["loss"] == pytest.approx(historic / 229, rel=1e-6)
     assert stats["BF_match_rate"] == pytest.approx(0.5)
+    assert "ink_ratio" in stats and "mid_gray" in stats
+    assert 0.0 <= stats["mid_gray"] <= 1.0
 
 
 def test_reject_retired_rgb_protocol_for_resume(tmp_path, monkeypatch):

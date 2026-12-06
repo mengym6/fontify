@@ -1,4 +1,4 @@
-"""Unit tests for v7.3 pixel-mask routing, YingXu124 style, FG/BG RGB, pure Local BF & effective Edge."""
+"""Unit tests for v7.5 patch/pixel routing, YingXu124 style, uniform RGB, full-area Local BF & sharp Edge."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,10 +10,10 @@ from torch.nn import functional as F
 from test_dual_model import sample_inputs, small_model
 from util.lr_decay import get_layer_id_for_vit, param_groups_lrd
 from util.pen_loss import (
-    effective_edge_loss,
-    fg_bg_rgb_loss,
     local_bf_loss,
     pixel_domain,
+    sharp_edge_loss,
+    uniform_rgb_loss,
     vgg_style_per_sample,
 )
 from util.v7_loss import (
@@ -149,38 +149,31 @@ def test_jt_decouples_teacher_composite_from_yingxu124_full_canvas_vgg_style():
     torch.testing.assert_close(g_style_only, g_ref_style, rtol=1e-6, atol=1e-7)
 
 
-def test_fg_bg_rgb_loss_decouples_sample_and_ink_vs_background_weights():
-    # Build two glyphs with wildly different ink fractions: 10% ink vs 50% ink.
+def test_uniform_rgb_loss_keeps_symmetric_fg_bg_weight_and_decouples_sample_area():
+    # Build two glyphs with 10% ink vs 50% ink and different masked support sizes.
     gt_gray = torch.ones((2, 1, 10, 10))
     gt_gray[0, :, 0, :] = 0.0  # 10% ink, 90% white
     gt_gray[1, :, :5, :] = 0.0  # 50% ink, 50% white
     gt = _norm_rgb(gt_gray)
-    # Give FG error = +0.5, BG error = -0.2 (both in linear SmoothL1 tail for beta=0.05)
-    p = gt.clone()
-    p[0, :, 0, :] += 0.5
-    p[0, :, 1:, :] -= 0.2
-    p[1, :, :5, :] += 0.5
-    p[1, :, 5:, :] -= 0.2
-    p.requires_grad_()
-    sup = torch.ones((2, 3, 10, 10), dtype=torch.bool)
-    loss, fg_m, bg_m = fg_bg_rgb_loss(p, gt, sup, beta=0.05, fg_weight=0.5)
+    # Give identical +0.5 error everywhere in linear SmoothL1 tail (beta=0.01).
+    p = (gt + 0.5).requires_grad_()
+    sup = torch.zeros((2, 3, 10, 10), dtype=torch.bool)
+    sup[0, :, :, :] = True  # 100 pixels
+    sup[1, :, :4, :5] = True  # 20 pixels (5x smaller support)
+    loss = uniform_rgb_loss(p, gt, sup, beta=0.01)
 
-    # Both samples MUST have identical FG mean, BG mean and total RGB loss despite 5x area difference!
-    torch.testing.assert_close(fg_m[0], fg_m[1], rtol=1e-6, atol=1e-7)
-    torch.testing.assert_close(bg_m[0], bg_m[1], rtol=1e-6, atol=1e-7)
-    torch.testing.assert_close(loss[0], loss[1], rtol=1e-6, atol=1e-7)
-    want_fg = F.smooth_l1_loss(torch.tensor(0.5), torch.tensor(0.0), beta=0.05)
-    want_bg = F.smooth_l1_loss(torch.tensor(-0.2), torch.tensor(0.0), beta=0.05)
-    torch.testing.assert_close(loss[0], 0.5 * want_fg + 0.5 * want_bg, rtol=1e-6, atol=1e-7)
+    want = F.smooth_l1_loss(torch.tensor(0.5), torch.tensor(0.0), beta=0.01)
+    torch.testing.assert_close(loss[0], want, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(loss[1], want, rtol=1e-6, atol=1e-7)
 
-    # Total gradient magnitude on FG pixels equals total gradient magnitude on BG pixels on sample 0!
+    # Every masked FG pixel and BG pixel on sample 0 MUST carry identical per-pixel gradient (1:1)!
     (g,) = torch.autograd.grad(loss[0], p)
-    fg_grad_sum = g[0, :, 0, :].abs().sum()
-    bg_grad_sum = g[0, :, 1:, :].abs().sum()
-    torch.testing.assert_close(fg_grad_sum, bg_grad_sum, rtol=1e-5, atol=1e-6)
+    fg_pixel_grad = g[0, :, 0, 0].abs().mean()
+    bg_pixel_grad = g[0, :, 5, 5].abs().mean()
+    torch.testing.assert_close(fg_pixel_grad, bg_pixel_grad, rtol=1e-6, atol=1e-7)
 
 
-def test_local_bf_uses_weighted_denominator_min_support_guard_and_5_plus_5_warmup():
+def test_local_bf_uses_full_area_denominator_min_support_guard_and_5_plus_5_warmup():
     m, _ = model_and_teacher(min_support=1)
     assert bf_local_weight(m, 0) == 0.0
     assert bf_local_weight(m, 4) == 0.0
@@ -189,13 +182,13 @@ def test_local_bf_uses_weighted_denominator_min_support_guard_and_5_plus_5_warmu
     assert bf_local_weight(m, 10) == pytest.approx(BF_WEIGHT_FINAL)
     assert bf_local_weight(m, 30) == pytest.approx(BF_WEIGHT_FINAL)
 
-    # Weighted denominator verification: constant error everywhere => loss equals that exact error,
-    # while boosted pixels carry 1.5x the per-pixel gradient of unboosted pixels.
+    # Full-area denominator verification: denominator is total valid area (64 px), so shrinking
+    # stroke union NEVER blows up per-pixel gradients, while boosted defect pixels stay 1.5x.
     gt = torch.zeros((1, 3, 8, 8))
     p = (gt - 0.3).requires_grad_()  # extra_ink everywhere (p < gt)
     valid = torch.ones_like(gt)
     bf = torch.zeros((1, 1, 8, 8), dtype=torch.bool)
-    bf[:, :, :4, :4] = True  # 16 pixels
+    bf[:, :, :4, :4] = True  # 16 pixels out of 64 valid pixels
     extra = torch.zeros_like(bf)
     extra[:, :, :2, :4] = True  # 8 boosted pixels (1.5x), 8 normal pixels (1.0x)
     missing = torch.zeros_like(bf)
@@ -208,15 +201,34 @@ def test_local_bf_uses_weighted_denominator_min_support_guard_and_5_plus_5_warmu
         bf_extra_domain=extra,
         bf_missing_domain=missing,
         defect_k=1.5,
-        beta=0.05,
+        beta=0.01,
         min_support_pixels=10,
+        norm_mode="full",
     )
     assert active.item() is True
-    const_err = F.smooth_l1_loss(torch.tensor(-0.3), torch.tensor(0.0), beta=0.05)
-    torch.testing.assert_close(loss_ps[0], const_err, rtol=1e-6, atol=1e-7)
+    const_err = F.smooth_l1_loss(torch.tensor(-0.3), torch.tensor(0.0), beta=0.01)
+    expected_full = const_err * ((8.0 * 1.5 + 8.0 * 1.0) / 64.0)
+    torch.testing.assert_close(loss_ps[0], expected_full, rtol=1e-6, atol=1e-7)
     (g,) = torch.autograd.grad(loss_ps[0], p)
     torch.testing.assert_close(g[0, 0, 0, 0] / g[0, 0, 3, 0], g.new_tensor(1.5), rtol=1e-5, atol=1e-6)
     assert not g[:, :, 4:, :].any()
+
+    # Legacy union denominator option still returns exact const_err when requested explicitly.
+    loss_union, active_union = local_bf_loss(
+        p,
+        gt,
+        valid,
+        bf,
+        torch.tensor([True]),
+        bf_extra_domain=extra,
+        bf_missing_domain=missing,
+        defect_k=1.5,
+        beta=0.01,
+        min_support_pixels=10,
+        norm_mode="union",
+    )
+    assert active_union.item() is True
+    torch.testing.assert_close(loss_union[0], const_err, rtol=1e-6, atol=1e-7)
 
     # Minimum support guard: 16 < 64 => cleanly zeroed with zero gradient.
     loss_small, active_small = local_bf_loss(
@@ -228,13 +240,14 @@ def test_local_bf_uses_weighted_denominator_min_support_guard_and_5_plus_5_warmu
         bf_extra_domain=extra,
         bf_missing_domain=missing,
         defect_k=1.5,
-        beta=0.05,
+        beta=0.01,
         min_support_pixels=64,
+        norm_mode="full",
     )
     assert active_small.item() is False and loss_small[0].item() == 0.0
 
 
-def test_effective_edge_loss_is_nonsaturated_directional_and_respects_support():
+def test_sharp_edge_loss_penalizes_blur_tolerates_shift_and_respects_support():
     # Sharp black vertical stroke on white background (32x32).
     gt_gray = torch.ones((1, 1, 32, 32))
     gt_gray[:, :, 8:24, 12:18] = 0.0
@@ -242,23 +255,29 @@ def test_effective_edge_loss_is_nonsaturated_directional_and_respects_support():
 
     # Exact match gives strictly zero loss.
     sup = torch.ones((1, 1, 32, 32), dtype=torch.bool)
-    assert effective_edge_loss(gt, gt, sup).item() == pytest.approx(0.0, abs=1e-7)
+    assert sharp_edge_loss(gt, gt, sup).item() == pytest.approx(0.0, abs=1e-7)
 
-    # Blurred stroke produces strong, non-saturated gradient concentrated on stroke boundaries.
+    # Blurred stroke produces strong positive loss and non-trivial gradients.
     pred_gray = F.avg_pool2d(gt_gray, kernel_size=5, stride=1, padding=2)
     p = _norm_rgb(pred_gray).requires_grad_()
-    loss = effective_edge_loss(p, gt, sup)
-    assert loss.item() > 0.02
-    (g,) = torch.autograd.grad(loss[0], p)
+    loss_blur = sharp_edge_loss(p, gt, sup)
+    assert loss_blur.item() > 0.02
+    (g,) = torch.autograd.grad(loss_blur[0], p)
     assert g.norm().item() > 1e-3
-    # Boundary region (cols 10..20) carries far higher gradient density than far flat corners.
-    assert g[:, :, 8:24, 10:20].abs().mean().item() > 10.0 * g[:, :, :4, :4].abs().mean().item()
+
+    # Crisp 2px-shifted stroke MUST incur lower loss than fading the stroke into medium gray!
+    shifted_gray = torch.ones((1, 1, 32, 32))
+    shifted_gray[:, :, 8:24, 14:20] = 0.0
+    gray_wash = 0.65 + 0.35 * gt_gray  # grayed-out ink (0.65) on white
+    loss_shifted = sharp_edge_loss(_norm_rgb(shifted_gray), gt, sup)
+    loss_gray = sharp_edge_loss(_norm_rgb(gray_wash), gt, sup)
+    assert loss_shifted.item() < loss_gray.item()
 
     # Masked support: zero gradient strictly outside support.
     partial_sup = torch.zeros_like(sup)
     partial_sup[:, :, 8:24, 10:20] = True
     p2 = _norm_rgb(pred_gray).requires_grad_()
-    loss2 = effective_edge_loss(p2, gt, partial_sup)
+    loss2 = sharp_edge_loss(p2, gt, partial_sup)
     (g2,) = torch.autograd.grad(loss2[0], p2)
     assert g2[partial_sup.expand_as(g2)].abs().sum() > 0
     assert not g2[~partial_sup.expand_as(g2)].any()

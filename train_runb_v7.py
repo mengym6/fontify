@@ -1,4 +1,4 @@
-"""Train Run B v7.3. Pixel-level masking, YingXu124 style, decoupled RGB/Edge & pure Local BF."""
+"""Train Run B v7.5. Patch masking, YingXu124 style, uniform RGB, full-area Local BF & sharp Edge."""
 
 import argparse
 from collections import Counter
@@ -30,28 +30,27 @@ from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import (
-    effective_edge_loss,
-    fg_bg_rgb_loss,
     local_bf_loss,
     pixel_domain,
+    sharp_edge_loss,
+    uniform_rgb_loss,
     vgg_style_per_sample,
 )
 from util.runb_data import fixed_counts, validation_files
 from util.stroke_rgb_validation import rgb01
 from util.v7_loss import (
     BF_MIN_SUPPORT_PIXELS,
+    BF_NORM_MODE,
     BF_WARMUP_DURATION,
     BF_WARMUP_EPOCHS,
     BF_WEIGHT_FINAL,
     DEFAULT_MODE_WEIGHTS,
-    EDGE_BAND_WEIGHT,
     EDGE_BETA,
-    EDGE_THRESHOLD,
+    EDGE_POOL_SIZE,
     EDGE_WARMUP_DURATION,
     EDGE_WARMUP_EPOCHS,
     EDGE_WEIGHT_FINAL,
     GLOBAL_RGB_EXTRA_WEIGHT,
-    RGB_FG_WEIGHT,
     SMOOTH_L1_BETA,
     STYLE_WEIGHT_FINAL,
     bf_local_weight,
@@ -62,7 +61,7 @@ from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7.4-patch-balanced-6"
+VERSION = "runb-v7.5-sharp-balanced-7"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -195,18 +194,18 @@ def validate(raw, loader, device, epoch, world):
     sums = torch.zeros(5, device=device, dtype=torch.float64)
     # [rgb_sum, style_sum, edge_sum, bf_sum, bf_eligible_n]
     part_acc = torch.zeros(5, device=device, dtype=torch.float64)
-    # [fg_l1_sum, bg_l1_sum, ink_inter, ink_union, bf_matched_refs, bf_total_refs]
-    diag = torch.zeros(6, device=device, dtype=torch.float64)
+    # [fg_l1_sum, bg_l1_sum, ink_inter, ink_union, bf_matched_refs, bf_total_refs,
+    #  pred_ink_px, gt_ink_px, mid_gray_px, valid_px]
+    diag = torch.zeros(10, device=device, dtype=torch.float64)
     frames = {}
 
     beta = float(getattr(raw, "smooth_l1_beta", SMOOTH_L1_BETA))
-    fg_weight = float(getattr(raw, "rgb_fg_weight", RGB_FG_WEIGHT))
     edge_beta = float(getattr(raw, "edge_beta", EDGE_BETA))
-    edge_band_weight = float(getattr(raw, "edge_band_weight", EDGE_BAND_WEIGHT))
-    edge_threshold = float(getattr(raw, "edge_threshold", EDGE_THRESHOLD))
+    edge_pool_size = int(getattr(raw, "edge_pool_size", EDGE_POOL_SIZE))
     defect_k = float(getattr(raw, "bf_defect_ink_weight", 1.5))
     overlap_policy = getattr(raw, "bf_overlap_policy", "independent")
     min_support = int(getattr(raw, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
+    bf_norm_mode = getattr(raw, "bf_norm_mode", BF_NORM_MODE)
     style_weight = float(getattr(raw, "style_weight", STYLE_WEIGHT_FINAL))
     _, edge_weight = raw.get_dynamic_loss_weights(epoch)
     bf_weight = bf_local_weight(raw, epoch)
@@ -229,25 +228,25 @@ def validate(raw, loader, device, epoch, world):
 
         lower = gt.shape[2] // 2
         pg, gt_l, v_l = pred[:, :, lower:], gt[:, :, lower:], valid[:, :, lower:].bool()
-        rgb_ps, _, _ = fg_bg_rgb_loss(pg, gt_l, v_l, beta=beta, fg_weight=fg_weight)
+        rgb_ps = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
         style_ps = vgg_style_per_sample(raw, pred, gt)
-        edge_ps = effective_edge_loss(
+        edge_ps = sharp_edge_loss(
             pg,
             gt_l,
             v_l.all(dim=1, keepdim=True),
             beta=edge_beta,
-            edge_band_weight=edge_band_weight,
-            edge_threshold=edge_threshold,
+            pool_size=edge_pool_size,
         )
         part_acc[0] += rgb_ps.double().sum()
         part_acc[1] += (style_weight * style_ps).double().sum()
         part_acc[2] += (edge_weight * edge_ps).double().sum()
 
-        # Diagnostic [0,1] FG/BG L1 and corpus IoU (exact ablate.py definition).
+        # Diagnostic [0,1] FG/BG L1, corpus IoU, ink_ratio and mid_gray fraction.
         pr01, gt01 = rgb01(pg), rgb01(gt_l)
         pr_gray = 0.299 * pr01[:, 0] + 0.587 * pr01[:, 1] + 0.114 * pr01[:, 2]
         gt_gray = 0.299 * gt01[:, 0] + 0.587 * gt01[:, 1] + 0.114 * gt01[:, 2]
         pm, gm = pr_gray < 0.5, gt_gray < 0.5
+        mid_g = (pr_gray >= 0.15) & (pr_gray <= 0.85)
         q = v_l.all(dim=1)
         err01 = (pr01 - gt01).abs().mean(dim=1)
         for i in range(len(pred)):
@@ -260,6 +259,10 @@ def validate(raw, loader, device, epoch, world):
                 diag[1] += err01[i][bg_m].double().mean()
             diag[2] += (pm[i] & gm[i] & qi).double().sum()
             diag[3] += ((pm[i] | gm[i]) & qi).double().sum()
+            diag[6] += (pm[i] & qi).double().sum()
+            diag[7] += (gm[i] & qi).double().sum()
+            diag[8] += (mid_g[i] & qi).double().sum()
+            diag[9] += qi.double().sum()
 
         for i, index in enumerate(batch["fixed_index"].tolist()):
             sl = slice(i, i + 1)
@@ -280,6 +283,7 @@ def validate(raw, loader, device, epoch, world):
                     overlap_policy=overlap_policy,
                     beta=beta,
                     min_support_pixels=min_support,
+                    norm_mode=bf_norm_mode,
                 )
                 part_acc[3] += (bf_weight * bf_i[0]).double()
                 part_acc[4] += 1.0
@@ -303,7 +307,7 @@ def validate(raw, loader, device, epoch, world):
         raise FloatingPointError("nonfinite fixed validation loss")
     total_n = bf_n + jt_n
     rgb_s, style_s, edge_s, bf_local_s, bf_elig_n = part_acc.tolist()
-    fg_l1_s, bg_l1_s, inter_s, union_s, m_ref_s, tot_ref_s = diag.tolist()
+    fg_l1_s, bg_l1_s, inter_s, union_s, m_ref_s, tot_ref_s, p_ink, g_ink, mg_px, v_px = diag.tolist()
     val_parts = [
         rgb_s / total_n,
         style_s / total_n,
@@ -322,6 +326,8 @@ def validate(raw, loader, device, epoch, world):
         BG_L1=bg_l1_s / total_n,
         IoU=inter_s / max(union_s, 1.0),
         BF_match_rate=(m_ref_s / tot_ref_s) if tot_ref_s > 0 else 0.0,
+        ink_ratio=p_ink / max(g_ink, 1.0),
+        mid_gray=mg_px / max(v_px, 1.0),
         generator_batch_calls=int(calls),
         samples=int(total_n),
         objective=objective,
@@ -358,20 +364,19 @@ def fit(args, rank, world, device):
         **files[3],
         version=VERSION,
         sampler_version=SAMPLER_VERSION,
-        rgb_reduction="per_sample_fg_bg_decoupled_window_mean",
+        rgb_reduction="per_sample_uniform_window_mean",
         smooth_l1_beta=SMOOTH_L1_BETA,
-        rgb_fg_weight=RGB_FG_WEIGHT,
         f2_extra_ink_weight=GLOBAL_RGB_EXTRA_WEIGHT,
         style_scope="yingxu124_full_raw_canvas",
         style_weight=STYLE_WEIGHT_FINAL,
-        edge_formulation="sobel8_dir_mag_dilated70_flat30",
+        edge_formulation="sobel8_pool4_sharpness_conserving",
         edge_beta=EDGE_BETA,
-        edge_band_weight=EDGE_BAND_WEIGHT,
-        edge_threshold=EDGE_THRESHOLD,
+        edge_pool_size=EDGE_POOL_SIZE,
         edge_warmup_epochs=EDGE_WARMUP_EPOCHS,
         edge_warmup_duration=EDGE_WARMUP_DURATION,
         edge_weight_final=EDGE_WEIGHT_FINAL,
-        bf_local_reduction="window_conditional_active_weighted_mean",
+        bf_local_reduction="window_conditional_active_full_area_norm",
+        bf_norm_mode=BF_NORM_MODE,
         bf_warmup_epochs=BF_WARMUP_EPOCHS,
         bf_warmup_duration=BF_WARMUP_DURATION,
         bf_weight_final=BF_WEIGHT_FINAL,
@@ -612,7 +617,9 @@ def fit(args, rank, world, device):
                 print(
                     f"Epoch {epoch}: train {train_loss:.6f}, val {val_stats['loss']:.6f} "
                     f"(IoU {val_stats['IoU']:.4f}, FG {val_stats['FG_L1']:.4f}, "
-                    f"BG {val_stats['BG_L1']:.4f}, BF {val_stats['BF_match_rate']:.3f}), samples {size}",
+                    f"BG {val_stats['BG_L1']:.4f}, BF {val_stats['BF_match_rate']:.3f}, "
+                    f"inkR {val_stats['ink_ratio']:.3f}, midG {100 * val_stats['mid_gray']:.2f}%), "
+                    f"samples {size}",
                     flush=True,
                 )
                 snapshot = dict(
@@ -640,7 +647,7 @@ def parser():
     p.add_argument("--data-path", type=Path, default=Path("fontdata_runb_reviewed"))
     p.add_argument("--parent", type=Path, default=Path("models/vit_base_font/checkpoint-14.pth"))
     p.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
-    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.4"))
+    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.5"))
     p.add_argument("--resume", action="store_true")
     p.add_argument(
         "--save-every-updates",
@@ -668,7 +675,7 @@ def parser():
     p.add_argument("--bf-color-jitter", action="store_true")
     p.add_argument("--pixel-masking", action="store_true")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    p.set_defaults(lr=0.00195699, min_lr=0.0, warmup_epochs=10)
+    p.set_defaults(lr=5e-4, min_lr=0.0, warmup_epochs=5)
     return p
 
 

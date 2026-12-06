@@ -18,6 +18,8 @@ EXTRA_VAL_SCALARS = (
     ("BG_L1", "val/BG_L1"),
     ("IoU", "val/IoU"),
     ("BF_match_rate", "val/BF_match_rate"),
+    ("ink_ratio", "val/ink_ratio"),
+    ("mid_gray", "val/mid_gray"),
 )
 
 
