@@ -1,19 +1,31 @@
-"""v7 loss routing. Only one call to the RGB generator for a mixed batch."""
+"""v7.3 loss routing: pixel-level masking, YingXu124 style, FG/BG RGB, pure Local BF & effective Edge."""
 
 import torch
 
-from util.pen_loss import full_glyph_loss, pixel_domain, region_pen_loss
+from util.pen_loss import (
+    effective_edge_loss,
+    fg_bg_rgb_loss,
+    local_bf_loss,
+    pixel_domain,
+    vgg_style_per_sample,
+)
 
 
 GLOBAL_RGB_EXTRA_WEIGHT = 1.0
-BF_WARMUP_EPOCHS = 10
-BF_WARMUP_DURATION = 8
-BF_WEIGHT_FINAL = 0.5
-SMUDGE_GRAY_BAND = (0.50, 0.88)
-SMUDGE_GT_BG_MIN = 230.0 / 255.0
-_IMAGENET_MEAN = (0.485, 0.456, 0.406)
-_IMAGENET_STD = (0.229, 0.224, 0.225)
-_LUMA = (0.299, 0.587, 0.114)
+SMOOTH_L1_BETA = 0.05
+RGB_FG_WEIGHT = 0.5
+EDGE_BETA = 0.02
+EDGE_BAND_WEIGHT = 0.7
+EDGE_THRESHOLD = 0.05
+EDGE_WARMUP_EPOCHS = 10
+EDGE_WARMUP_DURATION = 8
+EDGE_WEIGHT_FINAL = 8.0
+STYLE_WEIGHT_FINAL = 12.0
+BF_WARMUP_EPOCHS = 5
+BF_WARMUP_DURATION = 5
+BF_WEIGHT_FINAL = 0.40
+BF_MIN_SUPPORT_PIXELS = 64
+DEFAULT_MODE_WEIGHTS = {"BF": 0.5, "JT": 0.1, "FULL": 0.4}
 
 
 def configure_v7(model, teacher):
@@ -21,13 +33,20 @@ def configure_v7(model, teacher):
         raise ValueError("construct the generator with dual_view=False")
     model.runb_v7 = True
     model.loss_func = "smoothl1"
-    model.style_weight = 14.73
-    model.edge_warmup_epochs, model.loss_warmup_duration, model.edge_weight_final = 10, 8, 0.2
+    model.smooth_l1_beta = SMOOTH_L1_BETA
+    model.rgb_fg_weight = RGB_FG_WEIGHT
+    model.style_weight = STYLE_WEIGHT_FINAL
+    model.edge_warmup_epochs = EDGE_WARMUP_EPOCHS
+    model.loss_warmup_duration = EDGE_WARMUP_DURATION
+    model.edge_weight_final = EDGE_WEIGHT_FINAL
+    model.edge_beta = EDGE_BETA
+    model.edge_band_weight = EDGE_BAND_WEIGHT
+    model.edge_threshold = EDGE_THRESHOLD
     model.bf_warmup_epochs = BF_WARMUP_EPOCHS
     model.bf_warmup_duration = BF_WARMUP_DURATION
     model.bf_weight_final = BF_WEIGHT_FINAL
-    model.bf_smudge_gray_band = SMUDGE_GRAY_BAND
-    model.bf_smudge_gt_bg_min = SMUDGE_GT_BG_MIN
+    model.bf_min_support_pixels = BF_MIN_SUPPORT_PIXELS
+    model.mode_weights = dict(DEFAULT_MODE_WEIGHTS)
     model.fp32_decoder_pred = True
     model.fusion_lambda = 0.5
     model.bf_extra_ink_weight, model.bf_defect_ink_weight = 1.0, 1.5
@@ -40,7 +59,7 @@ def configure_v7(model, teacher):
 
 
 def bf_local_weight(model, epoch):
-    """Dynamic Local BF schedule for v7. Defaults to 1.0 when warmup attributes are absent."""
+    """Dynamic Local BF schedule (5+5 warmup by default)."""
     final = float(getattr(model, "bf_weight_final", 1.0))
     start = int(getattr(model, "bf_warmup_epochs", 0))
     duration = int(getattr(model, "bf_warmup_duration", 0))
@@ -51,43 +70,6 @@ def bf_local_weight(model, epoch):
     return final
 
 
-@torch.no_grad()
-def gray_smudge_mask(
-    pred_lower,
-    gt_lower,
-    *,
-    gray_band=SMUDGE_GRAY_BAND,
-    gt_bg_min=SMUDGE_GT_BG_MIN,
-):
-    """Mid-gray smudges on GT white background that fall below the frozen teacher's 0.5 ink gate."""
-    low, high = gray_band
-    if not (0.0 <= low < high <= 1.0):
-        raise ValueError(f"invalid smudge gray band: {gray_band}")
-    mean = pred_lower.new_tensor(_IMAGENET_MEAN, dtype=torch.float32)[None, :, None, None]
-    std = pred_lower.new_tensor(_IMAGENET_STD, dtype=torch.float32)[None, :, None, None]
-    luma = pred_lower.new_tensor(_LUMA, dtype=torch.float32)[None, :, None, None]
-    pg01 = (pred_lower.detach().float() * std + mean).clamp(0.0, 1.0)
-    gt01 = (gt_lower.detach().float() * std + mean).clamp(0.0, 1.0)
-    pred_gray = (pg01 * luma).sum(dim=1, keepdim=True)
-    gt_gray = (gt01 * luma).sum(dim=1, keepdim=True)
-    return (gt_gray >= gt_bg_min) & (pred_gray >= low) & (pred_gray < high)
-
-
-def expand_bf_domains(model, pred, target, union, extra):
-    """Include gray-smudge blind-spot pixels in both local BF union and extra-ink domains."""
-    band = getattr(model, "bf_smudge_gray_band", None)
-    if not band:
-        return union, extra
-    lower = target.shape[2] // 2
-    smudge = gray_smudge_mask(
-        pred[:, :, lower:],
-        target[:, :, lower:],
-        gray_band=band,
-        gt_bg_min=getattr(model, "bf_smudge_gt_bg_min", SMUDGE_GT_BG_MIN),
-    ).to(device=union.device)
-    return union | smudge, extra | smudge
-
-
 def teacher_row(batch, i):
     # These are collated metadata only. Never substitute the upper partner's labels.
     return {
@@ -96,108 +78,193 @@ def teacher_row(batch, i):
     }
 
 
-def local_batch_objective(model, rgb_sums, groups, epoch):
-    """One RGB denominator per physical forward. Other terms retain their per-glyph means.
-
-    Each group is (number of glyphs, PenLoss). Only RGB crosses mode boundaries
-    by area. DDP and gradient accumulation operate on the already reduced loss.
-    """
-    numerators, counts = zip(*rgb_sums)
-    rgb = sum(numerators) / (sum(counts) + 0.01)
-    n = sum(k for k, _ in groups)
-
-    def glyph_mean(attr, weight=1.0):
-        if len(groups) == 1:
-            return weight * getattr(groups[0][1], attr)
-        return sum(k * (weight * getattr(terms, attr)) for k, terms in groups) / n
-
-    _, edge_weight = model.get_dynamic_loss_weights(epoch)
-    bf_weight = bf_local_weight(model, epoch)
-    parts = (
-        rgb,
-        glyph_mean("style", model.style_weight),
-        glyph_mean("edge", edge_weight),
-        glyph_mean("bf_local", bf_weight),
-    )
-    return sum(parts), parts
-
-
 def detached_parts(parts):
     return torch.stack([v.detach() for v in parts]).double()
 
 
-def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums=None):
+def per_sample_losses(model, pred, target, mask, valid, batch):
+    """Compute unweighted per-sample (rgb, style, edge, bf_local) and teacher domains.
+
+    - RGB: per-sample foreground/background decoupled Smooth L1 (symmetric 1:1).
+    - Style: original Fontify (YingXu124) raw full-canvas 896x448 -> 224x224 5-layer Gram L1
+      uniformly across BF, JT and FULL.
+    - Edge: non-saturated [0,1] directional+magnitude Sobel with 70/30 dilated-band decoupling.
+    - Local BF: pure frozen-teacher stroke domain (no smudge penalty hack), weighted denominator,
+      minimum support guard, active on JT/FULL with has_bf=True.
+    """
     area = pixel_domain(mask, target, model.patch_size)
     modes = batch["mode"]
-    if len(modes) != len(pred):
+    n = len(pred)
+    if len(modes) != n:
         raise ValueError("one mode is required for every prediction")
-    domains = [None] * len(pred)
-    rgb_sums, groups = [], []
+
+    beta = float(getattr(model, "smooth_l1_beta", SMOOTH_L1_BETA))
+    fg_weight = float(getattr(model, "rgb_fg_weight", RGB_FG_WEIGHT))
+    edge_beta = float(getattr(model, "edge_beta", EDGE_BETA))
+    edge_band_weight = float(getattr(model, "edge_band_weight", EDGE_BAND_WEIGHT))
+    edge_threshold = float(getattr(model, "edge_threshold", EDGE_THRESHOLD))
+    defect_k = float(getattr(model, "bf_defect_ink_weight", 1.5))
+    overlap_policy = getattr(model, "bf_overlap_policy", "independent")
+    min_support = int(getattr(model, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
+
+    # Original YingXu124 VGG Style on raw full 896x448 canvas for ALL three modes.
+    style_ps = vgg_style_per_sample(model, pred, target)
+
+    rgb_list = [None] * n
+    edge_list = [None] * n
+    bf_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    bf_eligible = [False] * n
+    domains = [None] * n
+
     bf_rows = [i for i, mode in enumerate(modes) if mode == "BF"]
     if bf_rows:
         if not batch["has_bf"][bf_rows].all():
             raise ValueError("BF mask requires a BF label")
-        pen = region_pen_loss(
-            model,
+        rgb_valid = area[bf_rows] & valid[bf_rows].bool()
+        rgb_bf, _, _ = fg_bg_rgb_loss(
+            pred[bf_rows], target[bf_rows], rgb_valid, beta=beta, fg_weight=fg_weight
+        )
+        edge_sup = area[bf_rows] & valid[bf_rows].bool().all(dim=1, keepdim=True)
+        edge_bf = effective_edge_loss(
             pred[bf_rows],
             target[bf_rows],
-            area[bf_rows],
-            valid[bf_rows],
-            epoch,
-            rgb_sums=rgb_sums,
+            edge_sup,
+            beta=edge_beta,
+            edge_band_weight=edge_band_weight,
+            edge_threshold=edge_threshold,
         )
-        groups.append((len(bf_rows), pen))
-    bf_weight = bf_local_weight(model, epoch)
+        for pos, i in enumerate(bf_rows):
+            rgb_list[i] = rgb_bf[pos]
+            edge_list[i] = edge_bf[pos]
+
+    lower = target.shape[2] // 2
     for i, mode in enumerate(modes):
         if mode == "BF":
             continue
         if mode not in ("JT", "FULL"):
             raise ValueError(f"unknown mode {mode}")
         sl = slice(i, i + 1)
-        gt, p, m = target[sl], pred[sl], area[sl]
-        v = valid[sl]
+        p_raw, gt, m, v = pred[sl], target[sl], area[sl], valid[sl].bool()
         if mode == "JT":
-            # Both teacher and style see a complete glyph. Gradients outside
-            # the actual removed patches (including the reference row) vanish.
-            p = torch.where(m, p, gt)
-            v = v.bool() & m
-        has_bf = batch["has_bf"][sl].to(p.device)
-        if has_bf.item():
-            with torch.no_grad():
-                d = model.stroke_regions(p.detach(), gt.detach(), teacher_row(batch, i))
-            union, extra, missing = d.bf, d.bf_extra, d.bf_missing
-            union, extra = expand_bf_domains(model, p, gt, union, extra)
-            domains[i] = d
+            v_eff = v & m
+            p_teacher = torch.where(m, p_raw, gt)
         else:
-            union = torch.zeros_like(m[:, :, gt.shape[2] // 2 :])
-            extra = missing = union
-        # The teacher and local BF union remain per glyph. RGB contributes its
-        # numerator and channel count to the same forward as the BF rows above.
-        terms = full_glyph_loss(
-            model,
-            p,
-            gt,
-            v,
-            union,
-            has_bf,
-            epoch,
-            bf_weight=bf_weight,
-            bf_extra_domain=extra,
-            bf_missing_domain=missing,
-            rgb_sums=rgb_sums,
+            v_eff = v
+            p_teacher = p_raw
+        pg, gt_l, v_l = p_raw[:, :, lower:], gt[:, :, lower:], v_eff[:, :, lower:]
+        rgb_i, _, _ = fg_bg_rgb_loss(pg, gt_l, v_l, beta=beta, fg_weight=fg_weight)
+        edge_i = effective_edge_loss(
+            pg,
+            gt_l,
+            v_l.all(dim=1, keepdim=True),
+            beta=edge_beta,
+            edge_band_weight=edge_band_weight,
+            edge_threshold=edge_threshold,
         )
-        groups.append((1, terms))
-    loss, parts = local_batch_objective(model, rgb_sums, groups, epoch)
+        rgb_list[i] = rgb_i[0]
+        edge_list[i] = edge_i[0]
+
+        has_bf = batch["has_bf"][sl].to(p_raw.device).bool()
+        if has_bf.item():
+            bf_eligible[i] = True
+            with torch.no_grad():
+                d = model.stroke_regions(p_teacher.detach(), gt.detach(), teacher_row(batch, i))
+            domains[i] = d
+            bf_i, _ = local_bf_loss(
+                pg,
+                gt_l,
+                v_l,
+                d.bf,
+                has_bf,
+                bf_extra_domain=d.bf_extra,
+                bf_missing_domain=d.bf_missing,
+                defect_k=defect_k,
+                overlap_policy=overlap_policy,
+                beta=beta,
+                min_support_pixels=min_support,
+            )
+            bf_list[i] = bf_i[0]
+
+    return (
+        torch.stack(rgb_list),
+        style_ps.float(),
+        torch.stack(edge_list),
+        torch.stack(bf_list),
+        bf_eligible,
+        domains,
+    )
+
+
+def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums=None):
+    """Aggregate per-sample losses with window-equivalent or standalone normalization.
+
+    When `win_mode_count` (>0) is supplied by ModeSampler, each microbatch is weighted by
+    `world_size * mode_weight[m] / win_mode_count` for base terms and
+    `world_size * bf_weight(epoch) / win_bf_active_count` for Local BF, so summing over
+    an accumulation window and DDP all-reduce(AVG) reproduces the exact 64-sample window
+    objective independent of batch size, world size or accumulation steps.
+    """
+    rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains = per_sample_losses(
+        model, pred, target, mask, valid, batch
+    )
+    modes = batch["mode"]
+    n = len(pred)
+    _, edge_weight = model.get_dynamic_loss_weights(epoch)
+    style_weight = float(getattr(model, "style_weight", STYLE_WEIGHT_FINAL))
+    bf_weight = bf_local_weight(model, epoch)
+    mode_weights = getattr(model, "mode_weights", DEFAULT_MODE_WEIGHTS)
+    world_size = float(batch.get("world_size", 1))
+
+    win_mode = batch.get("win_mode_count", None)
+    win_bf = batch.get("win_bf_active_count", None)
+    if win_mode is not None:
+        win_mode_vals = [int(x) for x in (win_mode.tolist() if torch.is_tensor(win_mode) else win_mode)]
+    else:
+        win_mode_vals = [0] * n
+    if win_bf is not None:
+        win_bf_vals = [int(x) for x in (win_bf.tolist() if torch.is_tensor(win_bf) else win_bf)]
+    else:
+        win_bf_vals = [0] * n
+
+    use_window = all(c > 0 for c in win_mode_vals)
+    if use_window:
+        base_w = pred.new_tensor(
+            [world_size * float(mode_weights[m]) / c for m, c in zip(modes, win_mode_vals)],
+            dtype=torch.float32,
+        )
+        bf_w = pred.new_tensor(
+            [
+                (world_size * bf_weight / bc) if (elig and bc > 0) else 0.0
+                for elig, bc in zip(bf_eligible, win_bf_vals)
+            ],
+            dtype=torch.float32,
+        )
+    else:
+        base_w = pred.new_full((n,), 1.0 / n, dtype=torch.float32)
+        n_active = sum(bf_eligible)
+        bf_coeff = (bf_weight / n_active) if n_active > 0 else 0.0
+        bf_w = pred.new_tensor(
+            [bf_coeff if elig else 0.0 for elig in bf_eligible], dtype=torch.float32
+        )
+
+    parts = (
+        (base_w * rgb_ps).sum(),
+        (base_w * (style_weight * style_ps)).sum(),
+        (base_w * (edge_weight * edge_ps)).sum(),
+        (bf_w * bf_ps).sum(),
+    )
+    loss = sum(parts)
     if part_sums is not None:
-        part_sums.append(detached_parts(parts) * len(pred))
+        part_sums.append(detached_parts(parts))
     return loss, domains
 
 
 def single_forward(model, image, target, mask, valid, epoch, batch):
     mask = mask.flatten(1).bool()
-    slots = (target.shape[2] // model.patch_size) * (target.shape[3] // model.patch_size)
-    if mask.shape != (len(target), slots):
-        raise ValueError("v7 expects the actual patch mask for every sample")
+    patch_slots = (target.shape[2] // model.patch_size) * (target.shape[3] // model.patch_size)
+    pixel_slots = target.shape[2] * target.shape[3]
+    if mask.shape not in ((len(target), patch_slots), (len(target), pixel_slots)):
+        raise ValueError("v7 expects either a pixel mask or a patch mask for every sample")
     pred = model.forward_decoder(model.forward_encoder(image, target, mask))
     parts = [] if batch.get("report_loss_parts", False) else None
     loss, domains = mixed_objective(model, pred, target, mask, valid, epoch, batch, part_sums=parts)

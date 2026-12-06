@@ -13,15 +13,25 @@ TRAIN_SLOTS = 128
 TRAIN_TAG = "train_samples/sample"
 HISTORICAL_L1 = "historical/L1"
 DASHBOARD = "tensorboard-v2"
+EXTRA_VAL_SCALARS = (
+    ("FG_L1", "val/FG_L1"),
+    ("BG_L1", "val/BG_L1"),
+    ("IoU", "val/IoU"),
+    ("BF_match_rate", "val/BF_match_rate"),
+)
 
 
-def train_slots(plan, world, limit=TRAIN_SLOTS):
+def train_slots(plan, world, limit=TRAIN_SLOTS, microbatch_size=1):
     """Proportionally sample rank zero's real BF/JT/FULL draws across the epoch."""
     if not 1 <= limit <= TRAIN_SLOTS:
         raise ValueError(f"train preview count must be between 1 and {TRAIN_SLOTS}")
+    mb = max(1, int(microbatch_size))
+    block = mb * world
     pools = {}
-    for index in range(0, len(plan), world):
-        pools.setdefault(plan[index].mode, []).append(index)
+    for start in range(0, len(plan), block):
+        for offset in range(min(mb, len(plan) - start)):
+            index = start + offset
+            pools.setdefault(plan[index].mode, []).append(index)
     n = sum(map(len, pools.values()))
     limit = min(limit, n)
     counts = {m: limit * len(p) // n for m, p in pools.items()}
@@ -29,7 +39,6 @@ def train_slots(plan, world, limit=TRAIN_SLOTS):
         : limit - sum(counts.values())
     ]:
         counts[m] += 1
-    # Where possible also show a rare represented mode.
     if limit >= len(pools):
         for m in pools:
             if not counts[m]:
@@ -72,6 +81,9 @@ class Dashboard:
         p.add_scalar("train/total", report["train_loss"], epoch)
         p.add_scalar("val/total", report["validation"]["objective"], epoch)
         p.add_scalar(HISTORICAL_L1, report["validation"]["loss"], epoch)
+        for key, tag in EXTRA_VAL_SCALARS:
+            if key in report["validation"]:
+                p.add_scalar(tag, report["validation"][key], epoch)
         for k, writer in self.series.items():
             if report["train_components"] is not None:
                 writer.add_scalar("train/components", report["train_components"][k], epoch)

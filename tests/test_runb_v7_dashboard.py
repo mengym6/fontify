@@ -52,7 +52,7 @@ def test_detached_loss_components_leave_original_value_gradients_and_forward_cal
         m != "BF" and b for m, b in zip(modes, flags)
     )
     assert not parts.requires_grad and parts.shape == (4,)
-    torch.testing.assert_close(parts.sum() / len(im), actual.double(), rtol=2e-6, atol=1e-7)
+    torch.testing.assert_close(parts.sum(), actual.double(), rtol=2e-6, atol=1e-7)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     actual.backward()
     expected.backward()

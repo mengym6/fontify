@@ -1,4 +1,4 @@
-"""End-to-end CPU tests of the real trainer, DDP routing, checkpoints and event tags."""
+"""End-to-end CPU tests of the real v7.3 trainer, DDP routing, checkpoints and event tags."""
 
 import json
 from pathlib import Path
@@ -15,7 +15,7 @@ from data.v7_sampler import ModeSampler
 from test_dual_model import small_model
 from test_runb_v7_loss import layout, meta
 from util.checkpoint import read_rgb_checkpoint
-from util.v7_loss import configure_v7
+from util.v7_loss import BF_WEIGHT_FINAL, configure_v7
 
 
 class TinyRecords(Dataset):
@@ -32,24 +32,32 @@ class TinyRecords(Dataset):
 
     def __getitem__(self, key):
         if self.val:
-            i, mode, seed = key, "FULL", key
+            i, mode, seed, wm, wb = key, "FULL", key, 0, 0
         else:
-            i, mode, seed = key
+            i, mode, seed = key[:3]
+            wm = int(key[3]) if len(key) >= 4 else 0
+            wb = int(key[4]) if len(key) >= 5 else 0
         rng = torch.Generator().manual_seed(seed)
         target = torch.randn(3, 16, 8, generator=rng)
-        mask = torch.zeros(8, 4, dtype=torch.bool)
-        if mode == "FULL":
+        if self.val:
+            mask = torch.zeros(8, 4, dtype=torch.bool)
             mask[4:] = True
-        elif mode == "JT":
-            mask[5:7, 1:3] = True
         else:
-            mask[::2, 1:3] = True
+            mask = torch.zeros(16, 8, dtype=torch.bool)
+            if mode == "FULL":
+                mask[8:] = True
+            elif mode == "JT":
+                mask[10:14, 2:6] = True
+            else:
+                mask[::2, 2:6] = True
         return dict(
             image=target * 0.4,
             target=target,
             valid=torch.ones_like(target),
             mask=mask,
             mode=mode,
+            win_mode_count=wm,
+            win_bf_active_count=wb,
             component_id=7 if mode == "JT" else -1,
             component="left",
             target_path=f"{i}.png",
@@ -66,13 +74,19 @@ def tiny_generator(args=None, state=None):
     raw.blocks[0].projection = torch.nn.Sequential(
         raw.blocks[0].projection, torch.nn.Dropout(p=0.1)
     )
-    raw.improved_edge_detection = lambda x: x.mean(1, True)
 
     def teacher(p, t, b, *, capture=None):
         m = p[:, :1, 8:] < t[:, :1, 8:]
-        return SimpleNamespace(bf=m, bf_extra=m, bf_missing=~m, bf_matched=m)
+        return SimpleNamespace(
+            bf=m,
+            bf_extra=m,
+            bf_missing=~m,
+            bf_matched=m,
+            bf_counts=torch.tensor([[1, 2]], dtype=torch.long),
+        )
 
     raw = configure_v7(raw, teacher)
+    raw.bf_min_support_pixels = 1
     if state is not None:
         raw.load_state_dict(state, strict=True)
     return raw
@@ -86,7 +100,6 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(train, "generator", tiny_generator)
-    # Synthetic eight-pixel glyphs have no COCO references or real teacher.
     monkeypatch.setattr(
         train,
         "validation_card",
@@ -96,7 +109,6 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     )
     monkeypatch.setattr(train, "check_inputs", shim)
     monkeypatch.setattr(train, "datasets", lambda *unused: (TinyRecords(), TinyRecords(True)))
-    # This integration fixture has no COCO source. The scoped recognizer is covered separately.
     monkeypatch.setattr(
         train,
         "jt_training_card",
@@ -151,12 +163,23 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
         assert left == right and left["train_samples"] == 128 and left["optimizer_updates"] == 2
         assert left["train_generator_batch_calls"] == 8
         assert left["validation"]["samples"] == 229
-    from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, TRAIN_TAG, HISTORICAL_L1
+        assert left["validation"]["n_bf_active"] == 133
+    from util.v7_dashboard import (
+        DASHBOARD,
+        EXTRA_VAL_SCALARS,
+        HISTORICAL_L1,
+        PARTS,
+        TRAIN_SLOTS,
+        TRAIN_TAG,
+    )
     from math import fsum
 
     directory = args.output / DASHBOARD
     tb = EventAccumulator(str(directory), size_guidance={"images": 0}).Reload()
-    assert set(tb.Tags()["scalars"]) == {"train/total", "val/total", HISTORICAL_L1}
+    expected_scalars = {"train/total", "val/total", HISTORICAL_L1} | {
+        tag for _, tag in EXTRA_VAL_SCALARS
+    }
+    assert set(tb.Tags()["scalars"]) == expected_scalars
     assert set(tb.Tags()["images"]) == {TRAIN_TAG, "epoch:000/validation", "epoch:001/validation"}
     assert [i.step for i in tb.Images(TRAIN_TAG)] == [
         e * TRAIN_SLOTS + i for e in range(2) for i in range(8)
@@ -176,21 +199,31 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     hparams = json.loads((args.output / "hparams.json").read_text())
     assert hparams["version"] == train.VERSION
     assert hparams["modes"] == [0.5, 0.1, 0.4]
-    assert hparams["mask_background_patches"] is True
-    assert hparams["bf_warmup_epochs"] == 10
-    assert hparams["bf_weight_final"] == pytest.approx(0.5)
+    assert hparams["pixel_masking"] is True
+    assert hparams["bf_warmup_epochs"] == 5
+    assert hparams["bf_warmup_duration"] == 5
+    assert hparams["bf_weight_final"] == pytest.approx(BF_WEIGHT_FINAL)
+    assert hparams["edge_warmup_epochs"] == 10
+    assert hparams["edge_warmup_duration"] == 8
     assert hparams["fp32_decoder_pred"] is True
     assert hparams["input_tokens_lrd_layer0"] is True
+    assert hparams["bf16_grad_scaler_enabled"] is False
 
 
-class AreaProbe(torch.nn.Module):
+class WindowProbe(torch.nn.Module):
     patch_size = 1
     loss_func = "smoothl1"
+    smooth_l1_beta = 0.05
+    rgb_fg_weight = 0.5
     style_weight = 0.0
-    f2_extra_ink_weight = 1.0
+    edge_weight_final = 0.0
+    bf_warmup_epochs = 0
+    bf_warmup_duration = 0
+    bf_weight_final = 0.25
     bf_defect_ink_weight = 1.5
-    bf_extra_ink_weight = 1.0
     bf_overlap_policy = "independent"
+    bf_min_support_pixels = 1
+    mode_weights = {"BF": 0.5, "JT": 0.1, "FULL": 0.4}
 
     def __init__(self):
         super().__init__()
@@ -199,80 +232,106 @@ class AreaProbe(torch.nn.Module):
     def get_dynamic_loss_weights(self, epoch):
         return 0.0, 0.0
 
-    def vgg_loss(self, p, t):
-        return p.new_zeros(())
+    def vgg_loss(self, p, t, per_sample=False):
+        return p.new_zeros(len(p)) if per_sample else p.new_zeros(())
 
-    def improved_edge_detection(self, v):
-        return v[:, :1]
+    @staticmethod
+    def stroke_regions(pred, target, batch):
+        from types import SimpleNamespace
+
+        h = target.shape[2] // 2
+        bf = torch.ones((len(pred), 1, h, target.shape[3]), dtype=torch.bool, device=pred.device)
+        z = torch.zeros_like(bf)
+        return SimpleNamespace(bf=bf, bf_extra=z, bf_missing=z, jt=z)
 
     @staticmethod
     def inputs(rank, step):
+        mode = "BF" if step < 8 else ("JT" if step < 10 else "FULL")
         features = torch.ones(2, 3, 4, 2) * (0.15 + rank + 0.05 * step)
         features[1, 0] *= -2.0
         mask = torch.zeros((2, 4, 2), dtype=torch.bool)
-        mask[0, 0, 0] = True
-        mask[1, 2:] = True
+        if mode == "FULL":
+            mask[:, 2:] = True
+        elif mode == "JT":
+            mask[:, 2:, 0] = True
+        else:
+            mask[:, ::2, :] = True
         valid = torch.ones_like(features)
-        if rank == 0 or step < 4:
-            valid[1].zero_()
-            valid[1, 0, 2, 1] = 1
-        return features, mask, valid
+        win_m = 32 if mode == "BF" else (8 if mode == "JT" else 24)
+        has_bf = torch.tensor([True, False] if mode == "JT" else [True, True])
+        return mode, features, mask, valid, win_m, has_bf
 
     def forward(self, rank, step):
         from util.v7_loss import mixed_objective
 
-        f, m, v = self.inputs(rank, step)
+        mode, f, m, v, wm, has_bf = self.inputs(rank, step)
         return mixed_objective(
             self,
             self.scale * f,
             torch.zeros_like(f),
             m,
             v,
-            0,
-            {"mode": ["BF", "FULL"], "has_bf": torch.tensor([True, False])},
+            10,
+            {
+                "mode": [mode, mode],
+                "has_bf": has_bf,
+                "stroke_reference": {"bf_count": torch.tensor([1, 1])},
+                "win_mode_count": torch.tensor([wm, wm]),
+                "win_bf_active_count": torch.tensor([28, 28]),
+                "world_size": 2,
+            },
         )[0]
 
 
-def check_ddp_accumulation_area(rank):
+def check_ddp_window_equivalence(rank):
     from contextlib import nullcontext
-    import torch.nn.functional as F
+    from util.pen_loss import fg_bg_rgb_loss, local_bf_loss
 
-    wrapped = torch.nn.parallel.DistributedDataParallel(AreaProbe())
-    # Two ranks, two real samples per local forward, and 16 accumulation steps.
+    wrapped = torch.nn.parallel.DistributedDataParallel(WindowProbe())
+    # Two ranks, 16 homogeneous microbatches of size 2 => 64-sample window (28 active Local BF).
     for j in range(16):
         with wrapped.no_sync() if j < 15 else nullcontext():
-            (wrapped(rank, j) / 16).backward()
+            wrapped(rank, j).backward()
+
     scale = torch.tensor(0.3, requires_grad=True)
-    local = []
-    global_micro = []
-    all_num = []
-    all_count = []
+    by_mode = {"BF": [], "JT": [], "FULL": []}
+    bf_active = []
     for j in range(16):
-        nums = []
-        counts = []
         for r in range(2):
-            f, m, v = AreaProbe.inputs(r, j)
+            mode, f, m, v, _, has_bf = WindowProbe.inputs(r, j)
             p = scale * f
-            active = (m[:, None] & v.bool()).expand_as(p)
-            num = (
-                F.smooth_l1_loss(p, torch.zeros_like(p), reduction="none", beta=0.01)
-                * active
-            ).sum()
-            count = active.sum()
-            local.append(num / (count + 0.01))
-            nums.append(num)
-            counts.append(count)
-        global_micro.append(sum(nums) / (sum(counts) + 0.01))
-        all_num.extend(nums)
-        all_count.extend(counts)
-
-    def grad(x):
-        return torch.autograd.grad(x, scale, retain_graph=True)[0]
-
-    got = wrapped.module.scale.grad
-    torch.testing.assert_close(got, grad(sum(local) / 32), rtol=2e-6, atol=1e-7)
-    assert not torch.isclose(got, grad(sum(global_micro) / 16), rtol=1e-3)
-    assert not torch.isclose(got, grad(sum(all_num) / (sum(all_count) + 0.01)), rtol=1e-3)
+            gt = torch.zeros_like(p)
+            if mode == "BF":
+                vals, _, _ = fg_bg_rgb_loss(p, gt, m[:, None] & v.bool(), beta=0.05, fg_weight=0.5)
+            else:
+                v_eff = (v.bool() & m[:, None]) if mode == "JT" else v.bool()
+                vals, _, _ = fg_bg_rgb_loss(
+                    p[:, :, 2:], gt[:, :, 2:], v_eff[:, :, 2:], beta=0.05, fg_weight=0.5
+                )
+                bf_dom = torch.ones((2, 1, 2, 2), dtype=torch.bool)
+                z_dom = torch.zeros_like(bf_dom)
+                bf_vals, _ = local_bf_loss(
+                    p[:, :, 2:],
+                    gt[:, :, 2:],
+                    v_eff[:, :, 2:],
+                    bf_dom,
+                    has_bf,
+                    bf_extra_domain=z_dom,
+                    bf_missing_domain=z_dom,
+                    defect_k=1.5,
+                    beta=0.05,
+                    min_support_pixels=1,
+                )
+                for idx in range(2):
+                    if has_bf[idx]:
+                        bf_active.append(bf_vals[idx])
+            by_mode[mode].extend(vals.unbind(0))
+    assert len(bf_active) == 28
+    exact_window = sum(
+        WindowProbe.mode_weights[m] * torch.stack(xs).mean() for m, xs in by_mode.items()
+    ) + WindowProbe.bf_weight_final * torch.stack(bf_active).mean()
+    (want_grad,) = torch.autograd.grad(exact_window, scale)
+    torch.testing.assert_close(wrapped.module.scale.grad, want_grad, rtol=2e-6, atol=1e-7)
 
 
 def _rank(rank, folder):
@@ -281,17 +340,20 @@ def _rank(rank, folder):
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=f"file://{folder}/store")
     try:
         data = TinyRecords()
-        s = ModeSampler(data.pairs, data.weights, seed=7)
+        s = ModeSampler(data.pairs, data.weights, seed=7, microbatch_size=2, update_size=64)
         s.begin(0, 128)
         mine = s.shard(rank, 2)
         shards = [None, None]
         dist.all_gather_object(shards, mine)
-        assert [x for pair in zip(*shards) for x in pair] == s.plan
-        # Different objectives on each rank still reduce the same generator weights.
+        rebuilt = []
+        for t in range(len(mine) // 2):
+            for sh in shards:
+                rebuilt.extend(sh[2 * t : 2 * t + 2])
+        assert rebuilt == s.plan
         model = torch.nn.parallel.DistributedDataParallel(tiny_generator())
         opt = torch.optim.SGD(model.parameters(), lr=0.01)
         for modes, has in ((["BF"], [True]), (["FULL"] if rank == 0 else ["JT"], [rank == 0])):
-            im, t, mask, v = layout(modes)
+            im, t, mask, v = layout(modes, pixel=True)
             opt.zero_grad()
             loss, _, _ = model(im, t, mask, v, epoch=30, no_gan=True, v7_batch=meta(modes, has))
             loss.backward()
@@ -299,12 +361,12 @@ def _rank(rank, folder):
         weights = [torch.zeros_like(model.module.decoder_pred[-1].weight) for _ in range(2)]
         dist.all_gather(weights, model.module.decoder_pred[-1].weight)
         assert torch.equal(*weights)
-        check_ddp_accumulation_area(rank)
+        check_ddp_window_equivalence(rank)
     finally:
         dist.destroy_process_group()
 
 
-def test_two_real_gloo_ranks_share_global_plan_and_mixed_gradients(tmp_path):
+def test_two_real_gloo_ranks_share_global_plan_and_window_gradients(tmp_path):
     if not torch.distributed.is_gloo_available():
         pytest.skip("the installed PyTorch lacks Gloo")
     torch.multiprocessing.spawn(_rank, args=(str(tmp_path),), nprocs=2, join=True)
@@ -356,7 +418,6 @@ def test_offline_historical_quality_and_s_match_on_common_predictions(tmp_path):
         jieti_soft_fg="linear",
         jieti_pred_mass_ratio=0.1,
     )
-    # Hold all GEN/GT and domain answers fixed across the two evaluation paths.
     legacy = deepcopy(raw)
     legacy.runb_v7 = False
     legacy.dual_jieti_loss = LowerJietiLoss(pool=4)
@@ -369,26 +430,31 @@ def test_offline_historical_quality_and_s_match_on_common_predictions(tmp_path):
     assert all(p.grad is None for p in raw.parameters())
 
 
-def test_validation_uses_per_forward_rgb_while_historical_l1_stays_per_glyph(monkeypatch):
+def test_validation_uses_per_sample_fg_bg_rgb_and_conditional_local_bf(monkeypatch):
     from torch.utils.data import DataLoader, default_collate
-    import torch.nn.functional as F
+    from util.pen_loss import fg_bg_rgb_loss
 
-    class FixedProbe(AreaProbe):
+    class FixedProbe(WindowProbe):
+        bf_weight_final = 0.25
+        bf_min_support_pixels = 1
+
         def predict_full(self, image, target, mask):
             return image
 
         def stroke_regions(self, p, t, b, *, capture=None):
-            z = torch.zeros_like(p[:, :1, 2:], dtype=torch.bool)
-            return SimpleNamespace(bf=z, bf_extra=z, bf_missing=z)
+            z = torch.ones_like(p[:, :1, 2:], dtype=torch.bool)
+            return SimpleNamespace(
+                bf=z,
+                bf_extra=torch.zeros_like(z),
+                bf_missing=torch.zeros_like(z),
+                bf_counts=torch.tensor([[2, 4]], dtype=torch.long),
+            )
 
     items = []
     for i in range(229):
         gt = torch.zeros((3, 4, 2))
         v = torch.ones_like(gt)
-        if i % 2 == 0:
-            v.zero_()
-            v[0, 2, 0] = 1
-        im = torch.ones_like(gt) * (0.8 if i % 2 else -0.1)
+        im = torch.ones_like(gt) * (0.8 if i % 2 else -0.2)
         mask = torch.zeros((4, 2), dtype=torch.bool)
         mask[2:] = True
         items.append(
@@ -407,27 +473,24 @@ def test_validation_uses_per_forward_rgb_while_historical_l1_stays_per_glyph(mon
     stats, _ = train.validate(
         FixedProbe(), DataLoader(items, batch_size=2), torch.device("cpu"), 10, 1
     )
-    rgb, historic, old = 0.0, 0.0, 0.0
-    for start in range(0, len(items), 2):
-        b = default_collate(items[start : start + 2])
+    rgb_sum, bf_sum, historic = 0.0, 0.0, 0.0
+    for i, item in enumerate(items):
+        b = default_collate([item])
         pred, gt = b["image"], b["target"]
         active = b["valid"].bool() & b["mask"][:, None]
-        num = (
-            (
-                F.smooth_l1_loss(pred, gt, reduction="none", beta=0.01)
-                * active
-            )
-            .flatten(1)
-            .sum(1)
-        )
-        count = active.flatten(1).sum(1)
-        rgb += float(num.sum() / (count.sum() + 0.01)) * len(pred)
-        old += float((num / (count + 0.01)).sum())
-        historic += float((((pred - gt).abs() * active).flatten(1).sum(1) / (count + 0.01)).sum())
-    assert stats["components"]["RGB"] == pytest.approx(rgb / 229, abs=1e-7)
-    assert stats["objective"] == pytest.approx(rgb / 229, abs=1e-7)
-    assert stats["loss"] == pytest.approx(historic / 229, abs=1e-7)
-    assert abs(stats["objective"] - old / 229) > 0.1
+        val_rgb, _, _ = fg_bg_rgb_loss(pred[:, :, 2:], gt[:, :, 2:], b["valid"][:, :, 2:].bool(), beta=0.05)
+        rgb_sum += float(val_rgb[0])
+        if i < 133:
+            bf_sum += float(val_rgb[0])  # all-zero gt is uniform FG; defect_k=1.5 unused since extra/missing=0
+        historic += float(((pred - gt).abs() * active).sum() / (active.sum() + 0.01))
+    assert stats["components"]["RGB"] == pytest.approx(rgb_sum / 229, rel=1e-6)
+    # Conditional active mean divides by 133 active BF pairs, NOT 229!
+    assert stats["components"]["Local BF"] == pytest.approx(0.25 * bf_sum / 133, rel=1e-6)
+    assert stats["objective"] == pytest.approx(
+        stats["components"]["RGB"] + stats["components"]["Local BF"], rel=1e-6
+    )
+    assert stats["loss"] == pytest.approx(historic / 229, rel=1e-6)
+    assert stats["BF_match_rate"] == pytest.approx(0.5)
 
 
 def test_reject_retired_rgb_protocol_for_resume(tmp_path, monkeypatch):

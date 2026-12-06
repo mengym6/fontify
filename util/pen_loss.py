@@ -10,6 +10,9 @@ from torch.nn import functional as F
 from stroke_extraction import BF_WEIGHT
 
 EPS = 1e-8
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+_LUMA = (0.299, 0.587, 0.114)
 
 
 class PenLoss(NamedTuple):
@@ -27,9 +30,9 @@ class PenLoss(NamedTuple):
     bf_missing_boost: torch.Tensor
 
 
-def pixel_error(kind, pred, target):
+def pixel_error(kind, pred, target, *, beta=0.01):
     if kind == "smoothl1":
-        return F.smooth_l1_loss(pred, target, reduction="none", beta=0.01)
+        return F.smooth_l1_loss(pred, target, reduction="none", beta=beta)
     if kind == "l1":
         return (pred - target).abs()
     if kind == "l2":
@@ -37,6 +40,177 @@ def pixel_error(kind, pred, target):
     if kind == "l1l2":
         return ((pred - target).abs() + (pred - target).square()) * 0.5
     raise ValueError(f"Unknown pixel loss {kind}")
+
+
+def linear_gray01(image, *, clamp=False):
+    """Map ImageNet-normalized RGB [B,3,H,W] to FP32 grayscale [B,1,H,W] without cutting grad."""
+    mean = image.new_tensor(_IMAGENET_MEAN, dtype=torch.float32)[None, :, None, None]
+    std = image.new_tensor(_IMAGENET_STD, dtype=torch.float32)[None, :, None, None]
+    luma = image.new_tensor(_LUMA, dtype=torch.float32)[None, :, None, None]
+    rgb = image.float() * std + mean
+    if clamp:
+        rgb = rgb.clamp(0.0, 1.0)
+    return (rgb * luma).sum(dim=1, keepdim=True)
+
+
+def fg_bg_rgb_loss(pred, target, support, *, beta=0.05, fg_weight=0.5, ink_threshold=0.5):
+    """Per-sample foreground/background decoupled Smooth L1 reconstruction.
+
+    support: bool [B, C, H, W] (or [B, 1, H, W] broadcastable to pred).
+    Returns (loss, fg_mean, bg_mean), each shape [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred_f, target_f = pred.float(), target.float()
+        sup = support.bool().expand_as(pred_f)
+        err = F.smooth_l1_loss(pred_f, target_f, reduction="none", beta=beta)
+        gt_gray = linear_gray01(target_f.detach(), clamp=True)
+        is_fg = (gt_gray < ink_threshold).expand_as(pred_f)
+        fg_mask = sup & is_fg
+        bg_mask = sup & ~is_fg
+
+        fg_n = fg_mask.sum(dim=(1, 2, 3))
+        bg_n = bg_mask.sum(dim=(1, 2, 3))
+        all_n = sup.sum(dim=(1, 2, 3))
+
+        fg_mean = (err * fg_mask).sum(dim=(1, 2, 3)) / (fg_n + EPS)
+        bg_mean = (err * bg_mask).sum(dim=(1, 2, 3)) / (bg_n + EPS)
+        all_mean = (err * sup).sum(dim=(1, 2, 3)) / (all_n + EPS)
+
+        both = (fg_n > 0) & (bg_n > 0)
+        decoupled = fg_weight * fg_mean + (1.0 - fg_weight) * bg_mean
+        loss = torch.where(all_n > 0, torch.where(both, decoupled, all_mean), pred_f.new_zeros(()))
+        return loss, fg_mean, bg_mean
+
+
+def effective_edge_loss(
+    pred,
+    target,
+    support,
+    *,
+    beta=0.02,
+    edge_band_weight=0.7,
+    edge_threshold=0.05,
+    charbonnier_eps=1e-3,
+):
+    """Non-saturated [0,1] directional+magnitude Sobel edge loss with dilated-band decoupling.
+
+    support: bool [B, 1, H, W]. Returns per-sample edge loss [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred_gray = linear_gray01(pred, clamp=False)
+        gt_gray = linear_gray01(target.detach(), clamp=True)
+        sup = support.bool()
+        comp_gray = torch.where(sup, pred_gray, gt_gray)
+
+        kx = pred_gray.new_tensor(
+            [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]
+        ).view(1, 1, 3, 3) / 8.0
+        ky = kx.transpose(-2, -1).contiguous()
+
+        comp_pad = F.pad(comp_gray, (1, 1, 1, 1), mode="replicate")
+        gt_pad = F.pad(gt_gray, (1, 1, 1, 1), mode="replicate")
+        gx_p = F.conv2d(comp_pad, kx)
+        gy_p = F.conv2d(comp_pad, ky)
+        gx_g = F.conv2d(gt_pad, kx)
+        gy_g = F.conv2d(gt_pad, ky)
+
+        eps2 = charbonnier_eps * charbonnier_eps
+        mag_p = torch.sqrt(gx_p.square() + gy_p.square() + eps2)
+        mag_g = torch.sqrt(gx_g.square() + gy_g.square() + eps2)
+
+        dir_err = 0.5 * (
+            F.smooth_l1_loss(gx_p, gx_g, reduction="none", beta=beta)
+            + F.smooth_l1_loss(gy_p, gy_g, reduction="none", beta=beta)
+        )
+        mag_err = F.smooth_l1_loss(mag_p, mag_g, reduction="none", beta=beta)
+        err = 0.5 * dir_err + 0.5 * mag_err
+
+        raw_edge = (mag_g > edge_threshold).float()
+        dilated = F.max_pool2d(raw_edge, kernel_size=3, stride=1, padding=1) > 0.5
+        edge_band = sup & dilated
+        flat_band = sup & ~dilated
+
+        edge_n = edge_band.sum(dim=(1, 2, 3))
+        flat_n = flat_band.sum(dim=(1, 2, 3))
+        all_n = sup.sum(dim=(1, 2, 3))
+
+        edge_mean = (err * edge_band).sum(dim=(1, 2, 3)) / (edge_n + EPS)
+        flat_mean = (err * flat_band).sum(dim=(1, 2, 3)) / (flat_n + EPS)
+        all_mean = (err * sup).sum(dim=(1, 2, 3)) / (all_n + EPS)
+
+        both = (edge_n > 0) & (flat_n > 0)
+        decoupled = edge_band_weight * edge_mean + (1.0 - edge_band_weight) * flat_mean
+        return torch.where(all_n > 0, torch.where(both, decoupled, all_mean), pred_gray.new_zeros(()))
+
+
+def local_bf_loss(
+    pred_lower,
+    target_lower,
+    valid_lower,
+    bf,
+    has_bf,
+    *,
+    bf_extra_domain=None,
+    bf_missing_domain=None,
+    defect_k=1.5,
+    overlap_policy="independent",
+    beta=0.05,
+    min_support_pixels=64,
+):
+    """Per-sample pure Local BF loss with weighted denominator and minimum support guard.
+
+    Returns (per_sample_loss [B], active_mask [B]).
+    """
+    with torch.autocast(device_type=pred_lower.device.type, enabled=False):
+        pg, gt = pred_lower.float(), target_lower.float()
+        valid_rgb = valid_lower.bool().expand_as(pg)
+        full = valid_rgb.all(dim=1, keepdim=True)
+        if bf.shape != full.shape or has_bf.shape != (pg.shape[0],):
+            raise ValueError("BF support or label shape differs from the lower glyph batch")
+        union = full & bf.bool().to(pg.device) & has_bf.to(pg.device).bool()[:, None, None, None]
+        active = union.sum(dim=(1, 2, 3)) >= int(min_support_pixels)
+        union = union & active[:, None, None, None]
+
+        rgb_error = F.smooth_l1_loss(pg, gt, reduction="none", beta=beta)
+        base_mask = valid_rgb & union
+        weight = base_mask.to(pg.dtype)
+        if defect_k != 1.0:
+            if (
+                bf_extra_domain is None
+                or bf_missing_domain is None
+                or bf_extra_domain.shape != union.shape
+                or bf_missing_domain.shape != union.shape
+            ):
+                raise ValueError("regional BF weighting requires extra and missing masks")
+            extra_domain = bf_extra_domain.detach().to(pg.device).bool() & union
+            missing_domain = bf_missing_domain.detach().to(pg.device).bool() & union
+            if overlap_policy == "extra":
+                missing_domain = missing_domain & ~extra_domain
+            elif overlap_policy == "missing":
+                extra_domain = extra_domain & ~missing_domain
+            elif overlap_policy != "independent":
+                raise ValueError(f"Unknown BF overlap policy: {overlap_policy}")
+            extra_ink = pg < gt
+            boost = (extra_ink & extra_domain) | (~extra_ink & missing_domain)
+            weight = torch.where(boost & base_mask, weight.new_tensor(float(defect_k)), weight)
+
+        w_sum = weight.sum(dim=(1, 2, 3))
+        loss = torch.where(
+            w_sum > 0, (rgb_error * weight).sum(dim=(1, 2, 3)) / (w_sum + EPS), pg.new_zeros(())
+        )
+        return loss, (w_sum > 0)
+
+
+def vgg_style_per_sample(model, pred, target):
+    """Original YingXu124 full-canvas 896x448 -> 224x224 5-layer Gram L1 per sample."""
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p224 = F.interpolate(
+            pred.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+        )
+        t224 = F.interpolate(
+            target.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+        )
+        return model.vgg_loss(p224, t224, per_sample=True)
 
 
 def pixel_domain(mask, target, patch_size):

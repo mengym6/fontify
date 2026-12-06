@@ -8,10 +8,16 @@ import torch
 from torch.utils.data import default_collate
 
 from data.v7_sampler import Draw
-from train_runb_v7 import check_inputs, datasets, generator, parser
-from util.pen_loss import full_glyph_loss, pixel_domain, region_pen_loss
-from util.v7_loss import bf_local_weight, expand_bf_domains, mixed_objective, teacher_row
 from stroke_extraction.regions import FrozenStrokeRegions
+from train_runb_v7 import check_inputs, datasets, generator, parser
+from util.pen_loss import (
+    effective_edge_loss,
+    fg_bg_rgb_loss,
+    local_bf_loss,
+    pixel_domain,
+    vgg_style_per_sample,
+)
+from util.v7_loss import bf_local_weight, mixed_objective, teacher_row
 
 
 @pytest.mark.skipif(
@@ -37,6 +43,7 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
             i = next(i for i, r in enumerate(train.pairs) if r["pool_type"] == pool)
             batch = default_collate([train[Draw(i, mode, 17)]])
             im, gt, mask, valid = [batch[k] for k in ("image", "target", "mask", "valid")]
+            assert mask.shape == (1, 896, 448)
             with torch.no_grad():
                 loss, pred, regions = raw(
                     im, gt, mask, valid, epoch=30, no_gan=True, v7_batch=batch
@@ -66,7 +73,6 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                     for p in net.parameters()
                 )
             if regions[0] is not None:
-                # Disabling JT decoding cannot alter BF matching, anomaly attribution or the loss union.
                 jointly = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True)
                 jointly.pipeline = real_teacher.pipeline
                 teacher_input = torch.where(area, pred, gt) if mode == "JT" else pred
@@ -82,45 +88,44 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                     real_teacher(teacher_input, gt, teacher_row(batch, 0))
             teacher.reset_mock()
             p = pred.detach().requires_grad_()
-            # Exercise the actual VGG, actual frozen domains and actual image-domain gradients.
             with patch.object(raw, "stroke_regions", return_value=regions[0]):
                 candidate, _ = mixed_objective(raw, p, gt, mask, valid, 30, batch)
                 (g,) = torch.autograd.grad(candidate, p)
-            # CPU conv2d in improved_edge_detection can differ by 1 ULP between no_grad and grad modes.
             torch.testing.assert_close(loss, candidate, rtol=1e-6, atol=1e-6)
+
+            # Independent reference check across all 4 terms including YingXu124 full-canvas style.
+            _, edge_w = raw.get_dynamic_loss_weights(30)
+            style_ref = raw.style_weight * vgg_style_per_sample(raw, p, gt)[0]
             if mode == "BF":
-                terms = region_pen_loss(raw, p, gt, area, valid, 30)
-                channels = (area & valid.bool()).expand_as(p)
-                err = torch.nn.functional.smooth_l1_loss(p, gt, reduction="none", beta=0.01)
-                rgb = (err * channels).sum() / (channels.sum() + 0.01)
-                base = (
-                    rgb
-                    + raw.style_weight * terms.style
-                    + raw.get_dynamic_loss_weights(30)[1] * terms.edge
+                rgb_ref, _, _ = fg_bg_rgb_loss(
+                    p, gt, area & valid.bool(), beta=raw.smooth_l1_beta, fg_weight=raw.rgb_fg_weight
                 )
-            elif mode == "FULL":
-                d = regions[0]
-                union, extra = expand_bf_domains(raw, p, gt, d.bf, d.bf_extra)
-                base = full_glyph_loss(
-                    raw,
-                    p,
-                    gt,
-                    valid,
-                    union,
-                    batch["has_bf"],
-                    30,
-                    bf_weight=bf_local_weight(raw, 30),
-                    bf_extra_domain=extra,
-                    bf_missing_domain=d.bf_missing,
-                ).total
+                edge_ref = effective_edge_loss(
+                    p, gt, area & valid.bool().all(1, keepdim=True),
+                    beta=raw.edge_beta, edge_band_weight=raw.edge_band_weight, edge_threshold=raw.edge_threshold,
+                )
+                base = rgb_ref[0] + style_ref + edge_w * edge_ref[0]
             else:
-                assert not g.masked_select(~area.expand_as(g)).any()
-                assert g.masked_select(area.expand_as(g)).abs().sum() > 0
-                continue
+                v_eff = (valid.bool() & area) if mode == "JT" else valid.bool()
+                pg, gt_l, v_l = p[:, :, 448:], gt[:, :, 448:], v_eff[:, :, 448:]
+                rgb_ref, _, _ = fg_bg_rgb_loss(
+                    pg, gt_l, v_l, beta=raw.smooth_l1_beta, fg_weight=raw.rgb_fg_weight
+                )
+                edge_ref = effective_edge_loss(
+                    pg, gt_l, v_l.all(1, keepdim=True),
+                    beta=raw.edge_beta, edge_band_weight=raw.edge_band_weight, edge_threshold=raw.edge_threshold,
+                )
+                bf_ref = p.new_zeros(())
+                if regions[0] is not None:
+                    d = regions[0]
+                    bf_ps, _ = local_bf_loss(
+                        pg, gt_l, v_l, d.bf, batch["has_bf"],
+                        bf_extra_domain=d.bf_extra, bf_missing_domain=d.bf_missing,
+                        defect_k=raw.bf_defect_ink_weight, overlap_policy=raw.bf_overlap_policy,
+                        beta=raw.smooth_l1_beta, min_support_pixels=raw.bf_min_support_pixels,
+                    )
+                    bf_ref = bf_local_weight(raw, 30) * bf_ps[0]
+                base = rgb_ref[0] + style_ref + edge_w * edge_ref[0] + bf_ref
             (baseline_grad,) = torch.autograd.grad(base, p)
-            torch.testing.assert_close(candidate, base, rtol=0, atol=0)
-            if mode == "BF":
-                # The independent RGB and VGG/Edge reference graphs sum gradients in a different order.
-                torch.testing.assert_close(g, baseline_grad, rtol=2e-6, atol=1e-10)
-            else:
-                torch.testing.assert_close(g, baseline_grad, rtol=0, atol=0)
+            torch.testing.assert_close(candidate, base, rtol=1e-6, atol=1e-7)
+            torch.testing.assert_close(g, baseline_grad, rtol=2e-6, atol=1e-7)

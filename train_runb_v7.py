@@ -1,4 +1,4 @@
-"""Train Run B v7. The training graph never constructs the dual-view modules."""
+"""Train Run B v7.3. Pixel-level masking, YingXu124 style, decoupled RGB/Edge & pure Local BF."""
 
 import argparse
 from collections import Counter
@@ -14,7 +14,13 @@ from torch.utils.data import DataLoader
 
 from data.dual_dataset import DualDataset
 from data.v7_dataset import BACKGROUND_GRAY_THRESHOLD, BF_MASK_REGIONS, V7TrainDataset
-from data.v7_sampler import DEFAULT_MODE_CYCLE, DEFAULT_MODE_RATIOS, ModeSampler, epoch_draw_count
+from data.v7_sampler import (
+    DEFAULT_MODE_CYCLE,
+    DEFAULT_MODE_RATIOS,
+    ModeSampler,
+    SAMPLER_VERSION,
+    epoch_draw_count,
+)
 from stroke_extraction import RGB_PARENT_SHA256, V3_TEACHER_SHA256, weight_files
 from stroke_extraction.regions import FrozenStrokeRegions
 from tools.dual_view_protocol import cache_hash, hash_files, sha256_file
@@ -23,27 +29,40 @@ from util.lr_decay import param_groups_lrd
 from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
-from util.pen_loss import full_glyph_loss, pixel_domain
+from util.pen_loss import (
+    effective_edge_loss,
+    fg_bg_rgb_loss,
+    local_bf_loss,
+    pixel_domain,
+    vgg_style_per_sample,
+)
 from util.runb_data import fixed_counts, validation_files
+from util.stroke_rgb_validation import rgb01
 from util.v7_loss import (
+    BF_MIN_SUPPORT_PIXELS,
     BF_WARMUP_DURATION,
     BF_WARMUP_EPOCHS,
     BF_WEIGHT_FINAL,
+    DEFAULT_MODE_WEIGHTS,
+    EDGE_BAND_WEIGHT,
+    EDGE_BETA,
+    EDGE_THRESHOLD,
+    EDGE_WARMUP_DURATION,
+    EDGE_WARMUP_EPOCHS,
+    EDGE_WEIGHT_FINAL,
     GLOBAL_RGB_EXTRA_WEIGHT,
-    SMUDGE_GRAY_BAND,
-    SMUDGE_GT_BG_MIN,
+    RGB_FG_WEIGHT,
+    SMOOTH_L1_BETA,
+    STYLE_WEIGHT_FINAL,
     bf_local_weight,
     configure_v7,
-    detached_parts,
-    expand_bf_domains,
-    local_batch_objective,
     teacher_row,
 )
 from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7.2-anti-smudge-4"
+VERSION = "runb-v7.3-pixel-balanced-5"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -88,7 +107,7 @@ def datasets(args, train_file, val_files, fixed):
         mask,
         augment_bf=not args.no_bf_augment,
         color_jitter=args.bf_color_jitter,
-        mask_background_patches=not args.no_mask_background_patches,
+        pixel_masking=not args.no_pixel_masking,
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
@@ -106,8 +125,6 @@ def generator(args, state=None):
     import models_train
 
     model = getattr(models_train, ARCH)(dual_view=False)
-    # The historical head warm-up changed only dual modules. All retained
-    # parent tensors, including the RGB decoder, come from the identical ep14.
     if state is None:
         state = read_rgb_checkpoint(args.parent)["model"]
     model.load_state_dict(state, strict=True)
@@ -172,11 +189,28 @@ def samples_to(batch, device):
 
 @torch.no_grad()
 def validate(raw, loader, device, epoch, world):
-    """One full-mask prediction for both the historical L1 and the v7 FULL objective."""
+    """One full-mask prediction for historical L1, v7.3 objective & FG/BG/IoU/BF diagnostics."""
     raw.eval()
+    # [l1_bf_sum, n_bf_hist, l1_jt_sum, n_jt_hist, calls]
     sums = torch.zeros(5, device=device, dtype=torch.float64)
-    full_sums = torch.zeros(1 + len(PARTS), device=device, dtype=torch.float64)
+    # [rgb_sum, style_sum, edge_sum, bf_sum, bf_eligible_n]
+    part_acc = torch.zeros(5, device=device, dtype=torch.float64)
+    # [fg_l1_sum, bg_l1_sum, ink_inter, ink_union, bf_matched_refs, bf_total_refs]
+    diag = torch.zeros(6, device=device, dtype=torch.float64)
     frames = {}
+
+    beta = float(getattr(raw, "smooth_l1_beta", SMOOTH_L1_BETA))
+    fg_weight = float(getattr(raw, "rgb_fg_weight", RGB_FG_WEIGHT))
+    edge_beta = float(getattr(raw, "edge_beta", EDGE_BETA))
+    edge_band_weight = float(getattr(raw, "edge_band_weight", EDGE_BAND_WEIGHT))
+    edge_threshold = float(getattr(raw, "edge_threshold", EDGE_THRESHOLD))
+    defect_k = float(getattr(raw, "bf_defect_ink_weight", 1.5))
+    overlap_policy = getattr(raw, "bf_overlap_policy", "independent")
+    min_support = int(getattr(raw, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
+    style_weight = float(getattr(raw, "style_weight", STYLE_WEIGHT_FINAL))
+    _, edge_weight = raw.get_dynamic_loss_weights(epoch)
+    bf_weight = bf_local_weight(raw, epoch)
+
     for batch in loader:
         im, gt, mask, valid = samples_to(batch, device)
         pred = raw.predict_full(im, gt, mask=mask.flatten(1))
@@ -192,63 +226,107 @@ def validate(raw, loader, device, epoch, world):
                 sums.new_ones(()),
             )
         )
-        rgb_sums, groups = [], []
-        bf_weight = bf_local_weight(raw, epoch)
+
+        lower = gt.shape[2] // 2
+        pg, gt_l, v_l = pred[:, :, lower:], gt[:, :, lower:], valid[:, :, lower:].bool()
+        rgb_ps, _, _ = fg_bg_rgb_loss(pg, gt_l, v_l, beta=beta, fg_weight=fg_weight)
+        style_ps = vgg_style_per_sample(raw, pred, gt)
+        edge_ps = effective_edge_loss(
+            pg,
+            gt_l,
+            v_l.all(dim=1, keepdim=True),
+            beta=edge_beta,
+            edge_band_weight=edge_band_weight,
+            edge_threshold=edge_threshold,
+        )
+        part_acc[0] += rgb_ps.double().sum()
+        part_acc[1] += (style_weight * style_ps).double().sum()
+        part_acc[2] += (edge_weight * edge_ps).double().sum()
+
+        # Diagnostic [0,1] FG/BG L1 and corpus IoU (exact ablate.py definition).
+        pr01, gt01 = rgb01(pg), rgb01(gt_l)
+        pr_gray = 0.299 * pr01[:, 0] + 0.587 * pr01[:, 1] + 0.114 * pr01[:, 2]
+        gt_gray = 0.299 * gt01[:, 0] + 0.587 * gt01[:, 1] + 0.114 * gt01[:, 2]
+        pm, gm = pr_gray < 0.5, gt_gray < 0.5
+        q = v_l.all(dim=1)
+        err01 = (pr01 - gt01).abs().mean(dim=1)
+        for i in range(len(pred)):
+            qi = q[i]
+            fg_m = qi & gm[i]
+            bg_m = qi & ~gm[i]
+            if fg_m.any():
+                diag[0] += err01[i][fg_m].double().mean()
+            if bg_m.any():
+                diag[1] += err01[i][bg_m].double().mean()
+            diag[2] += (pm[i] & gm[i] & qi).double().sum()
+            diag[3] += ((pm[i] | gm[i]) & qi).double().sum()
+
         for i, index in enumerate(batch["fixed_index"].tolist()):
             sl = slice(i, i + 1)
             shown = index in range(0, 80, 2)
             capture = [] if shown else None
-            flags = batch["has_bf"][sl].to(device)
-            if bool(batch["has_bf"][i]):
+            flags = batch["has_bf"][sl].to(device).bool()
+            if flags.item():
                 d = raw.stroke_regions(pred[sl], gt[sl], teacher_row(batch, i), capture=capture)
-                union, extra, missing = d.bf, d.bf_extra, d.bf_missing
-                union, extra = expand_bf_domains(raw, pred[sl], gt[sl], union, extra)
-            else:
-                union = torch.zeros_like(area[sl, :1, gt.shape[2] // 2 :], dtype=torch.bool)
-                extra = missing = union
-            terms = full_glyph_loss(
-                raw,
-                pred[sl],
-                gt[sl],
-                valid[sl],
-                union,
-                flags,
-                epoch,
-                bf_weight=bf_weight,
-                bf_extra_domain=extra,
-                bf_missing_domain=missing,
-                rgb_sums=rgb_sums,
-            )
-            groups.append((1, terms))
+                bf_i, _ = local_bf_loss(
+                    pg[sl],
+                    gt_l[sl],
+                    v_l[sl],
+                    d.bf,
+                    flags,
+                    bf_extra_domain=d.bf_extra,
+                    bf_missing_domain=d.bf_missing,
+                    defect_k=defect_k,
+                    overlap_policy=overlap_policy,
+                    beta=beta,
+                    min_support_pixels=min_support,
+                )
+                part_acc[3] += (bf_weight * bf_i[0]).double()
+                part_acc[4] += 1.0
+                if getattr(d, "bf_counts", None) is not None:
+                    diag[4] += d.bf_counts[0, 0].double()
+                    diag[5] += d.bf_counts[0, 1].double()
             if shown:
                 frames[index] = validation_card(
                     batch, i, pred, raw.stroke_regions, raw.patch_size, epoch, captured=capture
                 )
-        batch_loss, parts = local_batch_objective(raw, rgb_sums, groups, epoch)
-        full_sums[0] += batch_loss.double() * len(pred)
-        full_sums[1:] += detached_parts(parts) * len(pred)
+
     if world > 1:
         dist.all_reduce(sums)
-        dist.all_reduce(full_sums)
+        dist.all_reduce(part_acc)
+        dist.all_reduce(diag)
     shards = gather(frames, world)
     bf_sum, bf_n, jt_sum, jt_n, calls = sums.tolist()
     if (bf_n, jt_n) != (133, 96):
         raise ValueError(f"fixed validation evaluated BF={bf_n}, JT={jt_n}")
     if not all(map(math.isfinite, (bf_sum, jt_sum))):
         raise FloatingPointError("nonfinite fixed validation loss")
+    total_n = bf_n + jt_n
+    rgb_s, style_s, edge_s, bf_local_s, bf_elig_n = part_acc.tolist()
+    fg_l1_s, bg_l1_s, inter_s, union_s, m_ref_s, tot_ref_s = diag.tolist()
+    val_parts = [
+        rgb_s / total_n,
+        style_s / total_n,
+        edge_s / total_n,
+        (bf_local_s / bf_elig_n) if bf_elig_n > 0 else 0.0,
+    ]
+    objective = math.fsum(val_parts)
     stats = dict(
-        loss=(bf_sum + jt_sum) / (bf_n + jt_n),
+        loss=(bf_sum + jt_sum) / total_n,
         L1_BF=bf_sum / bf_n,
         L1_JT=jt_sum / jt_n,
         n_bf=int(bf_n),
         n_jt=int(jt_n),
+        n_bf_active=int(bf_elig_n),
+        FG_L1=fg_l1_s / total_n,
+        BG_L1=bg_l1_s / total_n,
+        IoU=inter_s / max(union_s, 1.0),
+        BF_match_rate=(m_ref_s / tot_ref_s) if tot_ref_s > 0 else 0.0,
         generator_batch_calls=int(calls),
-        samples=int(bf_n + jt_n),
+        samples=int(total_n),
+        objective=objective,
+        components=parts_dict(val_parts),
     )
-    full_means = (full_sums / (bf_n + jt_n)).tolist()
-    stats.update(objective=full_means[0], components=parts_dict(full_means[1:]))
-    if not math.isclose(math.fsum(full_means[1:]), full_means[0], rel_tol=2e-6, abs_tol=1e-7):
-        raise ValueError("validation components do not reproduce the full-glyph objective")
     return stats, (
         {i: frame for d in shards for i, frame in d.items()} if shards is not None else {}
     )
@@ -279,9 +357,32 @@ def fit(args, rank, world, device):
     signature = dict(
         **files[3],
         version=VERSION,
-        rgb_reduction="valid_rgb_channels_per_rank_per_forward",
-        smooth_l1_beta=0.01,
+        sampler_version=SAMPLER_VERSION,
+        rgb_reduction="per_sample_fg_bg_decoupled_window_mean",
+        smooth_l1_beta=SMOOTH_L1_BETA,
+        rgb_fg_weight=RGB_FG_WEIGHT,
         f2_extra_ink_weight=GLOBAL_RGB_EXTRA_WEIGHT,
+        style_scope="yingxu124_full_raw_canvas",
+        style_weight=STYLE_WEIGHT_FINAL,
+        edge_formulation="sobel8_dir_mag_dilated70_flat30",
+        edge_beta=EDGE_BETA,
+        edge_band_weight=EDGE_BAND_WEIGHT,
+        edge_threshold=EDGE_THRESHOLD,
+        edge_warmup_epochs=EDGE_WARMUP_EPOCHS,
+        edge_warmup_duration=EDGE_WARMUP_DURATION,
+        edge_weight_final=EDGE_WEIGHT_FINAL,
+        bf_local_reduction="window_conditional_active_weighted_mean",
+        bf_warmup_epochs=BF_WARMUP_EPOCHS,
+        bf_warmup_duration=BF_WARMUP_DURATION,
+        bf_weight_final=BF_WEIGHT_FINAL,
+        bf_min_support_pixels=BF_MIN_SUPPORT_PIXELS,
+        pixel_masking=not args.no_pixel_masking,
+        background_gray_threshold=BACKGROUND_GRAY_THRESHOLD,
+        modes=list(DEFAULT_MODE_RATIOS),
+        mode_weights=dict(DEFAULT_MODE_WEIGHTS),
+        fp32_decoder_pred=True,
+        input_tokens_lrd_layer0=True,
+        bf16_grad_scaler_enabled=False,
         batch_size=args.batch_size,
         effective_batch=64,
         epochs=args.epochs,
@@ -290,16 +391,6 @@ def fit(args, rank, world, device):
         device=device.type,
         augment_bf=not args.no_bf_augment,
         color_jitter=args.bf_color_jitter,
-        mask_background_patches=not args.no_mask_background_patches,
-        background_gray_threshold=BACKGROUND_GRAY_THRESHOLD,
-        modes=list(DEFAULT_MODE_RATIOS),
-        bf_warmup_epochs=BF_WARMUP_EPOCHS,
-        bf_warmup_duration=BF_WARMUP_DURATION,
-        bf_weight_final=BF_WEIGHT_FINAL,
-        bf_smudge_gray_band=list(SMUDGE_GRAY_BAND),
-        bf_smudge_gt_bg_min=SMUDGE_GT_BG_MIN,
-        fp32_decoder_pred=True,
-        input_tokens_lrd_layer0=True,
         lr=args.lr,
         warmup_epochs=args.warmup_epochs,
         min_lr=args.min_lr,
@@ -315,16 +406,12 @@ def fit(args, rank, world, device):
                     optimizer="AdamW",
                     bf_mask_regions_per_glyph=BF_MASK_REGIONS,
                     bf_short_glyph_policy="use_all_available",
-                    jt_training_preview="bf_only_inside_actual_patch_mask",
+                    jt_training_preview="bf_only_inside_actual_pixel_mask",
                     mode_cycle=list(DEFAULT_MODE_CYCLE),
                     betas=[0.9, 0.999],
                     weight_decay=0.1,
                     layer_decay=0.8,
                     clip_grad=3.0,
-                    style_weight=14.73,
-                    edge_warmup_epochs=10,
-                    loss_warmup_duration=8,
-                    edge_weight_final=0.2,
                     bf_extra_ink_weight=1.0,
                     bf_defect_ink_weight=1.5,
                     bf_overlap_policy="independent",
@@ -359,8 +446,16 @@ def fit(args, rank, world, device):
         optimizer_calls[0] += 1
 
     opt.register_step_post_hook(count_update)
-    scaler = NativeScalerWithGradNormCount()
-    sampler = ModeSampler(train.pairs, train.weights, args.seed)
+    # Disable redundant FP16 GradScaler under bfloat16/CPU while keeping grad clipping & norm count.
+    scaler = NativeScalerWithGradNormCount(enabled=False)
+    sampler = ModeSampler(
+        train.pairs,
+        train.weights,
+        args.seed,
+        mode_cycle=DEFAULT_MODE_CYCLE,
+        microbatch_size=args.batch_size,
+        update_size=64,
+    )
     progress = dict(next_epoch=0, updates=0, samples=0, generator_calls=0, best_val=float("inf"))
     local = empty_partial()
     if saved:
@@ -384,12 +479,18 @@ def fit(args, rank, world, device):
             raw.train()
             size = epoch_draw_count(epoch, len(train), 64)
             sampler.begin(epoch, size)
-            slots = train_slots(sampler.plan, world, args.train_preview_count) if rank == 0 else {}
+            slots = (
+                train_slots(
+                    sampler.plan, world, args.train_preview_count, microbatch_size=args.batch_size
+                )
+                if rank == 0
+                else {}
+            )
             loader = make_loader(train, sampler.shard(rank, world), args, device, args.seed + epoch)
             opt.zero_grad(set_to_none=True)
             for step, batch in enumerate(loader):
                 if step % accum == 0:
-                    adjust_learning_rate(opt, epoch + sampler.cursor / size, args)
+                    adjust_learning_rate(opt, epoch + (sampler.cursor + 32) / size, args)
                 update = (step + 1) % accum == 0
                 sync = model.no_sync() if world > 1 and not update else nullcontext()
                 im, gt, mask, valid = samples_to(batch, device)
@@ -398,6 +499,7 @@ def fit(args, rank, world, device):
                         device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
                     ):
                         batch["report_loss_parts"] = True
+                        batch["world_size"] = world
                         loss, pred, regions, part_sums = model(
                             im, gt, mask, valid, epoch=epoch, no_gan=True, v7_batch=batch
                         )
@@ -405,8 +507,9 @@ def fit(args, rank, world, device):
                     if not math.isfinite(value):
                         raise FloatingPointError("nonfinite v7 training loss")
                     previous_calls = optimizer_calls[0]
+                    # Window-equivalent loss already includes exact per-window normalization and world_size.
                     scaler(
-                        loss / accum,
+                        loss,
                         opt,
                         clip_grad=3.0,
                         parameters=raw.parameters(),
@@ -414,7 +517,7 @@ def fit(args, rank, world, device):
                     )
                 start = sampler.cursor + (step % accum) * args.batch_size * world
                 for i in range(len(im)) if rank == 0 else ():
-                    slot = slots.get(start + i * world)
+                    slot = slots.get(start + i)
                     if slot is not None:
                         caption = f"Epoch {epoch + 1:02d}   #{slot + 1}/{len(slots)}   |   "
                         if batch["mode"][i] == "JT":
@@ -427,9 +530,9 @@ def fit(args, rank, world, device):
                             )
                         local["train_previews"][slot] = blob
                 local["component_sums"] = [
-                    a + b for a, b in zip(local["component_sums"], part_sums.tolist())
+                    a + b / world for a, b in zip(local["component_sums"], part_sums.tolist())
                 ]
-                local["loss_sum"] += value * len(im)
+                local["loss_sum"] += value / world
                 local["samples"] += len(im)
                 local["generator_calls"] += 1
                 if update:
@@ -466,7 +569,8 @@ def fit(args, rank, world, device):
             loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
             if samples != size or sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
-            train_loss = loss_sum / samples
+            epoch_updates = size // 64
+            train_loss = loss_sum / epoch_updates
             val_loader = make_loader(val, range(rank, len(val), world), args, device, args.seed)
             val_stats, frames = validate(raw, val_loader, device, epoch, world)
             progress["next_epoch"] = epoch + 1
@@ -477,7 +581,9 @@ def fit(args, rank, world, device):
             progress["best_val"] = min(progress["best_val"], val_stats["loss"])
             if rank == 0:
                 train_parts = (
-                    parts_dict(x / samples for x in component_sums) if complete == world else None
+                    parts_dict(x / epoch_updates for x in component_sums)
+                    if complete == world
+                    else None
                 )
                 if train_parts is not None and not math.isclose(
                     math.fsum(train_parts.values()), train_loss, rel_tol=2e-6, abs_tol=1e-7
@@ -500,7 +606,9 @@ def fit(args, rank, world, device):
                     json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
                 )
                 print(
-                    f"Epoch {epoch}: train {train_loss:.6f}, val {val_stats['loss']:.6f}, samples {size}",
+                    f"Epoch {epoch}: train {train_loss:.6f}, val {val_stats['loss']:.6f} "
+                    f"(IoU {val_stats['IoU']:.4f}, FG {val_stats['FG_L1']:.4f}, "
+                    f"BG {val_stats['BG_L1']:.4f}, BF {val_stats['BF_match_rate']:.3f}), samples {size}",
                     flush=True,
                 )
                 snapshot = dict(
@@ -528,7 +636,7 @@ def parser():
     p.add_argument("--data-path", type=Path, default=Path("fontdata_runb_reviewed"))
     p.add_argument("--parent", type=Path, default=Path("models/vit_base_font/checkpoint-14.pth"))
     p.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
-    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7"))
+    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.3"))
     p.add_argument("--resume", action="store_true")
     p.add_argument(
         "--save-every-updates",
@@ -554,7 +662,7 @@ def parser():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no-bf-augment", action="store_true")
     p.add_argument("--bf-color-jitter", action="store_true")
-    p.add_argument("--no-mask-background-patches", action="store_true")
+    p.add_argument("--no-pixel-masking", action="store_true")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     p.set_defaults(lr=0.00195699, min_lr=0.0, warmup_epochs=10)
     return p

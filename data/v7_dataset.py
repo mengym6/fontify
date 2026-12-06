@@ -1,4 +1,4 @@
-"""Single-record, mode-dependent masking on the reviewed Run B data."""
+"""Single-record, mode-dependent pixel masking on the reviewed Run B data."""
 
 import random
 import numpy as np
@@ -15,16 +15,14 @@ BF_MASK_REGIONS = 11
 BACKGROUND_GRAY_THRESHOLD = 230
 
 
-def pure_background_patches(target_image, patch_size=16, threshold=BACKGROUND_GRAY_THRESHOLD):
-    """Return (grid_h, grid_w) bool mask of patches without foreground pixels (gray < threshold)."""
+def background_pixel_mask(target_image, threshold=BACKGROUND_GRAY_THRESHOLD):
+    """Return (H, W) bool mask of background pixels (gray >= threshold)."""
     gray = np.asarray(target_image.convert("L"))
-    grid_h, grid_w = gray.shape[0] // patch_size, gray.shape[1] // patch_size
-    foreground = (gray < threshold).reshape(grid_h, patch_size, grid_w, patch_size)
-    return ~foreground.any(axis=(1, 3))
+    return gray >= threshold
 
 
 def affine_row(image, target, semantic, translate, scale):
-    """One affine in native square coordinates, before patch quantization."""
+    """One affine in native square coordinates, before pixel masking."""
 
     def warp(x, interpolation, fill):
         return TF.affine(
@@ -54,7 +52,7 @@ class V7TrainDataset(DualDataset):
         *args,
         augment_bf=True,
         color_jitter=False,
-        mask_background_patches=True,
+        pixel_masking=True,
         num_mask_annotations_bf=BF_MASK_REGIONS,
         **kwargs,
     ):
@@ -65,14 +63,15 @@ class V7TrainDataset(DualDataset):
         super().__init__(
             *args,
             is_train=True,
-            pixel_masking=False,
+            pixel_masking=bool(pixel_masking),
             num_mask_annotations_bf=BF_MASK_REGIONS,
             **kwargs,
         )
         self.augment_bf, self.color_jitter = augment_bf, color_jitter
-        self.mask_background_patches = bool(mask_background_patches)
 
-    def jt_component(self, row):
+    def jt_component(self, row, *, pixel=None):
+        if pixel is None:
+            pixel = self.pixel_masking
         raw = load_cached_targets(
             self.target_cache_dir, row, index=self._cache_index, metadata=self._cache_metadata
         )
@@ -89,14 +88,17 @@ class V7TrainDataset(DualDataset):
         if not choices:
             raise ValueError(f"No usable JT component: {row['record_id']}")
         slot = random.choice(choices)
+        selected = regions[slot] if pixel else patches[slot]
         return (
-            patches[slot],
+            selected,
             self._cache_index[row["target_path"]]["annotation_ids"][slot],
             JT_CLASSES[int(raw["classes"][slot])],
         )
 
     def __getitem__(self, draw):
-        index, mode, seed = draw
+        index, mode, seed = draw[:3]
+        win_mode_count = int(draw[3]) if len(draw) >= 4 else 0
+        win_bf_active_count = int(draw[4]) if len(draw) >= 5 else 0
         with fixed_augmentation_seed(seed):
             bottom = self.pairs[index]
             if (
@@ -133,12 +135,8 @@ class V7TrainDataset(DualDataset):
                             )
                         ),
                     )
-                bg_mask = (
-                    np.concatenate(
-                        [pure_background_patches(gt, self.patch_size) for gt in targets], axis=0
-                    )
-                    if self.mask_background_patches
-                    else None
+                bg_rows = (
+                    [background_pixel_mask(gt) for gt in targets] if self.pixel_masking else None
                 )
                 if self.augment_bf and self.color_jitter:
                     brightness, contrast = random.uniform(0.9, 1.1), random.uniform(0.9, 1.1)
@@ -147,18 +145,24 @@ class V7TrainDataset(DualDataset):
                         return TF.adjust_contrast(TF.adjust_brightness(im, brightness), contrast)
 
                     images, targets = list(map(jitter, images)), list(map(jitter, targets))
-                mask = self._semantic_mask(*layers).astype(bool)
-                if bg_mask is not None:
-                    mask = mask | bg_mask
+                if self.pixel_masking:
+                    merged = [(layer > 0) | bg for layer, bg in zip(layers, bg_rows)]
+                    mask = np.concatenate(merged, axis=0).astype(bool)
+                else:
+                    mask = self._semantic_mask(*layers).astype(bool)
+            elif self.pixel_masking:
+                mask = np.zeros((2 * self.image_size, self.image_size), dtype=bool)
+                if mode == "FULL":
+                    mask[self.image_size :] = True
+                else:
+                    comp_pixels, component_id, component = self.jt_component(bottom, pixel=True)
+                    mask[self.image_size :] = comp_pixels | background_pixel_mask(targets[1])
             else:
                 mask = np.zeros((2 * grid, grid), dtype=bool)
                 if mode == "FULL":
                     mask[grid:] = True
                 else:
-                    comp_mask, component_id, component = self.jt_component(bottom)
-                    if self.mask_background_patches:
-                        comp_mask = comp_mask | pure_background_patches(targets[1], self.patch_size)
-                    mask[grid:] = comp_mask
+                    mask[grid:], component_id, component = self.jt_component(bottom, pixel=False)
             target = torch.cat([_normalize(im) for im in targets], 1)
             crop = torch.tensor((0, 0, self.image_size, self.image_size))
             return dict(
@@ -167,6 +171,8 @@ class V7TrainDataset(DualDataset):
                 mask=torch.from_numpy(mask),
                 valid=torch.ones_like(target),
                 mode=mode,
+                win_mode_count=win_mode_count,
+                win_bf_active_count=win_bf_active_count,
                 sample_key=bottom["record_id"],
                 target_path=bottom["target_path"],
                 reference_path=top["target_path"],

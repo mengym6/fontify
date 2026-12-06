@@ -103,8 +103,13 @@ def card(batch, i, pred, domains, patch_size, *, caption="", large=False):
         label((left, y), name)
         sheet.paste(Image.fromarray(x).resize((side, h), Image.Resampling.LANCZOS), (left, y + 22))
 
+    mask_label = (
+        "Actual pixel mask"
+        if batch["mask"][i].numel() == gt.shape[0] * gt.shape[1]
+        else "Actual patch mask"
+    )
     for n, (name, x) in enumerate(
-        zip(("Computer input", "Actual patch mask", "GEN", "GT"), (image, masked, gen, gt))
+        zip(("Computer input", mask_label, "GEN", "GT"), (image, masked, gen, gt))
     ):
         tile(n, name, x, 61, side * 2)
     if domains is not None:

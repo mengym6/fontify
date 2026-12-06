@@ -1,4 +1,4 @@
-"""Global mode quotas, no-replacement cycles and deterministic per-draw seeds."""
+"""Deterministic homogeneous microbatch windows, stratified JT subpools and resumable seeds."""
 
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -13,11 +13,15 @@ class Draw(NamedTuple):
     index: int
     mode: str
     seed: int
+    win_mode_count: int = 0
+    win_bf_active_count: int = 0
 
 
 MODES = ("BF", "JT", "FULL")
+SUBPOOLS = ("BF", "FULL", "JT_DUAL", "JT_ONLY")
 DEFAULT_MODE_CYCLE = ("BF", "FULL", "BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "BF")
 DEFAULT_MODE_RATIOS = tuple(DEFAULT_MODE_CYCLE.count(m) / len(DEFAULT_MODE_CYCLE) for m in MODES)
+SAMPLER_VERSION = 2
 
 
 def _validate_mode_cycle(cycle):
@@ -28,7 +32,7 @@ def _validate_mode_cycle(cycle):
 
 
 def quotas(start, count, cycle=DEFAULT_MODE_CYCLE):
-    """Every consecutive ten slots contain 5 BF, 1 JT and 4 FULL by default."""
+    """Allocate `count` slots along `cycle` starting from cumulative index `start`."""
     cycle = _validate_mode_cycle(cycle)
     period = len(cycle)
     return Counter({m: count // period * cycle.count(m) for m in MODES}) + Counter(
@@ -46,13 +50,25 @@ def epoch_draw_count(epoch, records, effective_batch):
 
 
 class ModeSampler:
-    """Plan once in global order. All ranks reproduce it and take disjoint strides.
+    """Plan deterministic mode-homogeneous microbatch windows once in global order.
 
-    Iteration and DataLoader prefetch never advance the committed cursor. The
-    trainer advances it only after a completed optimizer update on all ranks.
+    Every effective update window (`update_size`, default 64) is partitioned into
+    `update_size // microbatch_size` homogeneous microbatches following `mode_cycle`.
+    JT draws are stratified into independent `JT_DUAL` and `JT_ONLY` no-replacement
+    subpools so `jt_only` records never cluster across epochs. Each Draw carries its
+    window's exact global mode count and active Local BF count for unbiased gradient
+    accumulation across arbitrary ranks and microbatch counts.
     """
 
-    def __init__(self, records, weights, seed=0, mode_cycle=DEFAULT_MODE_CYCLE):
+    def __init__(
+        self,
+        records,
+        weights,
+        seed=0,
+        mode_cycle=DEFAULT_MODE_CYCLE,
+        microbatch_size=2,
+        update_size=64,
+    ):
         self.rows = records
         self.ids = [r["record_id"] for r in records]
         if len(set(self.ids)) != len(records):
@@ -62,6 +78,10 @@ class ModeSampler:
             math.isfinite(w) and w > 0 for w in self.weights
         ):
             raise ValueError("one positive finite sampling weight is required per record")
+        if microbatch_size < 1 or update_size < 1 or update_size % microbatch_size:
+            raise ValueError("update_size must be a positive multiple of microbatch_size")
+        self.microbatch_size = int(microbatch_size)
+        self.update_size = int(update_size)
         self.mode_cycle = _validate_mode_cycle(mode_cycle)
         self.mode_ratios = tuple(self.mode_cycle.count(m) / len(self.mode_cycle) for m in MODES)
         self.pools = {
@@ -70,8 +90,17 @@ class ModeSampler:
         }
         if not all(self.pools.values()):
             raise ValueError("all three mode pools must be non-empty")
+        self.subpools = {
+            "BF": list(self.pools["BF"]),
+            "FULL": list(self.pools["FULL"]),
+            "JT_DUAL": [i for i in self.pools["JT"] if records[i]["has_bf"]],
+            "JT_ONLY": [i for i in self.pools["JT"] if not records[i]["has_bf"]],
+        }
         signature = dict(
+            sampler_version=SAMPLER_VERSION,
             mode_cycle=list(self.mode_cycle),
+            microbatch_size=self.microbatch_size,
+            update_size=self.update_size,
             records=[
                 (r["record_id"], r["pool_type"], r["calligrapher"], r["has_bf"], r["has_jt"], w)
                 for r, w in zip(records, self.weights)
@@ -79,10 +108,31 @@ class ModeSampler:
         )
         self.identity = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
         self.rng = random.Random(seed)
-        self.queues = {m: [] for m in MODES}
+        self.queues = {sp: [] for sp in SUBPOOLS}
         self.cycles = Counter()
-        self.counts = [0] * len(records)  # keyed by the sealed, unique manifest order
+        self.subpool_counts = {sp: [0] * len(records) for sp in SUBPOOLS}
+        self.counts = [0] * len(records)
+        self.mb_cursor = 0
+        self.jt_drawn = 0
+        self.jt_dual_drawn = 0
         self.epoch, self.cursor, self.plan = -1, 0, []
+
+    def _pop_subpool(self, sp, seen_sp):
+        q = self.queues[sp]
+        if not q:
+            q.extend(
+                sorted(self.subpools[sp], key=lambda i: self.rng.expovariate(self.weights[i]))
+            )
+            self.cycles[sp] += 1
+        pos = min(
+            range(len(q)),
+            key=lambda j: (seen_sp[sp][q[j]] > 0, self.subpool_counts[sp][q[j]], seen_sp[sp][q[j]]),
+        )
+        i = q.pop(pos)
+        seen_sp[sp][i] += 1
+        self.subpool_counts[sp][i] += 1
+        self.counts[i] += 1
+        return i
 
     def begin(self, epoch, size):
         if epoch == self.epoch:
@@ -91,39 +141,94 @@ class ModeSampler:
             return
         if epoch != self.epoch + 1 or self.cursor != len(self.plan) or size < 1:
             raise ValueError("finish the current epoch before advancing")
-        counts = quotas(sum(self.counts), size, self.mode_cycle)
-        # Reserve the scarce BF-eligible population first. The JT quota can
-        # then favor previously unseen JT-only records. Shuffle training order below.
-        modes = ["BF"] * counts["BF"] + ["FULL"] * counts["FULL"]
-        self.rng.shuffle(modes)
-        modes.extend(["JT"] * counts["JT"])
-        seen = Counter()
+        mb = self.microbatch_size
+        if size % mb:
+            raise ValueError("epoch draw count must be divisible by microbatch_size")
+        seen_sp = {sp: Counter() for sp in SUBPOOLS}
         self.plan = []
-        for mode in modes:
-            q = self.queues[mode]
-            if not q:
-                # Weighted random permutation is only a tiebreaker. Each cycle
-                # visits the eligible population exactly once before refilling.
-                q.extend(
-                    sorted(self.pools[mode], key=lambda i: self.rng.expovariate(self.weights[i]))
+        remaining = size
+        jt_dual_pool_n = len(self.subpools["JT_DUAL"])
+        jt_total_pool_n = len(self.pools["JT"])
+        while remaining > 0:
+            win_samples = min(self.update_size, remaining)
+            win_mbs = win_samples // mb
+            mb_counts = quotas(self.mb_cursor, win_mbs, self.mode_cycle)
+            self.mb_cursor += win_mbs
+
+            n_bf = mb_counts["BF"] * mb
+            n_jt = mb_counts["JT"] * mb
+            n_full = mb_counts["FULL"] * mb
+
+            total_jt_after = self.jt_drawn + n_jt
+            want_dual_after = round(total_jt_after * jt_dual_pool_n / jt_total_pool_n)
+            n_jt_dual = max(0, min(n_jt, want_dual_after - self.jt_dual_drawn))
+            n_jt_only = n_jt - n_jt_dual
+            self.jt_drawn = total_jt_after
+            self.jt_dual_drawn += n_jt_dual
+
+            win_bf_active = n_full + n_jt_dual
+            mode_counts = {"BF": n_bf, "JT": n_jt, "FULL": n_full}
+
+            # BF homogeneous microbatches
+            bf_draws = [
+                Draw(self._pop_subpool("BF", seen_sp), "BF", self.rng.getrandbits(63), n_bf, win_bf_active)
+                for _ in range(n_bf)
+            ]
+            # FULL homogeneous microbatches
+            full_draws = [
+                Draw(
+                    self._pop_subpool("FULL", seen_sp),
+                    "FULL",
+                    self.rng.getrandbits(63),
+                    n_full,
+                    win_bf_active,
                 )
-                self.cycles[mode] += 1
-            pos = min(range(len(q)), key=lambda j: (seen[q[j]] > 0, self.counts[q[j]], seen[q[j]]))
-            i = q.pop(pos)
-            seen[i] += 1
-            self.counts[i] += 1
-            self.plan.append(Draw(i, mode, self.rng.getrandbits(63)))
-        # Interleave the modes without reordering a mode's no-replacement cycle.
-        # This matters when a queue refills part-way through an epoch.
-        by_mode = {m: iter([d for d in self.plan if d.mode == m]) for m in MODES}
-        self.rng.shuffle(modes)
-        self.plan = [next(by_mode[m]) for m in modes]
+                for _ in range(n_full)
+            ]
+            # JT homogeneous microbatches (stratified JT_DUAL + JT_ONLY mixed cleanly within JT)
+            jt_tags = ["JT_DUAL"] * n_jt_dual + ["JT_ONLY"] * n_jt_only
+            self.rng.shuffle(jt_tags)
+            jt_draws = [
+                Draw(
+                    self._pop_subpool(sp, seen_sp),
+                    "JT",
+                    self.rng.getrandbits(63),
+                    mode_counts["JT"],
+                    win_bf_active,
+                )
+                for sp in jt_tags
+            ]
+
+            # Interleave mode microbatches randomly within the window while preserving strict
+            # FIFO no-replacement cycle order inside every subpool (BF, FULL, JT_DUAL, JT_ONLY).
+            mode_queues = {
+                "BF": [bf_draws[j : j + mb] for j in range(0, n_bf, mb)],
+                "FULL": [full_draws[j : j + mb] for j in range(0, n_full, mb)],
+                "JT": [jt_draws[j : j + mb] for j in range(0, n_jt, mb)],
+            }
+            mb_schedule = (
+                ["BF"] * len(mode_queues["BF"])
+                + ["FULL"] * len(mode_queues["FULL"])
+                + ["JT"] * len(mode_queues["JT"])
+            )
+            self.rng.shuffle(mb_schedule)
+            offsets = {"BF": 0, "FULL": 0, "JT": 0}
+            for mode_name in mb_schedule:
+                idx_mb = offsets[mode_name]
+                offsets[mode_name] = idx_mb + 1
+                self.plan.extend(mode_queues[mode_name][idx_mb])
+            remaining -= win_samples
         self.epoch, self.cursor = epoch, 0
 
     def shard(self, rank=0, world=1):
-        if not 0 <= rank < world or self.cursor % world or len(self.plan) % world:
-            raise ValueError("epoch and cursor must shard without padding")
-        return self.plan[self.cursor + rank :: world]
+        mb = self.microbatch_size
+        block = mb * world
+        if not 0 <= rank < world or self.cursor % block or len(self.plan) % block:
+            raise ValueError("epoch and cursor must shard into whole microbatches without padding")
+        result = []
+        for start in range(self.cursor + rank * mb, len(self.plan), block):
+            result.extend(self.plan[start : start + mb])
+        return result
 
     def advance(self, global_count):
         if global_count < 1 or self.cursor + global_count > len(self.plan):
@@ -133,11 +238,16 @@ class ModeSampler:
     def state_dict(self):
         return deepcopy(
             dict(
+                sampler_version=SAMPLER_VERSION,
                 identity=self.identity,
                 rng=self.rng.getstate(),
                 queues=self.queues,
                 cycles=dict(self.cycles),
+                subpool_counts=self.subpool_counts,
                 counts=self.counts,
+                mb_cursor=self.mb_cursor,
+                jt_drawn=self.jt_drawn,
+                jt_dual_drawn=self.jt_dual_drawn,
                 epoch=self.epoch,
                 cursor=self.cursor,
                 plan=[tuple(x) for x in self.plan],
@@ -145,12 +255,17 @@ class ModeSampler:
         )
 
     def load_state_dict(self, state):
-        if self.identity != state["identity"]:
-            raise ValueError("sampler manifest, weights or mode cycle changed")
+        if self.identity != state.get("identity"):
+            raise ValueError("sampler manifest, weights, microbatch size or mode cycle changed")
         state = deepcopy(state)
         self.rng.setstate(state["rng"])
-        self.queues, self.counts = state["queues"], state["counts"]
+        self.queues = state["queues"]
+        self.subpool_counts = state["subpool_counts"]
+        self.counts = state["counts"]
         self.cycles = Counter(state["cycles"])
+        self.mb_cursor = int(state["mb_cursor"])
+        self.jt_drawn = int(state["jt_drawn"])
+        self.jt_dual_drawn = int(state["jt_dual_drawn"])
         self.epoch, self.cursor = state["epoch"], state["cursor"]
         self.plan = [Draw(*x) for x in state["plan"]]
 
