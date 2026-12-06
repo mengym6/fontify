@@ -179,7 +179,8 @@ class AreaProbe(torch.nn.Module):
     patch_size = 1
     loss_func = "smoothl1"
     style_weight = 0.0
-    f2_extra_ink_weight = bf_defect_ink_weight = 1.5
+    f2_extra_ink_weight = 1.0
+    bf_defect_ink_weight = 1.5
     bf_extra_ink_weight = 1.0
     bf_overlap_policy = "independent"
 
@@ -245,11 +246,8 @@ def check_ddp_accumulation_area(rank):
             f, m, v = AreaProbe.inputs(r, j)
             p = scale * f
             active = (m[:, None] & v.bool()).expand_as(p)
-            weights = torch.ones_like(p)
-            weights[1] = torch.where(p[1] < 0, 1.5, 1.0)
             num = (
                 F.smooth_l1_loss(p, torch.zeros_like(p), reduction="none", beta=0.01)
-                * weights
                 * active
             ).sum()
             count = active.sum()
@@ -409,7 +407,6 @@ def test_validation_uses_per_forward_rgb_while_historical_l1_stays_per_glyph(mon
         num = (
             (
                 F.smooth_l1_loss(pred, gt, reduction="none", beta=0.01)
-                * torch.where(pred < gt, 1.5, 1.0)
                 * active
             )
             .flatten(1)

@@ -5,6 +5,9 @@ import torch
 from util.pen_loss import full_glyph_loss, pixel_domain, region_pen_loss
 
 
+GLOBAL_RGB_EXTRA_WEIGHT = 1.0
+
+
 def configure_v7(model, teacher):
     if getattr(model, "dual_view", False):
         raise ValueError("construct the generator with dual_view=False")
@@ -13,7 +16,8 @@ def configure_v7(model, teacher):
     model.style_weight = 14.73
     model.edge_warmup_epochs, model.loss_warmup_duration, model.edge_weight_final = 10, 8, 0.2
     model.fusion_lambda = 0.5
-    model.bf_extra_ink_weight, model.bf_defect_ink_weight, model.f2_extra_ink_weight = 1.0, 1.5, 1.5
+    model.bf_extra_ink_weight, model.bf_defect_ink_weight = 1.0, 1.5
+    model.f2_extra_ink_weight = GLOBAL_RGB_EXTRA_WEIGHT
     model.bf_overlap_policy = "independent"
     model.stroke_regions = teacher
     model.discriminator.requires_grad_(False)

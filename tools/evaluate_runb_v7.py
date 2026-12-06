@@ -37,10 +37,13 @@ def evaluate(args):
     if hash_files(weight_files(args.teacher)) != V3_TEACHER_SHA256:
         raise ValueError("expected the frozen v3 epoch-30 teacher")
     saved = read_rgb_checkpoint(args.checkpoint)
-    if saved.get("version") != VERSION:
+    protocol = saved.get("version")
+    if protocol not in (VERSION, "runb-v7-rgb-local-batch-2"):
         raise ValueError("expected a v7 checkpoint")
     epoch = int(saved["epoch"])
     model = generator(args, saved["model"]).to(args.device).eval()
+    if protocol == "runb-v7-rgb-local-batch-2":
+        model.f2_extra_ink_weight = 1.5  # Reproduce the objective recorded for these checkpoints.
     del saved
     data = DualDataset(
         root,
@@ -72,6 +75,8 @@ def evaluate(args):
         raise FloatingPointError("nonfinite historical S")
     result = dict(
         epoch=epoch,
+        loss_protocol=protocol,
+        f2_extra_ink_weight=model.f2_extra_ink_weight,
         checkpoint=sha256_file(args.checkpoint),
         fixed=sha256_file(fixed),
         eval_coef=sha256_file(args.eval_coef),

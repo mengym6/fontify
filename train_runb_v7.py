@@ -25,12 +25,12 @@ from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import full_glyph_loss, pixel_domain
 from util.runb_data import fixed_counts, validation_files
-from util.v7_loss import configure_v7, detached_parts, local_batch_objective, teacher_row
+from util.v7_loss import GLOBAL_RGB_EXTRA_WEIGHT, configure_v7, detached_parts, local_batch_objective, teacher_row
 from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7-rgb-local-batch-2"
+VERSION = "runb-v7-rgb-symmetric-3"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -264,6 +264,7 @@ def fit(args, rank, world, device):
         version=VERSION,
         rgb_reduction="valid_rgb_channels_per_rank_per_forward",
         smooth_l1_beta=0.01,
+        f2_extra_ink_weight=GLOBAL_RGB_EXTRA_WEIGHT,
         batch_size=args.batch_size,
         effective_batch=64,
         epochs=args.epochs,
@@ -299,7 +300,6 @@ def fit(args, rank, world, device):
                     bf_weight=1.0,
                     bf_extra_ink_weight=1.0,
                     bf_defect_ink_weight=1.5,
-                    f2_extra_ink_weight=1.5,
                     bf_overlap_policy="independent",
                     modes=[0.8, 0.1, 0.1],
                     data_commit="8ac368d4363c3f8127a5171d0d55d65b1a01246f",

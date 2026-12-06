@@ -194,7 +194,7 @@ def test_jt_uses_mixed_teacher_image_and_has_zero_gradient_outside_removed_patch
         teacher.assert_not_called()
         assert ds == [None] and seen[0].bf_local == 0
     # Includes all valid RGB channels, including constant background channels.
-    err = F.smooth_l1_loss(p, gt, reduction="none", beta=0.01) * torch.where(p < gt, 1.5, 1.0)
+    err = F.smooth_l1_loss(p, gt, reduction="none", beta=0.01)
     rgb_area = area.expand_as(gt)
     expect = err[rgb_area].sum() / (rgb_area.sum() + 0.01)
     torch.testing.assert_close(seen[0].pixel, expect)
@@ -206,14 +206,10 @@ def test_jt_uses_mixed_teacher_image_and_has_zero_gradient_outside_removed_patch
     torch.testing.assert_close(outside, loss, rtol=0, atol=0)
 
 
-def independent_rgb(pred, gt, area, valid, modes):
-    weight = torch.ones_like(pred)
-    for i, mode in enumerate(modes):
-        if mode != "BF":
-            weight[i] = torch.where(pred[i] < gt[i], 1.5, 1.0)
+def independent_rgb(pred, gt, area, valid):
     channels = (area & valid.bool()).expand_as(pred)
     error = F.smooth_l1_loss(pred, gt, reduction="none", beta=0.01)
-    return (weight * error * channels).sum() / (channels.sum() + 0.01)
+    return (error * channels).sum() / (channels.sum() + 0.01)
 
 
 @pytest.mark.parametrize(
@@ -232,14 +228,14 @@ def test_two_glyph_rgb_shares_unweighted_channel_count_and_matches_gradients(mod
     flags = [mode == "BF" for mode in modes]  # isolate global RGB (no local annotations on F2)
     loss, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(modes, flags))
     area = pixel_domain(mask, gt, m.patch_size)
-    want = independent_rgb(p, gt, area, valid, modes)
+    want = independent_rgb(p, gt, area, valid)
     torch.testing.assert_close(loss, want, rtol=2e-6, atol=1e-7)
     (grad,) = torch.autograd.grad(loss, p)
     (expected_grad,) = torch.autograd.grad(want, p)
     torch.testing.assert_close(grad, expected_grad, rtol=1e-6, atol=1e-8)
     per_glyph = torch.stack(
         [
-            independent_rgb(p[i : i + 1], gt[i : i + 1], area[i : i + 1], valid[i : i + 1], [mode])
+            independent_rgb(p[i : i + 1], gt[i : i + 1], area[i : i + 1], valid[i : i + 1])
             for i, mode in enumerate(modes)
         ]
     ).mean()
@@ -259,7 +255,7 @@ def test_only_rgb_uses_area_weighting_and_empty_domains_stay_finite():
     parts = []
     loss, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(modes, has), part_sums=parts)
     area = pixel_domain(mask, gt, m.patch_size)
-    expected_rgb = independent_rgb(p, gt, area, valid, modes)
+    expected_rgb = independent_rgb(p, gt, area, valid)
     nonrgb = []
     for i, mode in enumerate(modes):
         sl = slice(i, i + 1)
