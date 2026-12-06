@@ -38,10 +38,17 @@ def evaluate(args):
         raise ValueError("expected the frozen v3 epoch-30 teacher")
     saved = read_rgb_checkpoint(args.checkpoint)
     protocol = saved.get("version")
-    if protocol not in (VERSION, "runb-v7-rgb-local-batch-2"):
+    archived_protocols = ("runb-v7-rgb-symmetric-3", "runb-v7-rgb-local-batch-2")
+    if protocol not in (VERSION, *archived_protocols):
         raise ValueError("expected a v7 checkpoint")
     epoch = int(saved["epoch"])
     model = generator(args, saved["model"]).to(args.device).eval()
+    if protocol in archived_protocols:
+        model.bf_warmup_epochs = 0
+        model.bf_warmup_duration = 0
+        model.bf_weight_final = 1.0
+        model.bf_smudge_gray_band = None
+        model.fp32_decoder_pred = False
     if protocol == "runb-v7-rgb-local-batch-2":
         model.f2_extra_ink_weight = 1.5  # Reproduce the objective recorded for these checkpoints.
     del saved

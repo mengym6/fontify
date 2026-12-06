@@ -573,7 +573,11 @@ class Fontify(nn.Module):
         x = torch.einsum('nhwpqc->nchpwq', x)
         x = x.reshape(shape=(x.shape[0], -1, h * p, w * p))
 
-        x = self.decoder_pred(x) # Bx3xHxW
+        if getattr(self, "fp32_decoder_pred", False):
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                x = self.decoder_pred(x.float())
+        else:
+            x = self.decoder_pred(x) # Bx3xHxW
         return x
 
     def enable_stroke_regions(self, weights, data_root):

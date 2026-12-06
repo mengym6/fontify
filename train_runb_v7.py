@@ -13,8 +13,8 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader
 
 from data.dual_dataset import DualDataset
-from data.v7_dataset import BF_MASK_REGIONS, V7TrainDataset
-from data.v7_sampler import ModeSampler, epoch_draw_count
+from data.v7_dataset import BACKGROUND_GRAY_THRESHOLD, BF_MASK_REGIONS, V7TrainDataset
+from data.v7_sampler import DEFAULT_MODE_CYCLE, DEFAULT_MODE_RATIOS, ModeSampler, epoch_draw_count
 from stroke_extraction import RGB_PARENT_SHA256, V3_TEACHER_SHA256, weight_files
 from stroke_extraction.regions import FrozenStrokeRegions
 from tools.dual_view_protocol import cache_hash, hash_files, sha256_file
@@ -25,12 +25,25 @@ from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import full_glyph_loss, pixel_domain
 from util.runb_data import fixed_counts, validation_files
-from util.v7_loss import GLOBAL_RGB_EXTRA_WEIGHT, configure_v7, detached_parts, local_batch_objective, teacher_row
+from util.v7_loss import (
+    BF_WARMUP_DURATION,
+    BF_WARMUP_EPOCHS,
+    BF_WEIGHT_FINAL,
+    GLOBAL_RGB_EXTRA_WEIGHT,
+    SMUDGE_GRAY_BAND,
+    SMUDGE_GT_BG_MIN,
+    bf_local_weight,
+    configure_v7,
+    detached_parts,
+    expand_bf_domains,
+    local_batch_objective,
+    teacher_row,
+)
 from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7-rgb-symmetric-3"
+VERSION = "runb-v7.2-anti-smudge-4"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -75,6 +88,7 @@ def datasets(args, train_file, val_files, fixed):
         mask,
         augment_bf=not args.no_bf_augment,
         color_jitter=args.bf_color_jitter,
+        mask_background_patches=not args.no_mask_background_patches,
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
@@ -179,6 +193,7 @@ def validate(raw, loader, device, epoch, world):
             )
         )
         rgb_sums, groups = [], []
+        bf_weight = bf_local_weight(raw, epoch)
         for i, index in enumerate(batch["fixed_index"].tolist()):
             sl = slice(i, i + 1)
             shown = index in range(0, 80, 2)
@@ -187,6 +202,7 @@ def validate(raw, loader, device, epoch, world):
             if bool(batch["has_bf"][i]):
                 d = raw.stroke_regions(pred[sl], gt[sl], teacher_row(batch, i), capture=capture)
                 union, extra, missing = d.bf, d.bf_extra, d.bf_missing
+                union, extra = expand_bf_domains(raw, pred[sl], gt[sl], union, extra)
             else:
                 union = torch.zeros_like(area[sl, :1, gt.shape[2] // 2 :], dtype=torch.bool)
                 extra = missing = union
@@ -198,6 +214,7 @@ def validate(raw, loader, device, epoch, world):
                 union,
                 flags,
                 epoch,
+                bf_weight=bf_weight,
                 bf_extra_domain=extra,
                 bf_missing_domain=missing,
                 rgb_sums=rgb_sums,
@@ -273,6 +290,16 @@ def fit(args, rank, world, device):
         device=device.type,
         augment_bf=not args.no_bf_augment,
         color_jitter=args.bf_color_jitter,
+        mask_background_patches=not args.no_mask_background_patches,
+        background_gray_threshold=BACKGROUND_GRAY_THRESHOLD,
+        modes=list(DEFAULT_MODE_RATIOS),
+        bf_warmup_epochs=BF_WARMUP_EPOCHS,
+        bf_warmup_duration=BF_WARMUP_DURATION,
+        bf_weight_final=BF_WEIGHT_FINAL,
+        bf_smudge_gray_band=list(SMUDGE_GRAY_BAND),
+        bf_smudge_gt_bg_min=SMUDGE_GT_BG_MIN,
+        fp32_decoder_pred=True,
+        input_tokens_lrd_layer0=True,
         lr=args.lr,
         warmup_epochs=args.warmup_epochs,
         min_lr=args.min_lr,
@@ -289,6 +316,7 @@ def fit(args, rank, world, device):
                     bf_mask_regions_per_glyph=BF_MASK_REGIONS,
                     bf_short_glyph_policy="use_all_available",
                     jt_training_preview="bf_only_inside_actual_patch_mask",
+                    mode_cycle=list(DEFAULT_MODE_CYCLE),
                     betas=[0.9, 0.999],
                     weight_decay=0.1,
                     layer_decay=0.8,
@@ -297,11 +325,9 @@ def fit(args, rank, world, device):
                     edge_warmup_epochs=10,
                     loss_warmup_duration=8,
                     edge_weight_final=0.2,
-                    bf_weight=1.0,
                     bf_extra_ink_weight=1.0,
                     bf_defect_ink_weight=1.5,
                     bf_overlap_policy="independent",
-                    modes=[0.8, 0.1, 0.1],
                     data_commit="8ac368d4363c3f8127a5171d0d55d65b1a01246f",
                 ),
                 indent=2,
@@ -528,6 +554,7 @@ def parser():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no-bf-augment", action="store_true")
     p.add_argument("--bf-color-jitter", action="store_true")
+    p.add_argument("--no-mask-background-patches", action="store_true")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     p.set_defaults(lr=0.00195699, min_lr=0.0, warmup_epochs=10)
     return p

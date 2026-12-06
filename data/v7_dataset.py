@@ -12,6 +12,15 @@ from util.dual_targets import load_cached_targets
 
 
 BF_MASK_REGIONS = 11
+BACKGROUND_GRAY_THRESHOLD = 230
+
+
+def pure_background_patches(target_image, patch_size=16, threshold=BACKGROUND_GRAY_THRESHOLD):
+    """Return (grid_h, grid_w) bool mask of patches without foreground pixels (gray < threshold)."""
+    gray = np.asarray(target_image.convert("L"))
+    grid_h, grid_w = gray.shape[0] // patch_size, gray.shape[1] // patch_size
+    foreground = (gray < threshold).reshape(grid_h, patch_size, grid_w, patch_size)
+    return ~foreground.any(axis=(1, 3))
 
 
 def affine_row(image, target, semantic, translate, scale):
@@ -45,6 +54,7 @@ class V7TrainDataset(DualDataset):
         *args,
         augment_bf=True,
         color_jitter=False,
+        mask_background_patches=True,
         num_mask_annotations_bf=BF_MASK_REGIONS,
         **kwargs,
     ):
@@ -60,6 +70,7 @@ class V7TrainDataset(DualDataset):
             **kwargs,
         )
         self.augment_bf, self.color_jitter = augment_bf, color_jitter
+        self.mask_background_patches = bool(mask_background_patches)
 
     def jt_component(self, row):
         raw = load_cached_targets(
@@ -122,6 +133,13 @@ class V7TrainDataset(DualDataset):
                             )
                         ),
                     )
+                bg_mask = (
+                    np.concatenate(
+                        [pure_background_patches(gt, self.patch_size) for gt in targets], axis=0
+                    )
+                    if self.mask_background_patches
+                    else None
+                )
                 if self.augment_bf and self.color_jitter:
                     brightness, contrast = random.uniform(0.9, 1.1), random.uniform(0.9, 1.1)
 
@@ -130,12 +148,17 @@ class V7TrainDataset(DualDataset):
 
                     images, targets = list(map(jitter, images)), list(map(jitter, targets))
                 mask = self._semantic_mask(*layers).astype(bool)
+                if bg_mask is not None:
+                    mask = mask | bg_mask
             else:
                 mask = np.zeros((2 * grid, grid), dtype=bool)
                 if mode == "FULL":
                     mask[grid:] = True
                 else:
-                    mask[grid:], component_id, component = self.jt_component(bottom)
+                    comp_mask, component_id, component = self.jt_component(bottom)
+                    if self.mask_background_patches:
+                        comp_mask = comp_mask | pure_background_patches(targets[1], self.patch_size)
+                    mask[grid:] = comp_mask
             target = torch.cat([_normalize(im) for im in targets], 1)
             crop = torch.tensor((0, 0, self.image_size, self.image_size))
             return dict(

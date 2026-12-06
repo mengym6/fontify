@@ -10,7 +10,7 @@ from torch.utils.data import default_collate
 from data.v7_sampler import Draw
 from train_runb_v7 import check_inputs, datasets, generator, parser
 from util.pen_loss import full_glyph_loss, pixel_domain, region_pen_loss
-from util.v7_loss import mixed_objective, teacher_row
+from util.v7_loss import bf_local_weight, expand_bf_domains, mixed_objective, teacher_row
 from stroke_extraction.regions import FrozenStrokeRegions
 
 
@@ -86,7 +86,8 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
             with patch.object(raw, "stroke_regions", return_value=regions[0]):
                 candidate, _ = mixed_objective(raw, p, gt, mask, valid, 30, batch)
                 (g,) = torch.autograd.grad(candidate, p)
-            torch.testing.assert_close(loss, candidate, rtol=0, atol=0)
+            # CPU conv2d in improved_edge_detection can differ by 1 ULP between no_grad and grad modes.
+            torch.testing.assert_close(loss, candidate, rtol=1e-6, atol=1e-6)
             if mode == "BF":
                 terms = region_pen_loss(raw, p, gt, area, valid, 30)
                 channels = (area & valid.bool()).expand_as(p)
@@ -99,15 +100,17 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                 )
             elif mode == "FULL":
                 d = regions[0]
+                union, extra = expand_bf_domains(raw, p, gt, d.bf, d.bf_extra)
                 base = full_glyph_loss(
                     raw,
                     p,
                     gt,
                     valid,
-                    d.bf,
+                    union,
                     batch["has_bf"],
                     30,
-                    bf_extra_domain=d.bf_extra,
+                    bf_weight=bf_local_weight(raw, 30),
+                    bf_extra_domain=extra,
                     bf_missing_domain=d.bf_missing,
                 ).total
             else:

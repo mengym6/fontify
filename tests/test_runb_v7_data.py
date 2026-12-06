@@ -9,8 +9,16 @@ import torch
 from PIL import Image
 
 from data.dual_dataset import fixed_augmentation_seed
-from data.v7_dataset import V7TrainDataset, affine_row
-from data.v7_sampler import Draw, MODES, ModeSampler, epoch_draw_count, quotas
+from data.v7_dataset import V7TrainDataset, affine_row, pure_background_patches
+from data.v7_sampler import (
+    DEFAULT_MODE_CYCLE,
+    DEFAULT_MODE_RATIOS,
+    Draw,
+    MODES,
+    ModeSampler,
+    epoch_draw_count,
+    quotas,
+)
 from test_dual_data import RandomMask
 from util.dual_targets import load_cached_targets, pool_weights
 
@@ -41,15 +49,26 @@ def test_dual_record_keeps_one_id_target_and_mode_specific_annotation(training):
     slot = ids.index(sample["JT"]["component_id"])
     data = load_cached_targets(ds.target_cache_dir, row)
     selected = data["regions"][slot].astype(bool).reshape(28, 16, 28, 16).mean((1, 3)) > 0.1
-    assert np.array_equal(selected, sample["JT"]["mask"][28:].numpy()) and selected.any()
+    bg_lower = pure_background_patches(ds._load_image(row["target_path"], is_target=True), 16)
+    assert np.array_equal(selected | bg_lower, sample["JT"]["mask"][28:].numpy()) and selected.any()
+    assert bg_lower.any() and not np.array_equal(selected, sample["JT"]["mask"][28:].numpy())
     assert sample["FULL"]["mask"][28:].all() and not sample["FULL"]["mask"][:28].any()
-    # Independently replay v6.3's per-row semantic draw and patch threshold.
+    # Independently replay v6.3's per-row semantic draw plus pure-background patch union.
     with fixed_augmentation_seed(11):
         import random
 
         ref = random.choice(ds.pair_type_dict[(row["calligrapher"], row["pool_type"])])
-        expected_bf = ds._semantic_mask(ds._bf_mask(ds.pairs[ref]), ds._bf_mask(row))
-    assert np.array_equal(sample["BF"]["mask"].numpy(), expected_bf)
+        expected_bf = ds._semantic_mask(ds._bf_mask(ds.pairs[ref]), ds._bf_mask(row)).astype(bool)
+    bg_upper = pure_background_patches(
+        ds._load_image(ds.pairs[ref]["target_path"], is_target=True), 16
+    )
+    expected_union = expected_bf | np.concatenate((bg_upper, bg_lower), axis=0)
+    assert np.array_equal(sample["BF"]["mask"].numpy(), expected_union)
+    # Disabling background patch union reproduces the legacy semantic-only BF and JT masks.
+    ds.mask_background_patches = False
+    assert np.array_equal(ds[Draw(i, "BF", 11)]["mask"].numpy(), expected_bf)
+    assert np.array_equal(ds[Draw(i, "JT", 11)]["mask"][28:].numpy(), selected)
+    ds.mask_background_patches = True
     for i, row in enumerate(ds.pairs):
         invalid = [m for m in MODES if not row["has_jt" if m == "JT" else "has_bf"]]
         for mode in invalid:
@@ -90,11 +109,21 @@ def test_bf_affine_image_target_and_nearest_mask_are_in_same_native_coordinates(
         for mode in ("JT", "FULL"):
             ds[Draw(idx, mode, 7)]
         assert transform.call_count == 2
-    # The fixture has a single BF layer identical to its black target.
-    target_ink = bf["target"][0].numpy() < 0.0
+    # Semantic-only mode aligns directly with the transformed black target.
+    ds.mask_background_patches = False
+    bf_sem = ds[Draw(idx, "BF", 7)]
+    target_ink = bf_sem["target"][0].numpy() < 0.0
     gt_grid = target_ink.reshape(56, 16, 28, 16).mean((1, 3)) > 0.1
-    assert (gt_grid == bf["mask"].numpy()).mean() > 0.998
+    assert (gt_grid == bf_sem["mask"].numpy()).mean() > 0.998
+    # Default background-union mode masks all pure-white patches (even when color jitter is enabled).
+    ds.mask_background_patches = True
+    pure_bg = ~target_ink.reshape(56, 16, 28, 16).any((1, 3))
+    assert bf["mask"].numpy()[pure_bg].all()
     assert torch.equal(bf["mask"], ds[Draw(idx, "BF", 7)]["mask"])
+    ds.color_jitter = True
+    bf_jitter = ds[Draw(idx, "BF", 7)]
+    assert torch.equal(bf["mask"], bf_jitter["mask"])
+    ds.color_jitter = False
 
 
 def real_records():
@@ -133,8 +162,11 @@ def test_global_mode_allocation_no_replacement_cycles_and_long_term_coverage():
         for j in range(0, len(stream), cycle):
             assert len(set(stream[j : j + cycle])) == len(stream[j : j + cycle])
     assert sum(s.counts) == start and min(s.counts) > 0
+    assert DEFAULT_MODE_RATIOS == (0.5, 0.1, 0.4)
     counts = Counter(d for m, stream in streams.items() for d in [m] * len(stream))
-    assert all(abs(counts[m] - start * p) < 1.01 for m, p in zip(MODES, (0.8, 0.1, 0.1)))
+    assert all(
+        abs(counts[m] - start * p) < 1.01 for m, p in zip(MODES, DEFAULT_MODE_RATIOS)
+    )
     assert abs(start - 12 * 1073) <= 32
 
 
@@ -164,3 +196,8 @@ def test_rank_shards_and_mid_update_boundary_resume_from_serialized_state(tmp_pa
     swapped = ModeSampler(rows[::-1], pool_weights(rows[::-1]), 19)
     with pytest.raises(ValueError, match="manifest"):
         swapped.load_state_dict(a.state_dict())
+    legacy_cycle = ("BF", "BF", "JT", "BF", "BF", "BF", "BF", "FULL", "BF", "BF")
+    different_modes = ModeSampler(rows, pool_weights(rows), 19, mode_cycle=legacy_cycle)
+    assert different_modes.mode_cycle != DEFAULT_MODE_CYCLE
+    with pytest.raises(ValueError, match="mode cycle"):
+        different_modes.load_state_dict(a.state_dict())

@@ -202,8 +202,11 @@ class LayerNorm2D(nn.Module):
         self.normalized_shape = (normalized_shape,)
 
     def forward(self, x):
-        u = x.mean(1, keepdim=True)
-        s = (x - u).pow(2).mean(1, keepdim=True)
-        x = (x - u) / torch.sqrt(s + self.eps)
-        x = self.weight[:, None, None] * x + self.bias[:, None, None]
-        return x
+        dtype = x.dtype
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            xf = x.float()
+            u = xf.mean(1, keepdim=True)
+            s = (xf - u).pow(2).mean(1, keepdim=True)
+            xf = (xf - u) / torch.sqrt(s + self.eps)
+            xf = self.weight.float()[:, None, None] * xf + self.bias.float()[:, None, None]
+        return xf.to(dtype)

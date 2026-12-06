@@ -16,13 +16,23 @@ class Draw(NamedTuple):
 
 
 MODES = ("BF", "JT", "FULL")
+DEFAULT_MODE_CYCLE = ("BF", "FULL", "BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "BF")
+DEFAULT_MODE_RATIOS = tuple(DEFAULT_MODE_CYCLE.count(m) / len(DEFAULT_MODE_CYCLE) for m in MODES)
 
 
-def quotas(start, count):
-    """Every consecutive ten slots contain 8 BF, 1 JT and 1 FULL."""
-    cycle = ("BF", "BF", "JT", "BF", "BF", "BF", "BF", "FULL", "BF", "BF")
-    return Counter({m: count // 10 * cycle.count(m) for m in MODES}) + Counter(
-        cycle[(start + k) % 10] for k in range(count % 10)
+def _validate_mode_cycle(cycle):
+    cycle = tuple(cycle)
+    if not cycle or set(cycle) != set(MODES):
+        raise ValueError("mode cycle must contain only and all of BF, JT, FULL")
+    return cycle
+
+
+def quotas(start, count, cycle=DEFAULT_MODE_CYCLE):
+    """Every consecutive ten slots contain 5 BF, 1 JT and 4 FULL by default."""
+    cycle = _validate_mode_cycle(cycle)
+    period = len(cycle)
+    return Counter({m: count // period * cycle.count(m) for m in MODES}) + Counter(
+        cycle[(start + k) % period] for k in range(count % period)
     )
 
 
@@ -42,7 +52,7 @@ class ModeSampler:
     trainer advances it only after a completed optimizer update on all ranks.
     """
 
-    def __init__(self, records, weights, seed=0):
+    def __init__(self, records, weights, seed=0, mode_cycle=DEFAULT_MODE_CYCLE):
         self.rows = records
         self.ids = [r["record_id"] for r in records]
         if len(set(self.ids)) != len(records):
@@ -52,16 +62,21 @@ class ModeSampler:
             math.isfinite(w) and w > 0 for w in self.weights
         ):
             raise ValueError("one positive finite sampling weight is required per record")
+        self.mode_cycle = _validate_mode_cycle(mode_cycle)
+        self.mode_ratios = tuple(self.mode_cycle.count(m) / len(self.mode_cycle) for m in MODES)
         self.pools = {
             m: [i for i, r in enumerate(records) if r["has_jt" if m == "JT" else "has_bf"]]
             for m in MODES
         }
         if not all(self.pools.values()):
             raise ValueError("all three mode pools must be non-empty")
-        signature = [
-            (r["record_id"], r["pool_type"], r["calligrapher"], r["has_bf"], r["has_jt"], w)
-            for r, w in zip(records, self.weights)
-        ]
+        signature = dict(
+            mode_cycle=list(self.mode_cycle),
+            records=[
+                (r["record_id"], r["pool_type"], r["calligrapher"], r["has_bf"], r["has_jt"], w)
+                for r, w in zip(records, self.weights)
+            ],
+        )
         self.identity = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
         self.rng = random.Random(seed)
         self.queues = {m: [] for m in MODES}
@@ -76,7 +91,7 @@ class ModeSampler:
             return
         if epoch != self.epoch + 1 or self.cursor != len(self.plan) or size < 1:
             raise ValueError("finish the current epoch before advancing")
-        counts = quotas(sum(self.counts), size)
+        counts = quotas(sum(self.counts), size, self.mode_cycle)
         # Reserve the scarce BF-eligible population first. The JT quota can
         # then favor previously unseen JT-only records. Shuffle training order below.
         modes = ["BF"] * counts["BF"] + ["FULL"] * counts["FULL"]
@@ -131,7 +146,7 @@ class ModeSampler:
 
     def load_state_dict(self, state):
         if self.identity != state["identity"]:
-            raise ValueError("sampler manifest or weights changed")
+            raise ValueError("sampler manifest, weights or mode cycle changed")
         state = deepcopy(state)
         self.rng.setstate(state["rng"])
         self.queues, self.counts = state["queues"], state["counts"]

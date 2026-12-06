@@ -173,6 +173,14 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     assert got["progress"]["best_val"] == pytest.approx(
         min(x.value for x in tb.Scalars(HISTORICAL_L1))
     )
+    hparams = json.loads((args.output / "hparams.json").read_text())
+    assert hparams["version"] == train.VERSION
+    assert hparams["modes"] == [0.5, 0.1, 0.4]
+    assert hparams["mask_background_patches"] is True
+    assert hparams["bf_warmup_epochs"] == 10
+    assert hparams["bf_weight_final"] == pytest.approx(0.5)
+    assert hparams["fp32_decoder_pred"] is True
+    assert hparams["input_tokens_lrd_layer0"] is True
 
 
 class AreaProbe(torch.nn.Module):

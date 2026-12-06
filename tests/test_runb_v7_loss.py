@@ -8,8 +8,17 @@ import torch
 from torch.nn import functional as F
 
 from test_dual_model import sample_inputs, small_model
+from util.lr_decay import get_layer_id_for_vit, param_groups_lrd
 from util.pen_loss import full_glyph_loss, pixel_domain, region_pen_loss
-from util.v7_loss import configure_v7, mixed_objective
+from util.v7_loss import (
+    BF_WEIGHT_FINAL,
+    bf_local_weight,
+    configure_v7,
+    expand_bf_domains,
+    gray_smudge_mask,
+    mixed_objective,
+)
+from util.vitdet_utils import LayerNorm2D
 
 
 def domain(p):
@@ -147,6 +156,7 @@ def test_full_bf_union_gradient_matches_v63_including_direction_overlap_and_vali
         r.bf,
         torch.tensor([True]),
         30,
+        bf_weight=bf_local_weight(m, 30),
         bf_extra_domain=r.bf_extra,
         bf_missing_domain=r.bf_missing,
     )
@@ -274,6 +284,7 @@ def test_only_rgb_uses_area_weighting_and_empty_domains_stay_finite():
                 d.bf,
                 torch.tensor([has[i]]),
                 30,
+                bf_weight=bf_local_weight(m, 30),
                 bf_extra_domain=d.bf_extra,
                 bf_missing_domain=d.bf_missing,
             )
@@ -282,7 +293,7 @@ def test_only_rgb_uses_area_weighting_and_empty_domains_stay_finite():
                 (
                     m.style_weight * term.style,
                     m.get_dynamic_loss_weights(30)[1] * term.edge,
-                    term.bf_local,
+                    bf_local_weight(m, 30) * term.bf_local,
                 )
             )
         )
@@ -296,3 +307,154 @@ def test_only_rgb_uses_area_weighting_and_empty_domains_stay_finite():
     mask[2].zero_()
     empty, _ = mixed_objective(m, p[2:3], gt[2:3], mask[2:3], valid[2:3], 30, meta(["JT"], [False]))
     assert empty.item() == 0 and not torch.autograd.grad(empty, p)[0].any()
+
+
+def _norm_rgb(gray01):
+    mean = torch.tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
+    std = torch.tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1)
+    return (gray01 - mean) / std
+
+
+def test_local_bf_warmup_schedule_and_zero_early_gradient():
+    m, _ = model_and_teacher()
+    assert bf_local_weight(m, 0) == 0.0
+    assert bf_local_weight(m, 9) == 0.0
+    assert bf_local_weight(m, 10) == 0.0
+    assert bf_local_weight(m, 14) == pytest.approx(0.5 * BF_WEIGHT_FINAL)
+    assert bf_local_weight(m, 18) == pytest.approx(BF_WEIGHT_FINAL)
+    assert bf_local_weight(m, 30) == pytest.approx(BF_WEIGHT_FINAL)
+
+    m.style_weight = 0.0
+    m.get_dynamic_loss_weights = lambda epoch: (0.0, 0.0)
+    _, gt, mask, valid = layout(["FULL"])
+    p = (gt + 0.2).requires_grad_()
+    parts0, parts14 = [], []
+    loss0, _ = mixed_objective(m, p, gt, mask, valid, 0, meta(["FULL"]), part_sums=parts0)
+    loss14, _ = mixed_objective(m, p, gt, mask, valid, 14, meta(["FULL"]), part_sums=parts14)
+    area = pixel_domain(mask, gt, m.patch_size)
+    rgb_only = independent_rgb(p, gt, area, valid)
+    assert parts0[0][3].item() == 0.0
+    torch.testing.assert_close(loss0, rgb_only, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss0, p, retain_graph=True)[0],
+        torch.autograd.grad(rgb_only, p, retain_graph=True)[0],
+        rtol=1e-6,
+        atol=1e-7,
+    )
+    assert parts14[0][3].item() > 0.0
+    torch.testing.assert_close(parts14[0].sum(), loss14.double(), rtol=2e-6, atol=1e-7)
+    assert loss14 > loss0
+
+
+def test_gray_smudge_blind_spot_gets_extra_ink_penalty_without_touching_matched_ink():
+    m, _ = model_and_teacher()
+    m.style_weight = 0.0
+    m.get_dynamic_loss_weights = lambda epoch: (0.0, 0.0)
+    _, _, mask, valid = layout(["FULL"])
+    # Lower half is 8x8. Construct GT white background (cols 0..3) and GT ink (col 4).
+    gt_gray = torch.ones((1, 1, 16, 8))
+    gt_gray[:, :, 8:, 4] = 0.0
+    pred_gray = gt_gray.clone()
+    pred_gray[:, :, 8:, 0] = 0.55  # mid-gray smudge inside teacher union, outside teacher bf_extra
+    pred_gray[:, :, 8:, 1] = 0.70  # mid-gray smudge OUTSIDE teacher union completely
+    pred_gray[:, :, 8:, 2] = 0.20  # sharp dark matched stroke on white GT (<0.50: teacher handles)
+    pred_gray[:, :, 8:, 3] = 0.95  # near-white background (>0.88: no smudge boost)
+    pred_gray[:, :, 8:, 4] = 0.55  # missing ink on GT black stroke (gt_gray=0 -> not smudge)
+    gt = _norm_rgb(gt_gray)
+    p = _norm_rgb(pred_gray).requires_grad_()
+
+    smudge = gray_smudge_mask(p[:, :, 8:], gt[:, :, 8:])
+    assert smudge[:, :, :, 0].all() and smudge[:, :, :, 1].all()
+    assert not smudge[:, :, :, 2:].any()
+
+    bf = torch.zeros((1, 1, 8, 8), dtype=torch.bool)
+    bf[:, :, :, [0, 2, 4]] = True  # col 1 is outside teacher bf; col 0 & 2 are inside bf
+    extra = torch.zeros_like(bf)
+    missing = torch.zeros_like(bf)
+    missing[:, :, :, 4] = True
+    m.stroke_regions = Mock(
+        return_value=SimpleNamespace(bf=bf, bf_extra=extra, bf_missing=missing)
+    )
+    union_exp, extra_exp = expand_bf_domains(m, p, gt, bf, extra)
+    assert union_exp[:, :, :, [0, 1, 2, 4]].all() and not union_exp[:, :, :, 3].any()
+    assert extra_exp[:, :, :, [0, 1]].all() and not extra_exp[:, :, :, 2:].any()
+
+    # Check local BF term gradient directly: cols 0 & 1 get 1.5x whitening grad, col 2 stays 1.0x.
+    terms = full_glyph_loss(
+        m,
+        p,
+        gt,
+        valid,
+        union_exp,
+        torch.tensor([True]),
+        30,
+        bf_weight=bf_local_weight(m, 30),
+        bf_extra_domain=extra_exp,
+        bf_missing_domain=missing,
+    )
+    (g_local,) = torch.autograd.grad(terms.bf_local, p, retain_graph=True)
+    # All pixels at cols 0, 1, 2 are in the linear SmoothL1 regime (|p - gt| > 0.01) and p < gt,
+    # so raw d(smoothl1)/dp = -1. Ratio of cols 0 & 1 to col 2 must be exactly 1.5.
+    assert (g_local[:, :, 8:, [0, 1]] < 0).all()  # negative grad pushes pred upward toward white
+    torch.testing.assert_close(
+        g_local[0, 0, 8, 0] / g_local[0, 0, 8, 2], g_local.new_tensor(1.5), rtol=1e-5, atol=1e-6
+    )
+    torch.testing.assert_close(
+        g_local[0, 0, 8, 1] / g_local[0, 0, 8, 2], g_local.new_tensor(1.5), rtol=1e-5, atol=1e-6
+    )
+    assert not g_local[:, :, 8:, 3].any()
+
+    # In JT mode, gradients outside the removed patch mask must still remain strictly zero.
+    _, _, jt_mask, _ = layout(["JT"])
+    jt_area = pixel_domain(jt_mask, gt, m.patch_size)
+    loss_jt, _ = mixed_objective(m, p, gt, jt_mask, valid, 30, meta(["JT"]))
+    (g_jt,) = torch.autograd.grad(loss_jt, p)
+    assert not g_jt[~jt_area.expand_as(g_jt)].any()
+
+
+def test_input_tokens_receive_layer0_lrd_and_decoder_pred_runs_fp32_under_bf16_autocast():
+    m = small_model()
+    num_layers = len(m.blocks) + 1
+    for name in ("cls_token", "pos_embed", "mask_token", "segment_token_x", "segment_token_y"):
+        assert get_layer_id_for_vit(name, num_layers) == 0
+    assert get_layer_id_for_vit("patch_embed.proj.weight", num_layers) == 0
+    assert get_layer_id_for_vit("blocks.0.projection.weight", num_layers) == 1
+    assert get_layer_id_for_vit("decoder_pred.0.weight", num_layers) == num_layers
+
+    groups = param_groups_lrd(m, weight_decay=0.1, no_weight_decay_list=m.no_weight_decay(), layer_decay=0.8)
+    scale_by_id = {id(p): g["lr_scale"] for g in groups for p in g["params"]}
+    layer0_scale = 0.8 ** num_layers
+    for param in (m.mask_token, m.segment_token_x, m.segment_token_y, m.patch_embed.proj.weight):
+        assert scale_by_id[id(param)] == pytest.approx(layer0_scale)
+    assert scale_by_id[id(m.decoder_pred[-1].weight)] == pytest.approx(1.0)
+
+    # LayerNorm2D computes normalization in FP32 even under bfloat16 autocast.
+    ln = LayerNorm2D(8)
+    x = torch.randn(2, 8, 4, 4) * 10.0 + 50.0
+    ref_ln = ln(x)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out_ln = ln(x)
+    assert out_ln.dtype == torch.float32
+    torch.testing.assert_close(out_ln, ref_ln, rtol=1e-6, atol=1e-6)
+
+    # Configure v7 and verify decoder_pred stays FP32 under bfloat16 autocast with exact white RGB.
+    m, _ = model_and_teacher()
+    assert m.fp32_decoder_pred is True
+    # Set final 1x1 conv bias to exact normalized ImageNet white where BF16 ULP=0.015625 > beta=0.01.
+    white = torch.tensor((2.2489083, 2.4285715, 2.6400001))
+    with torch.no_grad():
+        m.decoder_pred[-1].weight.zero_()
+        m.decoder_pred[-1].bias.copy_(white)
+    taps = [torch.randn(1, 8, 4, 8) for _ in range(4)]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        pred_fp32 = m.forward_decoder(taps)
+    assert pred_fp32.dtype == torch.float32
+    torch.testing.assert_close(
+        pred_fp32[0, :, 0, 0], white, rtol=0, atol=1e-6
+    )
+    # Without fp32_decoder_pred, bfloat16 rounds white to multiples of 1/64 (error > 0.006 on green).
+    m.fp32_decoder_pred = False
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        pred_bf16 = m.forward_decoder(taps)
+    assert pred_bf16.dtype == torch.bfloat16
+    assert (pred_bf16[0, :, 0, 0].float() - white).abs().max().item() > 0.005
