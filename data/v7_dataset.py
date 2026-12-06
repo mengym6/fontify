@@ -1,4 +1,4 @@
-"""Single-record, mode-dependent pixel masking on the reviewed Run B data."""
+"""Single-record, mode-dependent patch (default) or optional pixel masking on Run B data."""
 
 import random
 import numpy as np
@@ -52,7 +52,7 @@ class V7TrainDataset(DualDataset):
         *args,
         augment_bf=True,
         color_jitter=False,
-        pixel_masking=True,
+        pixel_masking=False,
         num_mask_annotations_bf=BF_MASK_REGIONS,
         **kwargs,
     ):

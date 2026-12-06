@@ -43,7 +43,7 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
             i = next(i for i, r in enumerate(train.pairs) if r["pool_type"] == pool)
             batch = default_collate([train[Draw(i, mode, 17)]])
             im, gt, mask, valid = [batch[k] for k in ("image", "target", "mask", "valid")]
-            assert mask.shape == (1, 896, 448)
+            assert mask.shape == (1, 56, 28)
             with torch.no_grad():
                 loss, pred, regions = raw(
                     im, gt, mask, valid, epoch=30, no_gan=True, v7_batch=batch

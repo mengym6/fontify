@@ -39,6 +39,7 @@ def evaluate(args):
     saved = read_rgb_checkpoint(args.checkpoint)
     protocol = saved.get("version")
     archived_protocols = (
+        "runb-v7.3-pixel-balanced-5",
         "runb-v7.2-anti-smudge-4",
         "runb-v7-rgb-symmetric-3",
         "runb-v7-rgb-local-batch-2",
@@ -47,7 +48,14 @@ def evaluate(args):
         raise ValueError("expected a v7 checkpoint")
     epoch = int(saved["epoch"])
     model = generator(args, saved["model"]).to(args.device).eval()
-    if protocol == "runb-v7.2-anti-smudge-4":
+    if protocol == "runb-v7.3-pixel-balanced-5":
+        model.style_weight = 12.0
+        model.bf_warmup_epochs = 5
+        model.bf_warmup_duration = 5
+        model.bf_weight_final = 0.40
+        model.edge_weight_final = 8.0
+        model.mode_weights = {"BF": 0.5, "JT": 0.1, "FULL": 0.4}
+    elif protocol == "runb-v7.2-anti-smudge-4":
         model.style_weight = 14.73
         model.bf_warmup_epochs = 10
         model.bf_warmup_duration = 8

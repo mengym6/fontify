@@ -19,7 +19,7 @@ class Draw(NamedTuple):
 
 MODES = ("BF", "JT", "FULL")
 SUBPOOLS = ("BF", "FULL", "JT_DUAL", "JT_ONLY")
-DEFAULT_MODE_CYCLE = ("BF", "FULL", "BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "BF")
+DEFAULT_MODE_CYCLE = ("BF", "BF", "JT", "BF", "BF", "BF", "FULL", "BF", "JT", "BF")
 DEFAULT_MODE_RATIOS = tuple(DEFAULT_MODE_CYCLE.count(m) / len(DEFAULT_MODE_CYCLE) for m in MODES)
 SAMPLER_VERSION = 2
 

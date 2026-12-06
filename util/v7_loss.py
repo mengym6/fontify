@@ -1,4 +1,4 @@
-"""v7.3 loss routing: pixel-level masking, YingXu124 style, FG/BG RGB, pure Local BF & effective Edge."""
+"""v7.4 loss routing: patch/pixel masking, YingXu124 style, FG/BG RGB, pure Local BF & effective Edge."""
 
 import torch
 
@@ -19,13 +19,13 @@ EDGE_BAND_WEIGHT = 0.7
 EDGE_THRESHOLD = 0.05
 EDGE_WARMUP_EPOCHS = 10
 EDGE_WARMUP_DURATION = 8
-EDGE_WEIGHT_FINAL = 8.0
-STYLE_WEIGHT_FINAL = 12.0
+EDGE_WEIGHT_FINAL = 1.8
+STYLE_WEIGHT_FINAL = 4.0
 BF_WARMUP_EPOCHS = 5
 BF_WARMUP_DURATION = 5
-BF_WEIGHT_FINAL = 0.40
+BF_WEIGHT_FINAL = 0.15
 BF_MIN_SUPPORT_PIXELS = 64
-DEFAULT_MODE_WEIGHTS = {"BF": 0.5, "JT": 0.1, "FULL": 0.4}
+DEFAULT_MODE_WEIGHTS = {"BF": 0.7, "JT": 0.2, "FULL": 0.1}
 
 
 def configure_v7(model, teacher):

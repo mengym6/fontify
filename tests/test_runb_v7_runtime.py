@@ -198,8 +198,8 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     )
     hparams = json.loads((args.output / "hparams.json").read_text())
     assert hparams["version"] == train.VERSION
-    assert hparams["modes"] == [0.5, 0.1, 0.4]
-    assert hparams["pixel_masking"] is True
+    assert hparams["modes"] == [0.7, 0.2, 0.1]
+    assert hparams["pixel_masking"] is False
     assert hparams["bf_warmup_epochs"] == 5
     assert hparams["bf_warmup_duration"] == 5
     assert hparams["bf_weight_final"] == pytest.approx(BF_WEIGHT_FINAL)

@@ -62,7 +62,7 @@ from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7.3-pixel-balanced-5"
+VERSION = "runb-v7.4-patch-balanced-6"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -107,7 +107,7 @@ def datasets(args, train_file, val_files, fixed):
         mask,
         augment_bf=not args.no_bf_augment,
         color_jitter=args.bf_color_jitter,
-        pixel_masking=not args.no_pixel_masking,
+        pixel_masking=args.pixel_masking,
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
@@ -376,8 +376,8 @@ def fit(args, rank, world, device):
         bf_warmup_duration=BF_WARMUP_DURATION,
         bf_weight_final=BF_WEIGHT_FINAL,
         bf_min_support_pixels=BF_MIN_SUPPORT_PIXELS,
-        pixel_masking=not args.no_pixel_masking,
-        background_gray_threshold=BACKGROUND_GRAY_THRESHOLD,
+        pixel_masking=bool(args.pixel_masking),
+        background_gray_threshold=BACKGROUND_GRAY_THRESHOLD if args.pixel_masking else None,
         modes=list(DEFAULT_MODE_RATIOS),
         mode_weights=dict(DEFAULT_MODE_WEIGHTS),
         fp32_decoder_pred=True,
@@ -406,7 +406,11 @@ def fit(args, rank, world, device):
                     optimizer="AdamW",
                     bf_mask_regions_per_glyph=BF_MASK_REGIONS,
                     bf_short_glyph_policy="use_all_available",
-                    jt_training_preview="bf_only_inside_actual_pixel_mask",
+                    jt_training_preview=(
+                        "bf_only_inside_actual_pixel_mask"
+                        if args.pixel_masking
+                        else "bf_only_inside_actual_patch_mask"
+                    ),
                     mode_cycle=list(DEFAULT_MODE_CYCLE),
                     betas=[0.9, 0.999],
                     weight_decay=0.1,
@@ -636,7 +640,7 @@ def parser():
     p.add_argument("--data-path", type=Path, default=Path("fontdata_runb_reviewed"))
     p.add_argument("--parent", type=Path, default=Path("models/vit_base_font/checkpoint-14.pth"))
     p.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
-    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.3"))
+    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.4"))
     p.add_argument("--resume", action="store_true")
     p.add_argument(
         "--save-every-updates",
@@ -662,7 +666,7 @@ def parser():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no-bf-augment", action="store_true")
     p.add_argument("--bf-color-jitter", action="store_true")
-    p.add_argument("--no-pixel-masking", action="store_true")
+    p.add_argument("--pixel-masking", action="store_true")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     p.set_defaults(lr=0.00195699, min_lr=0.0, warmup_epochs=10)
     return p
