@@ -172,6 +172,7 @@ def generator(args, state=None):
     model = configure_v7(model, teacher)
     model.mode_weights = mode_ratios(mode_cycle(args))
     model.skeleton_weight = float(getattr(args, "skeleton_weight", 0.0))
+    model.skeleton_tube_radius = int(getattr(args, "skeleton_tube_radius", 1))
     model.content_weight = float(getattr(args, "content_weight", 0.0))
     model.tolerance_weight = float(getattr(args, "tolerance_weight", 0.0))
     model.adv_weight = float(getattr(args, "adv_weight", 0.0))
@@ -233,6 +234,34 @@ def gan_state(raw):
     if disc is None:
         return {}
     return dict(discriminator=disc.state_dict(), disc_optimizer=raw._v7_disc_opt.state_dict())
+
+
+def _step_disc(disc, opt_d, d_mb_count, device, world):
+    """Synchronize (when world > 1) and apply one discriminator optimizer step without DDP deadlock."""
+    if world == 1:
+        if d_mb_count <= 0:
+            return 0
+        for p in disc.parameters():
+            if p.grad is not None:
+                p.grad.div_(d_mb_count)
+        opt_d.step()
+        opt_d.zero_grad(set_to_none=True)
+        return 0
+    total = torch.tensor([d_mb_count], dtype=torch.float64, device=device)
+    dist.all_reduce(total)
+    n = int(total.item())
+    if n <= 0:
+        return 0
+    for p in disc.parameters():
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
+        dist.all_reduce(p.grad)
+        p.grad.div_(n)
+    opt_d.step()
+    opt_d.zero_grad(set_to_none=True)
+    for buf in disc.buffers():
+        dist.broadcast(buf.data, src=0)
+    return 0
 
 
 def make_loader(ds, indices, args, device, seed):
@@ -452,9 +481,11 @@ def fit(args, rank, world, device):
     if (
         min(args.batch_size, args.epochs) < 1
         or args.save_every_updates < 0
+        or args.skeleton_tube_radius < 0
+        or args.author_balance_power < 0
         or 64 % (world * args.batch_size)
     ):
-        raise ValueError("global microbatch must divide 64; epochs and batch size must be positive")
+        raise ValueError("invalid batch/epochs/skeleton_tube_radius/author_balance_power setting")
     accum = 64 // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
@@ -488,7 +519,7 @@ def fit(args, rank, world, device):
         mode_weights=mode_ratios(mode_cycle(args)),
         mode_cycle_name=args.mode_cycle,
         skeleton_weight=float(args.skeleton_weight),
-        skeleton_tube_radius=1,
+        skeleton_tube_radius=int(args.skeleton_tube_radius),
         content_weight=float(args.content_weight),
         tolerance_weight=float(args.tolerance_weight),
         adv_weight=float(args.adv_weight),
@@ -515,6 +546,8 @@ def fit(args, rank, world, device):
         warmup_epochs=args.warmup_epochs,
         min_lr=args.min_lr,
     )
+    if float(args.author_balance_power) > 0.0:
+        signature["author_balance_power"] = float(args.author_balance_power)
     out = args.output
     if not args.resume and rank == 0:
         out.mkdir(parents=True, exist_ok=False)
@@ -562,9 +595,10 @@ def fit(args, rank, world, device):
     raw = generator(args, saved["model"] if saved else init_state).to(device)
     disc = opt_d = None
     if args.adv_weight > 0:
-        if world > 1:
-            raise ValueError("v7.7 adversarial training currently supports a single process")
         disc = PatchDiscriminator().to(device)
+        if world > 1:
+            for t in list(disc.parameters()) + list(disc.buffers()):
+                dist.broadcast(t.data, src=0)
         opt_d = torch.optim.Adam(disc.parameters(), lr=args.disc_lr, betas=(0.5, 0.999))
         attach_discriminator(raw, disc)
         object.__setattr__(raw, "_v7_disc_opt", opt_d)
@@ -596,6 +630,7 @@ def fit(args, rank, world, device):
         mode_cycle=mode_cycle(args),
         microbatch_size=args.batch_size,
         update_size=64,
+        author_balance_power=args.author_balance_power,
     )
     progress = dict(next_epoch=0, updates=0, samples=0, generator_calls=0, best_val=float("inf"))
     local = empty_partial()
@@ -679,13 +714,11 @@ def fit(args, rank, world, device):
                         gan_stats[1] += float(d_real)
                         gan_stats[2] += float(d_fake)
                         gan_stats[3] += 1
+                    if world == 1:
                         if args.disc_accum > 0 and d_mb_count >= args.disc_accum:
-                            for p in disc.parameters():
-                                if p.grad is not None:
-                                    p.grad.div_(d_mb_count)
-                            opt_d.step()
-                            opt_d.zero_grad(set_to_none=True)
-                            d_mb_count = 0
+                            d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
+                    elif args.disc_accum > 0 and (step + 1) % args.disc_accum == 0 and not update:
+                        d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
                 start = sampler.cursor + (step % accum) * args.batch_size * world
                 for i in range(len(im)) if rank == 0 else ():
                     slot = slots.get(start + i)
@@ -708,13 +741,8 @@ def fit(args, rank, world, device):
                 local["generator_calls"] += 1
                 if update:
                     opt.zero_grad(set_to_none=True)
-                    if opt_d is not None and d_mb_count > 0:
-                        for p in disc.parameters():
-                            if p.grad is not None:
-                                p.grad.div_(d_mb_count)
-                        opt_d.step()
-                        opt_d.zero_grad(set_to_none=True)
-                        d_mb_count = 0
+                    if opt_d is not None:
+                        d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
                     sampler.advance(64)
                     local["updates"] += optimizer_calls[0] - previous_calls
                     if (
@@ -744,6 +772,10 @@ def fit(args, rank, world, device):
             )
             if world > 1:
                 dist.all_reduce(epoch_totals)
+                if disc is not None:
+                    gs = torch.tensor(gan_stats, dtype=torch.float64, device=device)
+                    dist.all_reduce(gs)
+                    gan_stats = [float(gs[0]), float(gs[1]), float(gs[2]), int(gs[3].item())]
             loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
             if samples != size or sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
@@ -843,6 +875,8 @@ def parser():
     )
     p.add_argument("--mode-cycle", choices=sorted(MODE_CYCLES), default="bf70")
     p.add_argument("--skeleton-weight", type=float, default=0.0)
+    p.add_argument("--skeleton-tube-radius", type=int, default=1)
+    p.add_argument("--author-balance-power", type=float, default=0.0)
     p.add_argument("--content-weight", type=float, default=0.0)
     p.add_argument("--tolerance-weight", type=float, default=0.0)
     p.add_argument("--adv-weight", type=float, default=0.0)

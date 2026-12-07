@@ -598,3 +598,18 @@ def test_progressive_decoder_shape_fp32_head_and_linear_encoder_transfer():
     assert out.shape == (2, 3, 32, 16) and out.dtype == torch.float32 and torch.isfinite(out).all()
     out.square().mean().backward()
     assert prog.progressive_decoder.head[-1].weight.grad.abs().sum() > 0
+
+
+def test_skeleton_tube_radius_zero_restricts_loss_to_centerline():
+    from util.pen_loss import skeleton_recall_loss
+
+    gt = torch.full((1, 3, 64, 64), 2.2)  # white background in ImageNet space
+    gt[:, :, 24:40, 12:52] = -2.0  # 16px thick black horizontal stroke
+    sup = torch.ones((1, 1, 64, 64), dtype=torch.bool)
+    # Centerline is black (-2.0), but adjacent +-1px rows are white (+2.2): radius=0 -> ~0, radius=1 -> >0.
+    pred = gt.clone()
+    pred[:, :, 30:34, 12:52] = 2.2
+    pred[:, :, 31:33, 12:52] = -2.0
+    l0 = skeleton_recall_loss(pred, gt, sup, tube_radius=0)
+    l1 = skeleton_recall_loss(pred, gt, sup, tube_radius=1)
+    assert torch.isfinite(l0) and torch.isfinite(l1) and l0.item() < l1.item()

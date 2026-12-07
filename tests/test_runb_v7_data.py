@@ -241,3 +241,44 @@ def test_rank_shards_preserve_whole_microbatches_and_resume_state(tmp_path):
     assert different_modes.mode_cycle != DEFAULT_MODE_CYCLE
     with pytest.raises(ValueError, match="mode cycle"):
         different_modes.load_state_dict(a.state_dict())
+
+
+def test_author_balance_power_reweights_authors_without_starvation_and_resumes(tmp_path):
+    # Imbalanced 2-author dataset: 90 A vs 10 B (9:1). With power=0.5, per-record rate ratio B/A = 3.0.
+    rows = [
+        dict(
+            record_id=f"rec-{i}",
+            pool_type="dual",
+            calligrapher="A" if i < 90 else "B",
+            has_bf=True,
+            has_jt=True,
+        )
+        for i in range(100)
+    ]
+    w = [1.0] * len(rows)
+    plain = ModeSampler(rows, w, seed=7, microbatch_size=2, update_size=64)
+    bal = ModeSampler(rows, w, seed=7, microbatch_size=2, update_size=64, author_balance_power=0.5)
+    assert bal.identity != plain.identity
+    for ep in range(10):
+        bal.begin(ep, 128)
+        if ep == 4:
+            bal.advance(64)
+            snap = bal.state_dict()
+            resumed = ModeSampler(
+                rows, w, seed=999, microbatch_size=2, update_size=64, author_balance_power=0.5
+            )
+            resumed.load_state_dict(snap)
+            assert resumed.shard(0, 2) == bal.shard(0, 2)
+            bal.advance(64)
+        else:
+            bal.advance(128)
+    stats = bal.statistics()["by_author"]
+    # Per-record mean exposure ratio B/A should be close to sqrt(90/10) = 3.0 without starvation.
+    ratio = stats["B"]["mean"] / stats["A"]["mean"]
+    assert 2.85 <= ratio <= 3.15
+    assert stats["A"]["cumulative_unique"] == 90 and stats["B"]["cumulative_unique"] == 10
+    for sp in ("BF", "FULL", "JT_DUAL"):
+        counts_a = [bal.subpool_counts[sp][i] for i in range(90)]
+        counts_b = [bal.subpool_counts[sp][i] for i in range(90, 100)]
+        assert max(counts_a) - min(counts_a) <= 2
+        assert max(counts_b) - min(counts_b) <= 2

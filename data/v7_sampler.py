@@ -68,6 +68,7 @@ class ModeSampler:
         mode_cycle=DEFAULT_MODE_CYCLE,
         microbatch_size=2,
         update_size=64,
+        author_balance_power=0.0,
     ):
         self.rows = records
         self.ids = [r["record_id"] for r in records]
@@ -78,6 +79,9 @@ class ModeSampler:
             math.isfinite(w) and w > 0 for w in self.weights
         ):
             raise ValueError("one positive finite sampling weight is required per record")
+        self.author_balance_power = float(author_balance_power)
+        if not math.isfinite(self.author_balance_power) or self.author_balance_power < 0.0:
+            raise ValueError("author_balance_power must be finite and non-negative")
         if microbatch_size < 1 or update_size < 1 or update_size % microbatch_size:
             raise ValueError("update_size must be a positive multiple of microbatch_size")
         self.microbatch_size = int(microbatch_size)
@@ -96,6 +100,16 @@ class ModeSampler:
             "JT_DUAL": [i for i in self.pools["JT"] if records[i]["has_bf"]],
             "JT_ONLY": [i for i in self.pools["JT"] if not records[i]["has_bf"]],
         }
+        self._subpool_fracs = {}
+        if self.author_balance_power > 0.0:
+            for sp, pool in self.subpools.items():
+                if not pool:
+                    self._subpool_fracs[sp] = {}
+                    continue
+                ac = Counter(records[i]["calligrapher"] for i in pool)
+                raw = {i: (1.0 / ac[records[i]["calligrapher"]]) ** self.author_balance_power for i in pool}
+                total = math.fsum(raw.values())
+                self._subpool_fracs[sp] = {i: w / total for i, w in raw.items()}
         signature = dict(
             sampler_version=SAMPLER_VERSION,
             mode_cycle=list(self.mode_cycle),
@@ -106,6 +120,8 @@ class ModeSampler:
                 for r, w in zip(records, self.weights)
             ],
         )
+        if self.author_balance_power > 0.0:
+            signature["author_balance_power"] = self.author_balance_power
         self.identity = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
         self.rng = random.Random(seed)
         self.queues = {sp: [] for sp in SUBPOOLS}
@@ -119,15 +135,48 @@ class ModeSampler:
 
     def _pop_subpool(self, sp, seen_sp):
         q = self.queues[sp]
-        if not q:
-            q.extend(
-                sorted(self.subpools[sp], key=lambda i: self.rng.expovariate(self.weights[i]))
+        if self.author_balance_power > 0.0:
+            if not q:
+                # Hamilton apportionment keeps cumulative draws within <1 of exact N_author^-p rates.
+                pool = self.subpools[sp]
+                fracs = self._subpool_fracs[sp]
+                total_after = sum(self.subpool_counts[sp][i] for i in pool) + len(pool)
+                deficits = [
+                    (i, max(0.0, total_after * fracs[i] - self.subpool_counts[sp][i]))
+                    for i in pool
+                ]
+                base = {i: int(d) for i, d in deficits}
+                rem = len(pool) - sum(base.values())
+                if rem > 0:
+                    order = sorted(
+                        deficits,
+                        key=lambda kv: (kv[1] - int(kv[1]), self.rng.random()),
+                        reverse=True,
+                    )
+                    for i, _ in order[:rem]:
+                        base[i] += 1
+                elif rem < 0:
+                    order = sorted(
+                        ((i, d) for i, d in deficits if base[i] > 0),
+                        key=lambda kv: (kv[1] - int(kv[1]), self.rng.random()),
+                    )
+                    for i, _ in order[:-rem]:
+                        base[i] -= 1
+                for i, cnt in base.items():
+                    q.extend([i] * cnt)
+                self.rng.shuffle(q)
+                self.cycles[sp] += 1
+            pos = min(range(len(q)), key=lambda j: seen_sp[sp][q[j]])
+        else:
+            if not q:
+                q.extend(
+                    sorted(self.subpools[sp], key=lambda i: self.rng.expovariate(self.weights[i]))
+                )
+                self.cycles[sp] += 1
+            pos = min(
+                range(len(q)),
+                key=lambda j: (seen_sp[sp][q[j]] > 0, self.subpool_counts[sp][q[j]], seen_sp[sp][q[j]]),
             )
-            self.cycles[sp] += 1
-        pos = min(
-            range(len(q)),
-            key=lambda j: (seen_sp[sp][q[j]] > 0, self.subpool_counts[sp][q[j]], seen_sp[sp][q[j]]),
-        )
         i = q.pop(pos)
         seen_sp[sp][i] += 1
         self.subpool_counts[sp][i] += 1

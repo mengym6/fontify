@@ -518,3 +518,44 @@ def test_reject_retired_rgb_protocol_for_resume(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="compatible v7 checkpoint"):
         train.fit(args, 0, 1, torch.device("cpu"))
+
+
+def _ddp_disc_rank(rank, folder):
+    from util.v7_gan import PatchDiscriminator, discriminator_hinge
+
+    dist = torch.distributed
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=f"file://{folder}/store")
+    try:
+        torch.manual_seed(123 + rank)
+        disc = PatchDiscriminator(width=8)
+        for t in list(disc.parameters()) + list(disc.buffers()):
+            dist.broadcast(t.data, src=0)
+        opt_d = torch.optim.Adam(disc.parameters(), lr=1e-3, betas=(0.5, 0.999))
+        # Asymmetric step: only rank 1 sees a non-BF batch while rank 0 has 0 non-BF microbatches.
+        d_mb = 0
+        if rank == 1:
+            im = torch.randn(2, 3, 64, 64)
+            real = torch.randn(2, 3, 64, 64)
+            fake = torch.randn(2, 3, 64, 64)
+            d_loss, _, _ = discriminator_hinge(disc, im, real, fake)
+            d_loss.backward()
+            d_mb = 1
+        d_mb = train._step_disc(disc, opt_d, d_mb, torch.device("cpu"), world=2)
+        assert d_mb == 0
+        for p in disc.parameters():
+            out = [torch.zeros_like(p) for _ in range(2)]
+            dist.all_gather(out, p.data)
+            assert torch.allclose(out[0], out[1], atol=1e-6)
+        for b in disc.buffers():
+            out = [torch.zeros_like(b) for _ in range(2)]
+            dist.all_gather(out, b.data)
+            assert torch.equal(out[0], out[1])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_discriminator_step_syncs_asymmetric_ranks_and_buffers(tmp_path):
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("the installed PyTorch lacks Gloo")
+    torch.multiprocessing.spawn(_ddp_disc_rank, args=(str(tmp_path),), nprocs=2, join=True)
