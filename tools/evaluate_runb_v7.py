@@ -39,6 +39,7 @@ def evaluate(args):
     saved = read_rgb_checkpoint(args.checkpoint)
     protocol = saved.get("version")
     archived_protocols = (
+        "runb-v7.6-clean-recall-8",
         "runb-v7.5-sharp-balanced-7",
         "runb-v7.4-patch-balanced-6",
         "runb-v7.3-pixel-balanced-5",

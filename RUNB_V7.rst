@@ -15,6 +15,17 @@ Run B v7 单前向混合遮盖训练
 多模式混合损失与归一化（v7.6，2026-12-07）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+v7.7 续训选项（协议 ``runb-v7.7-full-budget-9``）
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+默认参数下 v7.7 与 v7.6 的目标函数逐位一致。新增选项：
+
+* ``--init-from CKPT``：从已完成的 v7 检查点热启动生成器（优化器与采样器重新开始），同时关闭 Local BF 与 Edge 的预热。
+* ``--mode-cycle {bf70,full40}``：``full40`` 把 BF 已饱和的预算移给整字，配比 BF 40% / JT 20% / FULL 40%，模式权重随之调整。
+* ``--skeleton-weight W``：在 JT/FULL 下排加入 Skeleton Recall。GT 骨架由 GPU 形态学计算，膨胀 1px 成管状区域，在其上求预测灰度均值；每段笔画按长度等权，不受笔画宽度影响。
+* ``--content-weight W``：在 JT/FULL 下排做原分辨率 VGG19 conv1_2–conv4_2 特征 L1。输入为遮盖内取预测、遮盖外取 GT 的拼接图。
+* ``--lr / --warmup-epochs / --min-lr``：续训学习率。
+
 当前 checkpoint 协议为 ``runb-v7.6-clean-recall-8``。离线评测同时兼容历史 ``runb-v7.5-sharp-balanced-7``、``runb-v7.4-patch-balanced-6``、``runb-v7.3-pixel-balanced-5``、``runb-v7.2-anti-smudge-4``、``runb-v7-rgb-symmetric-3`` 与 ``runb-v7-rgb-local-batch-2``。
 
 * **全局 RGB（每样本均匀 Smooth L1）**：不再跨样本或跨模式共享通道分母，也不对前景/背景做不等权缩放（避免降低黑墨贝叶斯判决阈值造成 ``JT/FULL`` 笔画膨胀多墨）。每个样本在自身有效遮盖域内计算对称均匀 Smooth L1（``beta=0.01``，多墨与少墨等权 1:1）。

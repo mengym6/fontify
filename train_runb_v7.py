@@ -1,4 +1,5 @@
-"""Train Run B v7.6. Patch masking, YingXu124 style, uniform RGB, asymmetric Local BF & smooth MS Edge."""
+"""Train Run B v7.7. v7.6 objective + FULL-budget mode cycles, warm-start continuation, Skeleton Recall
+and native-resolution VGG content on the JT/FULL lower glyph."""
 
 import argparse
 from collections import Counter
@@ -32,8 +33,10 @@ from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import (
     local_bf_loss,
     pixel_domain,
+    skeleton_recall_loss,
     smooth_multiscale_edge_loss,
     uniform_rgb_loss,
+    vgg_content_per_sample,
     vgg_style_per_sample,
 )
 from util.runb_data import fixed_counts, validation_files
@@ -64,11 +67,24 @@ from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7.6-clean-recall-8"
+VERSION = "runb-v7.7-full-budget-9"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
 ARCH = "vit_base_patch16_input896x448_win_dec64_8glb_sl1"
+# Named mode cycles. bf70 is the v7.4-v7.6 default; full40 moves budget from saturated BF to FULL.
+MODE_CYCLES = {
+    "bf70": DEFAULT_MODE_CYCLE,
+    "full40": ("BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "JT", "BF", "FULL"),
+}
+
+
+def mode_cycle(args):
+    return MODE_CYCLES[getattr(args, "mode_cycle", "bf70")]
+
+
+def mode_ratios(cycle):
+    return {m: cycle.count(m) / len(cycle) for m in ("BF", "JT", "FULL")}
 
 
 def check_inputs(args):
@@ -131,7 +147,15 @@ def generator(args, state=None):
         state = read_rgb_checkpoint(args.parent)["model"]
     model.load_state_dict(state, strict=True)
     teacher = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True, bf_only=True)
-    return configure_v7(model, teacher)
+    model = configure_v7(model, teacher)
+    model.mode_weights = mode_ratios(mode_cycle(args))
+    model.skeleton_weight = float(getattr(args, "skeleton_weight", 0.0))
+    model.content_weight = float(getattr(args, "content_weight", 0.0))
+    if getattr(args, "init_from", None) is not None:
+        # Warm-started continuation: the parent run already finished its Local BF / Edge warmups.
+        model.bf_warmup_epochs = model.bf_warmup_duration = 0
+        model.edge_warmup_epochs = model.loss_warmup_duration = 0
+    return model
 
 
 def gather(obj, world):
@@ -215,6 +239,10 @@ def validate(raw, loader, device, epoch, world):
     style_weight = float(getattr(raw, "style_weight", STYLE_WEIGHT_FINAL))
     _, edge_weight = raw.get_dynamic_loss_weights(epoch)
     bf_weight = bf_local_weight(raw, epoch)
+    skel_weight = float(getattr(raw, "skeleton_weight", 0.0))
+    content_weight = float(getattr(raw, "content_weight", 0.0))
+    # [skeleton_sum, content_sum]
+    aux_acc = torch.zeros(2, device=device, dtype=torch.float64)
 
     for batch in loader:
         im, gt, mask, valid = samples_to(batch, device)
@@ -247,6 +275,17 @@ def validate(raw, loader, device, epoch, world):
         part_acc[0] += rgb_ps.double().sum()
         part_acc[1] += (style_weight * style_ps).double().sum()
         part_acc[2] += (edge_weight * edge_ps).double().sum()
+        full_sup = v_l.all(dim=1, keepdim=True)
+        if skel_weight > 0:
+            skel_ps = skeleton_recall_loss(
+                pg, gt_l, full_sup, tube_radius=int(getattr(raw, "skeleton_tube_radius", 1))
+            )
+            aux_acc[0] += (skel_weight * skel_ps).double().sum()
+        if content_weight > 0:
+            content_ps = vgg_content_per_sample(
+                raw, pg, gt_l, full_sup, layers=int(getattr(raw, "content_layers", 4))
+            )
+            aux_acc[1] += (content_weight * content_ps).double().sum()
 
         # Diagnostic [0,1] FG/BG L1, corpus IoU, ink_ratio and mid_gray fraction.
         pr01, gt01 = rgb01(pg), rgb01(gt_l)
@@ -308,6 +347,7 @@ def validate(raw, loader, device, epoch, world):
         dist.all_reduce(sums)
         dist.all_reduce(part_acc)
         dist.all_reduce(diag)
+        dist.all_reduce(aux_acc)
     shards = gather(frames, world)
     bf_sum, bf_n, jt_sum, jt_n, calls = sums.tolist()
     if (bf_n, jt_n) != (133, 96):
@@ -322,6 +362,8 @@ def validate(raw, loader, device, epoch, world):
         style_s / total_n,
         edge_s / total_n,
         (bf_local_s / bf_elig_n) if bf_elig_n > 0 else 0.0,
+        aux_acc[0].item() / total_n,
+        aux_acc[1].item() / total_n,
     ]
     objective = math.fsum(val_parts)
     stats = dict(
@@ -395,8 +437,15 @@ def fit(args, rank, world, device):
         bf_min_support_pixels=BF_MIN_SUPPORT_PIXELS,
         pixel_masking=bool(args.pixel_masking),
         background_gray_threshold=BACKGROUND_GRAY_THRESHOLD if args.pixel_masking else None,
-        modes=list(DEFAULT_MODE_RATIOS),
-        mode_weights=dict(DEFAULT_MODE_WEIGHTS),
+        modes=list(mode_ratios(mode_cycle(args)).values()),
+        mode_weights=mode_ratios(mode_cycle(args)),
+        mode_cycle_name=args.mode_cycle,
+        skeleton_weight=float(args.skeleton_weight),
+        skeleton_tube_radius=1,
+        content_weight=float(args.content_weight),
+        content_layers=4,
+        init_from_sha256=sha256_file(args.init_from) if args.init_from else None,
+        loss_warmups_disabled=args.init_from is not None,
         fp32_decoder_pred=True,
         input_tokens_lrd_layer0=True,
         bf16_grad_scaler_enabled=False,
@@ -428,7 +477,8 @@ def fit(args, rank, world, device):
                         if args.pixel_masking
                         else "bf_only_inside_actual_patch_mask"
                     ),
-                    mode_cycle=list(DEFAULT_MODE_CYCLE),
+                    mode_cycle=list(mode_cycle(args)),
+                    init_from=str(args.init_from) if args.init_from else None,
                     betas=[0.9, 0.999],
                     weight_decay=0.1,
                     layer_decay=0.8,
@@ -448,7 +498,14 @@ def fit(args, rank, world, device):
     if saved and (saved.get("version") != VERSION or saved.get("signature") != signature):
         raise ValueError("not a compatible v7 checkpoint for this run")
     torch.manual_seed(args.seed + rank)
-    raw = generator(args, saved["model"] if saved else None).to(device)
+    init_state = None
+    if not saved and args.init_from is not None:
+        init = read_rgb_checkpoint(args.init_from)
+        if not str(init.get("version", "")).startswith("runb-v7"):
+            raise ValueError("--init-from expects a Run B v7 checkpoint")
+        init_state = init["model"]
+        del init
+    raw = generator(args, saved["model"] if saved else init_state).to(device)
     model = (
         torch.nn.parallel.DistributedDataParallel(
             raw,
@@ -473,7 +530,7 @@ def fit(args, rank, world, device):
         train.pairs,
         train.weights,
         args.seed,
-        mode_cycle=DEFAULT_MODE_CYCLE,
+        mode_cycle=mode_cycle(args),
         microbatch_size=args.batch_size,
         update_size=64,
     )
@@ -659,8 +716,21 @@ def parser():
     p.add_argument("--data-path", type=Path, default=Path("fontdata_runb_reviewed"))
     p.add_argument("--parent", type=Path, default=Path("models/vit_base_font/checkpoint-14.pth"))
     p.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
-    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.6"))
+    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.7"))
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="warm-start generator weights from a finished v7 checkpoint (fresh optimizer/sampler; "
+        "Local BF and Edge warmups disabled)",
+    )
+    p.add_argument("--mode-cycle", choices=sorted(MODE_CYCLES), default="bf70")
+    p.add_argument("--skeleton-weight", type=float, default=0.0)
+    p.add_argument("--content-weight", type=float, default=0.0)
+    p.add_argument("--lr", type=float, default=0.00195699)
+    p.add_argument("--warmup-epochs", type=float, default=10)
+    p.add_argument("--min-lr", type=float, default=0.0)
     p.add_argument(
         "--save-every-updates",
         type=int,
@@ -687,7 +757,6 @@ def parser():
     p.add_argument("--bf-color-jitter", action="store_true")
     p.add_argument("--pixel-masking", action="store_true")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    p.set_defaults(lr=0.00195699, min_lr=0.0, warmup_epochs=10)
     return p
 
 

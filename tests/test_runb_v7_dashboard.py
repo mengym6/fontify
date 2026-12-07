@@ -9,6 +9,7 @@ from PIL import Image
 import torch
 
 from data.v7_sampler import Draw
+from util.v7_dashboard import PARTS
 from test_runb_v7_loss import layout, meta, model_and_teacher
 from util.v7_dashboard import train_slots
 from util.v7_preview import card, png
@@ -51,7 +52,7 @@ def test_detached_loss_components_leave_original_value_gradients_and_forward_cal
     assert enc.call_count == 1 and teacher.call_count == sum(
         m != "BF" and b for m, b in zip(modes, flags)
     )
-    assert not parts.requires_grad and parts.shape == (4,)
+    assert not parts.requires_grad and parts.shape == (len(PARTS),)
     torch.testing.assert_close(parts.sum(), actual.double(), rtol=2e-6, atol=1e-7)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     actual.backward()

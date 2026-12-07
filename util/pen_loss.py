@@ -68,6 +68,110 @@ def uniform_rgb_loss(pred, target, support, *, beta=0.01):
         return torch.where(all_n > 0, (err * sup).sum(dim=(1, 2, 3)) / (all_n + EPS), pred_f.new_zeros(()))
 
 
+def _erode3(x):
+    return -F.max_pool2d(-x, 3, 1, 1)
+
+
+def _dilate3(x):
+    return F.max_pool2d(x, 3, 1, 1)
+
+
+@torch.no_grad()
+def binary_skeleton(ink, iters=48):
+    """Lantuéjoul morphological skeleton of a {0,1} map [B,1,H,W] with a 3x3 square element.
+
+    skel = U_k [E^k(X) - open(E^k(X))]; covers medial points of strokes up to ~2*iters px wide.
+    Pure max-pool morphology on the GPU (no gradient, no CPU transfer).
+    """
+    x = ink.float()
+    skel = torch.zeros_like(x)
+    for _ in range(int(iters)):
+        if not bool(x.any()):
+            break
+        opened = _dilate3(_erode3(x))
+        skel = torch.maximum(skel, (x - opened).clamp_min(0.0))
+        x = _erode3(x)
+    return skel
+
+
+def skeleton_recall_loss(
+    pred,
+    target,
+    support,
+    *,
+    tube_radius=1,
+    ink_threshold=0.5,
+    min_pixels=16,
+    iters=48,
+):
+    """Per-sample Skeleton Recall loss (Kirchhoff et al., ECCV 2024) on the GT ink skeleton.
+
+    The tubed skeleton of the *full* GT glyph is restricted to the supervised `support`; the
+    loss is the mean predicted gray (clamped at 0 from below only, so whiter-than-white pixels
+    still receive gradient) along it. Every unit of stroke length counts equally regardless of
+    stroke width, so thin strokes are no longer outvoted by thick ones. The target is anchored
+    on fixed GT strokes (no teacher threshold cliff). support: bool [B,1,H,W]. Returns [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        sup = support.bool()
+        gt_gray = linear_gray01(target.detach(), clamp=True)
+        ink = (gt_gray < ink_threshold).float()
+        tube = binary_skeleton(ink, iters=iters)
+        if tube_radius > 0:
+            k = 2 * int(tube_radius) + 1
+            tube = F.max_pool2d(tube, k, 1, int(tube_radius))
+        tube = tube * ink * sup.float()
+        n = tube.sum(dim=(1, 2, 3))
+        gray = linear_gray01(pred, clamp=False).clamp_min(0.0)
+        value = (gray * tube).sum(dim=(1, 2, 3)) / (n + EPS)
+        return torch.where(n >= float(min_pixels), value, gray.new_zeros(()))
+
+
+def vgg_content_per_sample(model, pred, target, support, *, layers=4):
+    """Per-sample native-resolution VGG19 feature L1 (perceptual content) on a composite.
+
+    composite = pred inside `support`, GT outside, so gradients stay inside the masked area while
+    features see true context. Uses the first `layers` VGG slices (conv1_2..conv4_2) with the
+    model's existing content weights. pred/target: [B,3,H,W] ImageNet-normalized. Returns [B].
+    """
+    vgg_mod = model.vgg_loss
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        sup = support.bool().expand_as(pred)
+        comp = torch.where(sup, pred.float(), target.float().detach())
+        with torch.no_grad():
+            fy = vgg_mod.vgg(target.float())
+        fx = vgg_mod.vgg(comp)
+        total = pred.new_zeros((pred.shape[0],), dtype=torch.float32)
+        for w, a, b in list(zip(vgg_mod.weights, fx, fy))[: int(layers)]:
+            total = total + float(w) * (a - b).abs().mean(dim=(1, 2, 3))
+        return total
+
+
+def blur_pyramid_loss(pred, target, support, *, kernels=(7, 15, 31), beta=0.01):
+    """Per-sample displacement-tolerant gray L1 between box-blurred composite and GT.
+
+    composite = pred gray inside `support`, GT gray outside. Blurring with stride-1 overlapping
+    box kernels (no grid) turns a stroke drawn a few pixels off into a small, smooth error with a
+    gradient pointing toward the right place, instead of the double miss+extra pixel penalty.
+    Normalized over the support dilated by each kernel. support: bool [B,1,H,W]. Returns [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        sup = support.bool()
+        pg = linear_gray01(pred, clamp=False)
+        gg = linear_gray01(target.detach(), clamp=True)
+        comp = torch.where(sup, pg, gg)
+        total = pg.new_zeros((pg.shape[0],), dtype=torch.float32)
+        for k in kernels:
+            k = int(k)
+            pad = k // 2
+            bp = F.avg_pool2d(comp, k, 1, pad, count_include_pad=False)
+            bg = F.avg_pool2d(gg, k, 1, pad, count_include_pad=False)
+            area = F.max_pool2d(sup.float(), k, 1, pad)
+            err = F.smooth_l1_loss(bp, bg, reduction="none", beta=beta) * area
+            total = total + err.sum(dim=(1, 2, 3)) / (area.sum(dim=(1, 2, 3)) + EPS)
+        return total / float(len(kernels))
+
+
 def smooth_multiscale_edge_loss(
     pred,
     target,

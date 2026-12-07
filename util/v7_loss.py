@@ -1,12 +1,15 @@
-"""v7.6 loss routing: uniform RGB, YingXu124 style, asymmetric full-area Local BF & smooth MS Edge."""
+"""v7.7 loss routing: uniform RGB, YingXu124 style, asymmetric full-area Local BF, smooth MS Edge,
+plus optional Skeleton Recall and native-resolution VGG content on the JT/FULL lower glyph."""
 
 import torch
 
 from util.pen_loss import (
     local_bf_loss,
     pixel_domain,
+    skeleton_recall_loss,
     smooth_multiscale_edge_loss,
     uniform_rgb_loss,
+    vgg_content_per_sample,
     vgg_style_per_sample,
 )
 
@@ -28,6 +31,11 @@ BF_MISSING_DEFECT_WEIGHT = 4.0
 BF_MIN_SUPPORT_PIXELS = 64
 BF_NORM_MODE = "full"
 DEFAULT_MODE_WEIGHTS = {"BF": 0.7, "JT": 0.2, "FULL": 0.1}
+# v7.7 auxiliary terms (JT/FULL lower glyph only). Zero reproduces v7.6 exactly.
+SKELETON_WEIGHT_FINAL = 0.0
+SKELETON_TUBE_RADIUS = 1
+CONTENT_WEIGHT_FINAL = 0.0
+CONTENT_LAYERS = 4
 
 
 def configure_v7(model, teacher):
@@ -51,6 +59,10 @@ def configure_v7(model, teacher):
     model.bf_min_support_pixels = BF_MIN_SUPPORT_PIXELS
     model.bf_norm_mode = BF_NORM_MODE
     model.mode_weights = dict(DEFAULT_MODE_WEIGHTS)
+    model.skeleton_weight = SKELETON_WEIGHT_FINAL
+    model.skeleton_tube_radius = SKELETON_TUBE_RADIUS
+    model.content_weight = CONTENT_WEIGHT_FINAL
+    model.content_layers = CONTENT_LAYERS
     model.fp32_decoder_pred = True
     model.fusion_lambda = 0.5
     model.bf_extra_ink_weight, model.bf_defect_ink_weight = 1.0, 1.5
@@ -118,10 +130,16 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
 
     # Original YingXu124 VGG Style on raw full 896x448 canvas for ALL three modes.
     style_ps = vgg_style_per_sample(model, pred, target)
+    skel_w = float(getattr(model, "skeleton_weight", 0.0))
+    content_w = float(getattr(model, "content_weight", 0.0))
+    tube_radius = int(getattr(model, "skeleton_tube_radius", SKELETON_TUBE_RADIUS))
+    content_layers = int(getattr(model, "content_layers", CONTENT_LAYERS))
 
     rgb_list = [None] * n
     edge_list = [None] * n
     bf_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    skel_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    content_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     bf_eligible = [False] * n
     domains = [None] * n
 
@@ -170,6 +188,16 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
         )
         rgb_list[i] = rgb_i[0]
         edge_list[i] = edge_i[0]
+        aux_sup = v_l.all(dim=1, keepdim=True)
+        if skel_w > 0:
+            skel_list[i] = skeleton_recall_loss(
+                pg, gt_l, aux_sup, tube_radius=tube_radius,
+                min_pixels=int(getattr(model, "skeleton_min_pixels", 16)),
+            )[0]
+        if content_w > 0:
+            content_list[i] = vgg_content_per_sample(
+                model, pg, gt_l, aux_sup, layers=content_layers
+            )[0]
 
         has_bf = batch["has_bf"][sl].to(p_raw.device).bool()
         if has_bf.item():
@@ -202,6 +230,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
         torch.stack(bf_list),
         bf_eligible,
         domains,
+        torch.stack(skel_list),
+        torch.stack(content_list),
     )
 
 
@@ -214,9 +244,11 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
     an accumulation window and DDP all-reduce(AVG) reproduces the exact 64-sample window
     objective independent of batch size, world size or accumulation steps.
     """
-    rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains = per_sample_losses(
-        model, pred, target, mask, valid, batch
+    rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains, skel_ps, content_ps = (
+        per_sample_losses(model, pred, target, mask, valid, batch)
     )
+    skel_weight = float(getattr(model, "skeleton_weight", 0.0))
+    content_weight = float(getattr(model, "content_weight", 0.0))
     modes = batch["mode"]
     n = len(pred)
     _, edge_weight = model.get_dynamic_loss_weights(epoch)
@@ -262,6 +294,8 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         (base_w * (style_weight * style_ps)).sum(),
         (base_w * (edge_weight * edge_ps)).sum(),
         (bf_w * bf_ps).sum(),
+        (base_w * (skel_weight * skel_ps)).sum(),
+        (base_w * (content_weight * content_ps)).sum(),
     )
     loss = sum(parts)
     if part_sums is not None:

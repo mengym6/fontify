@@ -406,3 +406,102 @@ def test_input_tokens_receive_layer0_lrd_and_decoder_pred_runs_fp32_under_bf16_a
         pred_bf16 = m.forward_decoder(taps)
     assert pred_bf16.dtype == torch.bfloat16
     assert (pred_bf16[0, :, 0, 0].float() - white).abs().max().item() > 0.005
+
+
+# ---------------------------------------------------------------- v7.7 auxiliary terms
+def _norm_gray(gray01):
+    """[B,1,H,W] gray in [0,1] -> ImageNet-normalized RGB with that luma."""
+    mean = torch.tensor((0.485, 0.456, 0.406))[None, :, None, None]
+    std = torch.tensor((0.229, 0.224, 0.225))[None, :, None, None]
+    return (gray01.expand(-1, 3, -1, -1) - mean) / std
+
+
+def _strokes():
+    g = torch.ones(1, 1, 64, 64)
+    g[..., 10:12, 4:60] = 0.0  # thin horizontal stroke, 2 px
+    g[..., 30:50, 4:60] = 0.0  # thick horizontal stroke, 20 px
+    return g
+
+
+def test_binary_skeleton_covers_thin_and_thick_strokes_once_per_length():
+    from util.pen_loss import binary_skeleton
+
+    ink = (_strokes() < 0.5).float()
+    skel = binary_skeleton(ink)
+    thin, thick = skel[..., 8:14, :].sum(), skel[..., 28:52, :].sum()
+    assert thin > 0 and thick > 0
+    assert (skel * (1 - ink)).sum() == 0  # skeleton never leaves GT ink
+    # width-normalized: the 20 px stroke contributes the same order of skeleton length, not 10x
+    assert thick / thin < 3.0
+
+
+def test_skeleton_recall_zero_when_perfect_and_penalizes_missing_thin_stroke_only_inside_support():
+    from util.pen_loss import skeleton_recall_loss
+
+    gt = _norm_gray(_strokes())
+    sup = torch.ones(1, 1, 64, 64, dtype=torch.bool)
+    assert skeleton_recall_loss(gt, gt, sup).item() == pytest.approx(0.0, abs=1e-5)
+    miss_thin = _strokes()
+    miss_thin[..., 10:12, :] = 1.0
+    pred = _norm_gray(miss_thin).requires_grad_(True)
+    loss = skeleton_recall_loss(pred, gt, sup)
+    assert loss.item() > 0.2  # thin stroke is a large share of skeleton length
+    loss.sum().backward()
+    g = pred.grad.abs().sum(1)
+    assert g[..., 10:12, 4:60].sum() > 0 and g[..., 0:8, :].sum() == 0  # no push on background
+    half = sup.clone()
+    half[..., :20, :] = False
+    pred2 = _norm_gray(miss_thin).requires_grad_(True)
+    skeleton_recall_loss(pred2, gt, half).sum().backward()
+    assert pred2.grad[..., :20, :].abs().sum() == 0
+
+
+def test_vgg_content_composite_keeps_gradients_inside_support():
+    from util.pen_loss import vgg_content_per_sample
+
+    class TinyVGG(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.c = torch.nn.Conv2d(3, 4, 3, padding=1)
+
+        def forward(self, x):
+            y = self.c(x)
+            return [y, y * 2, y * 3, y * 4, y * 5]
+
+    model = SimpleNamespace(vgg_loss=SimpleNamespace(vgg=TinyVGG(), weights=[1.0] * 5))
+    gt = torch.randn(2, 3, 16, 16)
+    pred = torch.randn(2, 3, 16, 16, requires_grad=True)
+    sup = torch.zeros(2, 1, 16, 16, dtype=torch.bool)
+    sup[..., 4:12, 4:12] = True
+    out = vgg_content_per_sample(model, pred, gt, sup, layers=4)
+    assert out.shape == (2,)
+    out.sum().backward()
+    assert pred.grad[..., :4, :].abs().sum() == 0 and pred.grad[..., 4:12, 4:12].abs().sum() > 0
+    assert vgg_content_per_sample(model, gt, gt, sup).abs().max() == 0
+
+
+def test_zero_aux_weights_reproduce_v76_objective_and_aux_parts_join_total():
+    m, teacher = model_and_teacher()
+    im, gt, mask, valid = layout(["FULL", "JT"])
+    gt[:, :, gt.shape[2] // 2 :, ::2] = _norm_gray(torch.zeros(1, 1, 1, 1))  # GT ink columns
+    m.skeleton_min_pixels = 1
+    p = torch.randn_like(gt)
+    parts = []
+    base, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(["FULL", "JT"], [True, True]),
+                              part_sums=parts)
+    assert parts[0][4:].abs().max() == 0
+    m.skeleton_weight, m.content_weight = 0.5, 0.0
+    parts2 = []
+    with_skel, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(["FULL", "JT"], [True, True]),
+                                   part_sums=parts2)
+    assert parts2[0][4] > 0
+    assert with_skel.item() == pytest.approx(float(parts2[0].sum()), rel=1e-5)
+    assert with_skel.item() == pytest.approx(base.item() + float(parts2[0][4]), rel=1e-5)
+
+
+def test_full40_mode_cycle_ratios():
+    from train_runb_v7 import MODE_CYCLES, mode_ratios
+
+    r = mode_ratios(MODE_CYCLES["full40"])
+    assert r == {"BF": 0.4, "JT": 0.2, "FULL": 0.4}
+    assert mode_ratios(MODE_CYCLES["bf70"]) == pytest.approx({"BF": 0.7, "JT": 0.2, "FULL": 0.1})
