@@ -505,3 +505,55 @@ def test_full40_mode_cycle_ratios():
     r = mode_ratios(MODE_CYCLES["full40"])
     assert r == {"BF": 0.4, "JT": 0.2, "FULL": 0.4}
     assert mode_ratios(MODE_CYCLES["bf70"]) == pytest.approx({"BF": 0.7, "JT": 0.2, "FULL": 0.1})
+
+
+def test_blur_pyramid_tolerates_small_shift_and_points_gradient_inside_support():
+    from util.pen_loss import blur_pyramid_loss
+
+    gt_g = torch.ones(1, 1, 64, 64)
+    gt_g[..., 20:24, 8:56] = 0.0
+    near, far = torch.ones_like(gt_g), torch.ones_like(gt_g)
+    near[..., 22:26, 8:56] = 0.0  # 2 px off
+    far[..., 44:48, 8:56] = 0.0  # 24 px off
+    gt, sup = _norm_gray(gt_g), torch.ones(1, 1, 64, 64, dtype=torch.bool)
+    l_near = blur_pyramid_loss(_norm_gray(near), gt, sup)
+    l_far = blur_pyramid_loss(_norm_gray(far), gt, sup)
+    assert blur_pyramid_loss(gt, gt, sup).item() == pytest.approx(0.0, abs=1e-6)
+    assert 0 < l_near.item() < 0.5 * l_far.item()
+    half = sup.clone()
+    half[..., :, :32] = False
+    p = _norm_gray(far).requires_grad_(True)
+    blur_pyramid_loss(p, gt, half).sum().backward()
+    assert p.grad[..., :, :32].abs().sum() == 0 and p.grad[..., :, 32:].abs().sum() > 0
+
+
+def test_adversarial_part_and_schedule_with_attached_discriminator():
+    from util.v7_gan import PatchDiscriminator, attach_discriminator, discriminator_hinge
+    from util.v7_loss import adv_schedule
+
+    m, _ = model_and_teacher()
+    assert adv_schedule(m, 5) == 0.0  # no discriminator => off
+    m.adv_weight, m.adv_start_epoch, m.adv_ramp_epochs = 0.1, 1, 2
+    disc = PatchDiscriminator(width=8)
+    attach_discriminator(m, disc)
+    assert "_v7_disc" not in dict(m.named_modules()) and not any(
+        n.startswith("_v7_disc") for n, _ in m.named_parameters()
+    )
+    assert [adv_schedule(m, e) for e in (0, 1, 2, 3)] == pytest.approx([0.0, 0.05, 0.1, 0.1])
+    # Spatial size large enough for the 5-layer PatchGAN.
+    gt = torch.randn(1, 3, 64, 32)
+    im = torch.randn_like(gt)
+    p = torch.randn_like(gt, requires_grad=True)
+    mask = torch.zeros(1, 64, 32, dtype=torch.bool)
+    mask[:, 32:] = True  # pixel mask: whole lower glyph (FULL)
+    from util.v7_loss import single_forward  # noqa: F401  (routing sanity)
+    from util.v7_loss import mixed_objective as mo
+
+    parts = []
+    loss, _ = mo(m, p, gt, mask, torch.ones_like(gt), 2,
+                 {**meta(["FULL"], [False]), "_image": im}, part_sums=parts)
+    assert parts[0][7] != 0
+    loss.backward()
+    assert p.grad[:, :, 32:].abs().sum() > 0
+    d_loss, _, _ = discriminator_hinge(disc, im[:, :, 32:], gt[:, :, 32:], p[:, :, 32:])
+    assert torch.isfinite(d_loss)

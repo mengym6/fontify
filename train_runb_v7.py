@@ -31,6 +31,7 @@ from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import (
+    blur_pyramid_loss,
     local_bf_loss,
     pixel_domain,
     skeleton_recall_loss,
@@ -41,7 +42,15 @@ from util.pen_loss import (
 )
 from util.runb_data import fixed_counts, validation_files
 from util.stroke_rgb_validation import rgb01
+from util.v7_gan import (
+    PatchDiscriminator,
+    attach_discriminator,
+    discriminator_hinge,
+    generator_adv_per_sample,
+    get_discriminator,
+)
 from util.v7_loss import (
+    adv_schedule,
     BF_EXTRA_DEFECT_WEIGHT,
     BF_MIN_SUPPORT_PIXELS,
     BF_MISSING_DEFECT_WEIGHT,
@@ -151,6 +160,10 @@ def generator(args, state=None):
     model.mode_weights = mode_ratios(mode_cycle(args))
     model.skeleton_weight = float(getattr(args, "skeleton_weight", 0.0))
     model.content_weight = float(getattr(args, "content_weight", 0.0))
+    model.tolerance_weight = float(getattr(args, "tolerance_weight", 0.0))
+    model.adv_weight = float(getattr(args, "adv_weight", 0.0))
+    model.adv_start_epoch = int(getattr(args, "adv_start_epoch", 1))
+    model.adv_ramp_epochs = int(getattr(args, "adv_ramp_epochs", 2))
     if getattr(args, "init_from", None) is not None:
         # Warm-started continuation: the parent run already finished its Local BF / Edge warmups.
         model.bf_warmup_epochs = model.bf_warmup_duration = 0
@@ -192,9 +205,17 @@ def checkpoint(output, raw, opt, scaler, sampler, signature, progress, local, de
                 scaler=scaler.state_dict(),
                 progress=progress,
                 shards=shards,
+                **gan_state(raw),
             ),
             output / "checkpoint-last.pth",
         )
+
+
+def gan_state(raw):
+    disc = get_discriminator(raw)
+    if disc is None:
+        return {}
+    return dict(discriminator=disc.state_dict(), disc_optimizer=raw._v7_disc_opt.state_dict())
 
 
 def make_loader(ds, indices, args, device, seed):
@@ -241,8 +262,10 @@ def validate(raw, loader, device, epoch, world):
     bf_weight = bf_local_weight(raw, epoch)
     skel_weight = float(getattr(raw, "skeleton_weight", 0.0))
     content_weight = float(getattr(raw, "content_weight", 0.0))
-    # [skeleton_sum, content_sum]
-    aux_acc = torch.zeros(2, device=device, dtype=torch.float64)
+    tol_weight = float(getattr(raw, "tolerance_weight", 0.0))
+    adv_weight = adv_schedule(raw, epoch)
+    # [skeleton_sum, content_sum, tolerance_sum, adversarial_sum]
+    aux_acc = torch.zeros(4, device=device, dtype=torch.float64)
 
     for batch in loader:
         im, gt, mask, valid = samples_to(batch, device)
@@ -286,6 +309,11 @@ def validate(raw, loader, device, epoch, world):
                 raw, pg, gt_l, full_sup, layers=int(getattr(raw, "content_layers", 4))
             )
             aux_acc[1] += (content_weight * content_ps).double().sum()
+        if tol_weight > 0:
+            aux_acc[2] += (tol_weight * blur_pyramid_loss(pg, gt_l, full_sup)).double().sum()
+        if adv_weight > 0:
+            adv_ps = generator_adv_per_sample(get_discriminator(raw), im[:, :, lower:], pg)
+            aux_acc[3] += (adv_weight * adv_ps).double().sum()
 
         # Diagnostic [0,1] FG/BG L1, corpus IoU, ink_ratio and mid_gray fraction.
         pr01, gt01 = rgb01(pg), rgb01(gt_l)
@@ -364,6 +392,8 @@ def validate(raw, loader, device, epoch, world):
         (bf_local_s / bf_elig_n) if bf_elig_n > 0 else 0.0,
         aux_acc[0].item() / total_n,
         aux_acc[1].item() / total_n,
+        aux_acc[2].item() / total_n,
+        aux_acc[3].item() / total_n,
     ]
     objective = math.fsum(val_parts)
     stats = dict(
@@ -443,6 +473,11 @@ def fit(args, rank, world, device):
         skeleton_weight=float(args.skeleton_weight),
         skeleton_tube_radius=1,
         content_weight=float(args.content_weight),
+        tolerance_weight=float(args.tolerance_weight),
+        adv_weight=float(args.adv_weight),
+        adv_start_epoch=int(args.adv_start_epoch),
+        adv_ramp_epochs=int(args.adv_ramp_epochs),
+        adv_discriminator="cond_patchgan_sn_hinge_gray" if args.adv_weight > 0 else None,
         content_layers=4,
         init_from_sha256=sha256_file(args.init_from) if args.init_from else None,
         loss_warmups_disabled=args.init_from is not None,
@@ -506,6 +541,15 @@ def fit(args, rank, world, device):
         init_state = init["model"]
         del init
     raw = generator(args, saved["model"] if saved else init_state).to(device)
+    disc = opt_d = None
+    if args.adv_weight > 0:
+        if world > 1:
+            raise ValueError("v7.7 adversarial training currently supports a single process")
+        disc = PatchDiscriminator().to(device)
+        opt_d = torch.optim.Adam(disc.parameters(), lr=args.disc_lr, betas=(0.5, 0.999))
+        attach_discriminator(raw, disc)
+        object.__setattr__(raw, "_v7_disc_opt", opt_d)
+    gan_stats = [0.0, 0.0, 0.0, 0]  # d_loss, d_real, d_fake, steps (per epoch, log only)
     model = (
         torch.nn.parallel.DistributedDataParallel(
             raw,
@@ -540,6 +584,9 @@ def fit(args, rank, world, device):
         sampler.load_state_dict(saved["sampler"])
         opt.load_state_dict(saved["optimizer"])
         scaler.load_state_dict(saved["scaler"])
+        if disc is not None:
+            disc.load_state_dict(saved["discriminator"])
+            opt_d.load_state_dict(saved["disc_optimizer"])
         progress = saved["progress"]
         shard = saved["shards"][rank]
         previous = shard["partial"]
@@ -593,6 +640,23 @@ def fit(args, rank, world, device):
                         parameters=raw.parameters(),
                         update_grad=update,
                     )
+                if disc is not None:
+                    rows = [i for i, m in enumerate(batch["mode"]) if m != "BF"]
+                    if rows:
+                        lower = gt.shape[2] // 2
+                        sup = pixel_domain(mask, gt, raw.patch_size)[rows, :, lower:]
+                        real = gt[rows, :, lower:]
+                        fake = torch.where(sup.expand_as(real), pred[rows, :, lower:], real)
+                        opt_d.zero_grad(set_to_none=True)
+                        d_loss, d_real, d_fake = discriminator_hinge(
+                            disc, im[rows, :, lower:], real, fake
+                        )
+                        d_loss.backward()
+                        opt_d.step()
+                        gan_stats[0] += float(d_loss)
+                        gan_stats[1] += float(d_real)
+                        gan_stats[2] += float(d_fake)
+                        gan_stats[3] += 1
                 start = sampler.cursor + (step % accum) * args.batch_size * world
                 for i in range(len(im)) if rank == 0 else ():
                     slot = slots.get(start + i)
@@ -678,6 +742,17 @@ def fit(args, rank, world, device):
                     train_generator_batch_calls=int(calls),
                     cumulative=dict(progress),
                     sampling=sampler.statistics(),
+                    gan=(
+                        dict(
+                            d_loss=gan_stats[0] / max(gan_stats[3], 1),
+                            d_real=gan_stats[1] / max(gan_stats[3], 1),
+                            d_fake=gan_stats[2] / max(gan_stats[3], 1),
+                            d_steps=gan_stats[3],
+                            adv_weight=adv_schedule(raw, epoch),
+                        )
+                        if disc is not None
+                        else None
+                    ),
                 )
                 writer.epoch(epoch, report, local["train_previews"], frames)
                 (out / "epochs" / f"epoch-{epoch:03d}.json").write_text(
@@ -703,6 +778,7 @@ def fit(args, rank, world, device):
                 if args.snapshot_every > 0 and (epoch + 1) % args.snapshot_every == 0:
                     atomic_save(snapshot, out / f"checkpoint-epoch-{epoch:03d}.pth")
             local = empty_partial()
+            gan_stats = [0.0, 0.0, 0.0, 0]
             checkpoint(
                 out, raw, opt, scaler, sampler, signature, progress, local, device, rank, world
             )
@@ -728,6 +804,11 @@ def parser():
     p.add_argument("--mode-cycle", choices=sorted(MODE_CYCLES), default="bf70")
     p.add_argument("--skeleton-weight", type=float, default=0.0)
     p.add_argument("--content-weight", type=float, default=0.0)
+    p.add_argument("--tolerance-weight", type=float, default=0.0)
+    p.add_argument("--adv-weight", type=float, default=0.0)
+    p.add_argument("--adv-start-epoch", type=int, default=1)
+    p.add_argument("--adv-ramp-epochs", type=int, default=2)
+    p.add_argument("--disc-lr", type=float, default=2e-4)
     p.add_argument("--lr", type=float, default=0.00195699)
     p.add_argument("--warmup-epochs", type=float, default=10)
     p.add_argument("--min-lr", type=float, default=0.0)

@@ -4,6 +4,7 @@ plus optional Skeleton Recall and native-resolution VGG content on the JT/FULL l
 import torch
 
 from util.pen_loss import (
+    blur_pyramid_loss,
     local_bf_loss,
     pixel_domain,
     skeleton_recall_loss,
@@ -12,6 +13,7 @@ from util.pen_loss import (
     vgg_content_per_sample,
     vgg_style_per_sample,
 )
+from util.v7_gan import generator_adv_per_sample, get_discriminator
 
 
 GLOBAL_RGB_EXTRA_WEIGHT = 1.0
@@ -74,6 +76,18 @@ def configure_v7(model, teacher):
     return model
 
 
+def adv_schedule(model, epoch):
+    """Adversarial weight: 0 before `adv_start_epoch`, then linear over `adv_ramp_epochs`."""
+    final = float(getattr(model, "adv_weight", 0.0))
+    if final <= 0 or get_discriminator(model) is None:
+        return 0.0
+    start = float(getattr(model, "adv_start_epoch", 1))
+    ramp = float(getattr(model, "adv_ramp_epochs", 2))
+    if epoch < start:
+        return 0.0
+    return final * min(1.0, (epoch - start + 1) / max(ramp, 1.0))
+
+
 def bf_local_weight(model, epoch):
     """Dynamic Local BF schedule (5+5 warmup by default)."""
     final = float(getattr(model, "bf_weight_final", 1.0))
@@ -132,6 +146,10 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
     style_ps = vgg_style_per_sample(model, pred, target)
     skel_w = float(getattr(model, "skeleton_weight", 0.0))
     content_w = float(getattr(model, "content_weight", 0.0))
+    tol_w = float(getattr(model, "tolerance_weight", 0.0))
+    disc = get_discriminator(model)
+    adv_on = disc is not None and float(getattr(model, "adv_weight", 0.0)) > 0
+    image = batch.get("_image")
     tube_radius = int(getattr(model, "skeleton_tube_radius", SKELETON_TUBE_RADIUS))
     content_layers = int(getattr(model, "content_layers", CONTENT_LAYERS))
 
@@ -140,6 +158,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
     bf_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     skel_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     content_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    tol_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    adv_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     bf_eligible = [False] * n
     domains = [None] * n
 
@@ -198,6 +218,13 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
             content_list[i] = vgg_content_per_sample(
                 model, pg, gt_l, aux_sup, layers=content_layers
             )[0]
+        if tol_w > 0:
+            tol_list[i] = blur_pyramid_loss(pg, gt_l, aux_sup)[0]
+        if adv_on:
+            if image is None:
+                raise ValueError("adversarial term needs batch['_image']")
+            glyph = torch.where(aux_sup.expand_as(pg), pg, gt_l.detach())
+            adv_list[i] = generator_adv_per_sample(disc, image[sl, :, lower:], glyph)[0]
 
         has_bf = batch["has_bf"][sl].to(p_raw.device).bool()
         if has_bf.item():
@@ -232,6 +259,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
         domains,
         torch.stack(skel_list),
         torch.stack(content_list),
+        torch.stack(tol_list),
+        torch.stack(adv_list),
     )
 
 
@@ -244,11 +273,12 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
     an accumulation window and DDP all-reduce(AVG) reproduces the exact 64-sample window
     objective independent of batch size, world size or accumulation steps.
     """
-    rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains, skel_ps, content_ps = (
-        per_sample_losses(model, pred, target, mask, valid, batch)
-    )
+    (rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains, skel_ps, content_ps, tol_ps,
+     adv_ps) = per_sample_losses(model, pred, target, mask, valid, batch)
     skel_weight = float(getattr(model, "skeleton_weight", 0.0))
     content_weight = float(getattr(model, "content_weight", 0.0))
+    tol_weight = float(getattr(model, "tolerance_weight", 0.0))
+    adv_weight = adv_schedule(model, epoch)
     modes = batch["mode"]
     n = len(pred)
     _, edge_weight = model.get_dynamic_loss_weights(epoch)
@@ -296,6 +326,8 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         (bf_w * bf_ps).sum(),
         (base_w * (skel_weight * skel_ps)).sum(),
         (base_w * (content_weight * content_ps)).sum(),
+        (base_w * (tol_weight * tol_ps)).sum(),
+        (base_w * (adv_weight * adv_ps)).sum(),
     )
     loss = sum(parts)
     if part_sums is not None:
@@ -310,6 +342,7 @@ def single_forward(model, image, target, mask, valid, epoch, batch):
     if mask.shape not in ((len(target), patch_slots), (len(target), pixel_slots)):
         raise ValueError("v7 expects either a pixel mask or a patch mask for every sample")
     pred = model.forward_decoder(model.forward_encoder(image, target, mask))
+    batch = {**batch, "_image": image}
     parts = [] if batch.get("report_loss_parts", False) else None
     loss, domains = mixed_objective(model, pred, target, mask, valid, epoch, batch, part_sums=parts)
     if parts is not None:
