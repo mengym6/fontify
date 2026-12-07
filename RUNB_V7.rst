@@ -24,6 +24,9 @@ v7.7 续训选项（协议 ``runb-v7.7-full-budget-9``）
 * ``--mode-cycle {bf70,full40}``：``full40`` 把 BF 已饱和的预算移给整字，配比 BF 40% / JT 20% / FULL 40%，模式权重随之调整。
 * ``--skeleton-weight W``：在 JT/FULL 下排加入 Skeleton Recall。GT 骨架由 GPU 形态学计算，膨胀 1px 成管状区域，在其上求预测灰度均值；每段笔画按长度等权，不受笔画宽度影响。
 * ``--content-weight W``：在 JT/FULL 下排做原分辨率 VGG19 conv1_2–conv4_2 特征 L1。输入为遮盖内取预测、遮盖外取 GT 的拼接图。
+* ``--tolerance-weight W``：在 JT/FULL 下排做多尺度重叠均值模糊金字塔（7/15/31）灰度 Smooth L1，容忍数像素级小位移。
+* ``--adv-weight W``（配套 ``--adv-start-epoch / --adv-ramp-epochs / --disc-lr / --disc-accum``）：单进程条件下排纯 SN-PatchGAN（无 GroupNorm）hinge 对抗项。
+* ``--decoder {linear,progressive}``：默认 ``linear`` 保持原结构；``progressive`` 改用 4 级 2× PixelShuffle + ResidualBlock 逐级上采样解码器（约 9.5M 参数，末端保留 FP32 头），热启动线性检查点时自动迁移全部编码器权重。
 * ``--lr / --warmup-epochs / --min-lr``：续训学习率。
 
 当前 checkpoint 协议为 ``runb-v7.6-clean-recall-8``。离线评测同时兼容历史 ``runb-v7.5-sharp-balanced-7``、``runb-v7.4-patch-balanced-6``、``runb-v7.3-pixel-balanced-5``、``runb-v7.2-anti-smudge-4``、``runb-v7-rgb-symmetric-3`` 与 ``runb-v7-rgb-local-batch-2``。

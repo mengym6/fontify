@@ -1,4 +1,5 @@
 from functools import partial
+import math
 
 import torch
 import torch.nn as nn
@@ -64,6 +65,52 @@ class ResidualBlock(nn.Module):
         x = self.act2(x)
         x = x + residual
         return x
+
+
+class ProgressiveDecoder(nn.Module):
+    """Progressive 2x PixelShuffle upsampling decoder with cross-patch Conv3x3 + ResidualBlock."""
+
+    def __init__(self, in_dim, patch_size=16, start_dim=512, min_dim=32):
+        super().__init__()
+        if patch_size < 2 or (patch_size & (patch_size - 1)) != 0:
+            raise ValueError(f"ProgressiveDecoder requires power-of-two patch_size, got {patch_size}")
+        stages = int(round(math.log2(patch_size)))
+        c = min(start_dim, max(min_dim, in_dim // 4))
+        self.proj = nn.Sequential(
+            nn.Conv2d(in_dim, c, kernel_size=1),
+            LayerNorm2D(c),
+            nn.GELU(),
+        )
+        blocks = []
+        for _ in range(stages):
+            c_next = max(min_dim, c // 2)
+            blocks.append(
+                nn.Sequential(
+                    nn.Conv2d(c, c_next * 4, kernel_size=3, padding=1),
+                    nn.PixelShuffle(2),
+                    LayerNorm2D(c_next),
+                    nn.GELU(),
+                    ResidualBlock(c_next, c_next),
+                )
+            )
+            c = c_next
+        self.up = nn.ModuleList(blocks)
+        self.head = nn.Sequential(
+            nn.Conv2d(c, c, kernel_size=3, padding=1),
+            LayerNorm2D(c),
+            nn.GELU(),
+            nn.Conv2d(c, 3, kernel_size=1, bias=True),
+        )
+
+    def forward(self, x, fp32_head=False):
+        x = x.permute(0, 3, 1, 2).contiguous()
+        x = self.proj(x)
+        for stage in self.up:
+            x = stage(x)
+        if fp32_head:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return self.head(x.float())
+        return self.head(x)
 
 
 class PerceptualLoss(nn.Module):
@@ -257,6 +304,7 @@ class Fontify(nn.Module):
              decoder_embed_dim=128,
              loss_func="smoothl1",
              dual_view=False,
+             decoder_type="linear",
              ):
         super().__init__()
 
@@ -342,6 +390,13 @@ class Fontify(nn.Module):
 
         # Build the new modules only after the legacy initialization. Off mode
         # consumes no additional RNG values and preserves the old key set.
+        if decoder_type not in ("linear", "progressive"):
+            raise ValueError(f"unknown decoder_type: {decoder_type}")
+        self.decoder_type = decoder_type
+        if decoder_type == "progressive":
+            self.decoder_embed = None
+            self.decoder_pred = None
+            self.progressive_decoder = ProgressiveDecoder(embed_dim * 4, patch_size=patch_size)
         self.dual_view = bool(dual_view)
         if self.dual_view:
             if depth != 12:
@@ -566,6 +621,10 @@ class Fontify(nn.Module):
             if lower_residual.shape != x[:, half:].shape:
                 raise ValueError("Dual fusion residual must match lower taps")
             x = torch.cat((x[:, :half], x[:, half:] + lower_residual), 1)
+        if getattr(self, "progressive_decoder", None) is not None:
+            return self.progressive_decoder(
+                x, fp32_head=getattr(self, "fp32_decoder_pred", False)
+            )
         x = self.decoder_embed(x)  # (B*2,Hp,Wp,E*4)——>(B*2,Hp,Wp,P^2*64)
         p = self.patch_size
         h, w = x.shape[1], x.shape[2]

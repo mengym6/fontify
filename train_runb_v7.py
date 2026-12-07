@@ -151,10 +151,23 @@ def datasets(args, train_file, val_files, fixed):
 def generator(args, state=None):
     import models_train
 
-    model = getattr(models_train, ARCH)(dual_view=False)
+    decoder_type = getattr(args, "decoder", "linear")
+    model = getattr(models_train, ARCH)(dual_view=False, decoder_type=decoder_type)
     if state is None:
         state = read_rgb_checkpoint(args.parent)["model"]
-    model.load_state_dict(state, strict=True)
+    if decoder_type == "progressive" and not any(
+        k.startswith("progressive_decoder.") for k in state
+    ):
+        filtered = {
+            k: v for k, v in state.items() if not k.startswith(("decoder_embed.", "decoder_pred."))
+        }
+        missing, unexpected = model.load_state_dict(filtered, strict=False)
+        if unexpected or not all(k.startswith("progressive_decoder.") for k in missing):
+            raise ValueError(
+                f"encoder warm-start mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}"
+            )
+    else:
+        model.load_state_dict(state, strict=True)
     teacher = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True, bf_only=True)
     model = configure_v7(model, teacher)
     model.mode_weights = mode_ratios(mode_cycle(args))
@@ -198,7 +211,11 @@ def checkpoint(output, raw, opt, scaler, sampler, signature, progress, local, de
                 version=VERSION,
                 model=raw.state_dict(),
                 optimizer=opt.state_dict(),
-                args={"model": ARCH, "dual_view": False},
+                args={
+                    "model": ARCH,
+                    "dual_view": False,
+                    "decoder_type": getattr(raw, "decoder_type", "linear"),
+                },
                 signature=signature,
                 epoch=sampler.epoch,
                 sampler=sampler.state_dict(),
@@ -477,7 +494,9 @@ def fit(args, rank, world, device):
         adv_weight=float(args.adv_weight),
         adv_start_epoch=int(args.adv_start_epoch),
         adv_ramp_epochs=int(args.adv_ramp_epochs),
-        adv_discriminator="cond_patchgan_sn_hinge_gray" if args.adv_weight > 0 else None,
+        adv_discriminator="cond_snpatchgan_hinge_gray" if args.adv_weight > 0 else None,
+        disc_accum=int(args.disc_accum) if args.adv_weight > 0 else 0,
+        decoder_type=args.decoder,
         content_layers=4,
         init_from_sha256=sha256_file(args.init_from) if args.init_from else None,
         loss_warmups_disabled=args.init_from is not None,
@@ -660,6 +679,13 @@ def fit(args, rank, world, device):
                         gan_stats[1] += float(d_real)
                         gan_stats[2] += float(d_fake)
                         gan_stats[3] += 1
+                        if args.disc_accum > 0 and d_mb_count >= args.disc_accum:
+                            for p in disc.parameters():
+                                if p.grad is not None:
+                                    p.grad.div_(d_mb_count)
+                            opt_d.step()
+                            opt_d.zero_grad(set_to_none=True)
+                            d_mb_count = 0
                 start = sampler.cursor + (step % accum) * args.batch_size * world
                 for i in range(len(im)) if rank == 0 else ():
                     slot = slots.get(start + i)
@@ -779,7 +805,11 @@ def fit(args, rank, world, device):
                 snapshot = dict(
                     version=VERSION,
                     epoch=epoch,
-                    args={"model": ARCH, "dual_view": False},
+                    args={
+                        "model": ARCH,
+                        "dual_view": False,
+                        "decoder_type": getattr(raw, "decoder_type", "linear"),
+                    },
                     model=raw.state_dict(),
                     signature=signature,
                 )
@@ -819,6 +849,8 @@ def parser():
     p.add_argument("--adv-start-epoch", type=int, default=1)
     p.add_argument("--adv-ramp-epochs", type=int, default=2)
     p.add_argument("--disc-lr", type=float, default=2e-4)
+    p.add_argument("--disc-accum", type=int, default=0)
+    p.add_argument("--decoder", choices=("linear", "progressive"), default="linear")
     p.add_argument("--lr", type=float, default=0.00195699)
     p.add_argument("--warmup-epochs", type=float, default=10)
     p.add_argument("--min-lr", type=float, default=0.0)

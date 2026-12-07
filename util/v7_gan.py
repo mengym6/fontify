@@ -13,20 +13,23 @@ from util.pen_loss import linear_gray01
 
 
 class PatchDiscriminator(nn.Module):
-    """70x70-style PatchGAN on [printed glyph gray, calligraphy glyph gray] (2 x 448 x 448)."""
+    """70x70-style pure SN-PatchGAN on [printed gray, calligraphy gray] (2 x 448 x 448).
+
+    Omits GroupNorm/InstanceNorm after spectral_norm so the 1-Lipschitz bound holds and
+    sample-level normalization cannot make hinge logits oscillate around zero.
+    """
 
     def __init__(self, in_channels=2, width=64):
         super().__init__()
 
-        def block(cin, cout, stride, norm=True):
-            layers = [spectral_norm(nn.Conv2d(cin, cout, 4, stride, 1))]
-            if norm:
-                layers.append(nn.GroupNorm(8, cout))
-            layers.append(nn.LeakyReLU(0.2, inplace=True))
-            return layers
+        def block(cin, cout, stride):
+            return [
+                spectral_norm(nn.Conv2d(cin, cout, 4, stride, 1)),
+                nn.LeakyReLU(0.2, inplace=True),
+            ]
 
         self.net = nn.Sequential(
-            *block(in_channels, width, 2, norm=False),
+            *block(in_channels, width, 2),
             *block(width, width * 2, 2),
             *block(width * 2, width * 4, 2),
             *block(width * 4, width * 8, 1),

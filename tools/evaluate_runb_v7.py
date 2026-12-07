@@ -50,6 +50,7 @@ def evaluate(args):
     if protocol not in (VERSION, *archived_protocols):
         raise ValueError("expected a v7 checkpoint")
     epoch = int(saved["epoch"])
+    args.decoder = (saved.get("args") or {}).get("decoder_type", "linear")
     model = generator(args, saved["model"]).to(args.device).eval()
     if protocol == "runb-v7.5-sharp-balanced-7":
         model.style_weight = 14.73

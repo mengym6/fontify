@@ -568,3 +568,33 @@ def test_adversarial_part_and_schedule_with_attached_discriminator():
     assert torch.isfinite(d_loss)
     d_loss.backward()
     assert any(dp.grad is not None and dp.grad.abs().sum() > 0 for dp in disc.parameters())
+
+
+def test_progressive_decoder_shape_fp32_head_and_linear_encoder_transfer():
+    import models_train
+
+    lin = models_train.Fontify(
+        img_size=(32, 16), patch_size=4, embed_dim=16, depth=12,
+        num_heads=2, use_abs_pos=False, decoder_embed_dim=8, decoder_type="linear",
+    )
+    prog = models_train.Fontify(
+        img_size=(32, 16), patch_size=4, embed_dim=16, depth=12,
+        num_heads=2, use_abs_pos=False, decoder_embed_dim=8, decoder_type="progressive",
+    )
+    assert prog.decoder_embed is None and prog.decoder_pred is None
+    assert prog.progressive_decoder is not None
+    # Transfer encoder weights from linear checkpoint with zero unexpected keys.
+    filtered = {
+        k: v for k, v in lin.state_dict().items()
+        if not k.startswith(("decoder_embed.", "decoder_pred."))
+    }
+    missing, unexpected = prog.load_state_dict(filtered, strict=False)
+    assert not unexpected and missing and all(k.startswith("progressive_decoder.") for k in missing)
+    im = torch.randn(2, 3, 32, 16)
+    gt = torch.randn(2, 3, 32, 16)
+    mask = prog.full_target_mask(im)
+    prog.fp32_decoder_pred = True
+    out = prog.forward_decoder(prog.forward_encoder(im, gt, mask))
+    assert out.shape == (2, 3, 32, 16) and out.dtype == torch.float32 and torch.isfinite(out).all()
+    out.square().mean().backward()
+    assert prog.progressive_decoder.head[-1].weight.grad.abs().sum() > 0
