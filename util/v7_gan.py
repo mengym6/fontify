@@ -53,9 +53,20 @@ def glyph_pair(image_lower, glyph_lower):
 
 
 def generator_adv_per_sample(disc, image_lower, glyph_lower):
-    with torch.autocast(device_type=glyph_lower.device.type, enabled=False):
-        cond, g = glyph_pair(image_lower.float(), glyph_lower.float())
-        return -disc(cond, g).mean(dim=(1, 2, 3))
+    """Generator hinge score; keeps spectral-norm buffers fixed and leaves D grads untouched."""
+    was_training = disc.training
+    req = [p.requires_grad for p in disc.parameters()]
+    disc.eval()
+    for p in disc.parameters():
+        p.requires_grad_(False)
+    try:
+        with torch.autocast(device_type=glyph_lower.device.type, enabled=False):
+            cond, g = glyph_pair(image_lower.float(), glyph_lower.float())
+            return -disc(cond, g).mean(dim=(1, 2, 3))
+    finally:
+        for p, r in zip(disc.parameters(), req):
+            p.requires_grad_(r)
+        disc.train(was_training)
 
 
 def discriminator_hinge(disc, image_lower, real_lower, fake_lower):

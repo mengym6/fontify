@@ -549,11 +549,22 @@ def test_adversarial_part_and_schedule_with_attached_discriminator():
     from util.v7_loss import single_forward  # noqa: F401  (routing sanity)
     from util.v7_loss import mixed_objective as mo
 
+    parts0 = []
+    mo(m, p, gt, mask, torch.ones_like(gt), 0, {**meta(["FULL"], [False]), "_image": im},
+       part_sums=parts0)
+    assert parts0[0][7] == 0
+    u_before = [b.clone() for n, b in disc.named_buffers() if n.endswith("_u")]
     parts = []
     loss, _ = mo(m, p, gt, mask, torch.ones_like(gt), 2,
                  {**meta(["FULL"], [False]), "_image": im}, part_sums=parts)
     assert parts[0][7] != 0
     loss.backward()
     assert p.grad[:, :, 32:].abs().sum() > 0
+    assert all(dp.grad is None for dp in disc.parameters())
+    assert all(torch.equal(a, b) for a, b in zip(
+        u_before, [b for n, b in disc.named_buffers() if n.endswith("_u")]
+    ))
     d_loss, _, _ = discriminator_hinge(disc, im[:, :, 32:], gt[:, :, 32:], p[:, :, 32:])
     assert torch.isfinite(d_loss)
+    d_loss.backward()
+    assert any(dp.grad is not None and dp.grad.abs().sum() > 0 for dp in disc.parameters())

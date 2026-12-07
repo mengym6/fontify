@@ -112,7 +112,7 @@ def detached_parts(parts):
     return torch.stack([v.detach() for v in parts]).double()
 
 
-def per_sample_losses(model, pred, target, mask, valid, batch):
+def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=None):
     """Compute unweighted per-sample (rgb, style, edge, bf_local) and teacher domains.
 
     - RGB: per-sample uniform Smooth L1 (beta=0.01, symmetric 1:1 FG/BG) — preserves exact
@@ -148,7 +148,9 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
     content_w = float(getattr(model, "content_weight", 0.0))
     tol_w = float(getattr(model, "tolerance_weight", 0.0))
     disc = get_discriminator(model)
-    adv_on = disc is not None and float(getattr(model, "adv_weight", 0.0)) > 0
+    adv_on = disc is not None and (
+        bool(adv_active) if adv_active is not None else float(getattr(model, "adv_weight", 0.0)) > 0
+    )
     image = batch.get("_image")
     tube_radius = int(getattr(model, "skeleton_tube_radius", SKELETON_TUBE_RADIUS))
     content_layers = int(getattr(model, "content_layers", CONTENT_LAYERS))
@@ -273,12 +275,12 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
     an accumulation window and DDP all-reduce(AVG) reproduces the exact 64-sample window
     objective independent of batch size, world size or accumulation steps.
     """
+    adv_weight = adv_schedule(model, epoch)
     (rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains, skel_ps, content_ps, tol_ps,
-     adv_ps) = per_sample_losses(model, pred, target, mask, valid, batch)
+     adv_ps) = per_sample_losses(model, pred, target, mask, valid, batch, adv_active=adv_weight > 0)
     skel_weight = float(getattr(model, "skeleton_weight", 0.0))
     content_weight = float(getattr(model, "content_weight", 0.0))
     tol_weight = float(getattr(model, "tolerance_weight", 0.0))
-    adv_weight = adv_schedule(model, epoch)
     modes = batch["mode"]
     n = len(pred)
     _, edge_weight = model.get_dynamic_loss_weights(epoch)

@@ -613,6 +613,9 @@ def fit(args, rank, world, device):
             )
             loader = make_loader(train, sampler.shard(rank, world), args, device, args.seed + epoch)
             opt.zero_grad(set_to_none=True)
+            if opt_d is not None:
+                opt_d.zero_grad(set_to_none=True)
+            d_mb_count = 0
             for step, batch in enumerate(loader):
                 if step % accum == 0:
                     adjust_learning_rate(opt, epoch + (sampler.cursor + 32) / size, args)
@@ -647,12 +650,12 @@ def fit(args, rank, world, device):
                         sup = pixel_domain(mask, gt, raw.patch_size)[rows, :, lower:]
                         real = gt[rows, :, lower:]
                         fake = torch.where(sup.expand_as(real), pred[rows, :, lower:], real)
-                        opt_d.zero_grad(set_to_none=True)
+                        disc.train()
                         d_loss, d_real, d_fake = discriminator_hinge(
                             disc, im[rows, :, lower:], real, fake
                         )
                         d_loss.backward()
-                        opt_d.step()
+                        d_mb_count += 1
                         gan_stats[0] += float(d_loss)
                         gan_stats[1] += float(d_real)
                         gan_stats[2] += float(d_fake)
@@ -679,6 +682,13 @@ def fit(args, rank, world, device):
                 local["generator_calls"] += 1
                 if update:
                     opt.zero_grad(set_to_none=True)
+                    if opt_d is not None and d_mb_count > 0:
+                        for p in disc.parameters():
+                            if p.grad is not None:
+                                p.grad.div_(d_mb_count)
+                        opt_d.step()
+                        opt_d.zero_grad(set_to_none=True)
+                        d_mb_count = 0
                     sampler.advance(64)
                     local["updates"] += optimizer_calls[0] - previous_calls
                     if (
