@@ -68,6 +68,63 @@ def uniform_rgb_loss(pred, target, support, *, beta=0.01):
         return torch.where(all_n > 0, (err * sup).sum(dim=(1, 2, 3)) / (all_n + EPS), pred_f.new_zeros(()))
 
 
+def smooth_multiscale_edge_loss(
+    pred,
+    target,
+    support,
+    *,
+    beta=0.02,
+    scales=(1, 3, 5),
+    scale_weights=(0.35, 0.35, 0.30),
+):
+    """Translation-invariant (stride=1) multi-scale adjacent-difference edge loss.
+
+    Uses adjacent finite differences (I[..., 1:] - I[..., :-1]) at stride=1 smoothed scales
+    (1x1, 3x3, 5x5) with NO global mean/RMS conservation term:
+    - Eliminates the 1-3px edge sawtooth caused by mean/RMS sharpness conservation.
+    - Eliminates the 2px checkerboard nullspace of Sobel [-1, 0, 1] and 2px/4px stride grids.
+    - Tolerates subtle calligraphic stroke shifts via 3x3 and 5x5 overlapping smoothing.
+    support: bool [B, 1, H, W]. Returns per-sample edge loss [B].
+    """
+    if len(scales) != len(scale_weights) or not scales:
+        raise ValueError("scales and scale_weights must be non-empty and match in length")
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred_gray = linear_gray01(pred, clamp=False)
+        gt_gray = linear_gray01(target.detach(), clamp=True)
+        sup = support.bool()
+        comp_gray = torch.where(sup, pred_gray, gt_gray)
+
+        all_n = sup.sum(dim=(1, 2, 3))
+        sup_x = (sup[:, :, :, 1:] | sup[:, :, :, :-1]).float()
+        sup_y = (sup[:, :, 1:, :] | sup[:, :, :-1, :]).float()
+        nx = sup_x.sum(dim=(1, 2, 3)) + EPS
+        ny = sup_y.sum(dim=(1, 2, 3)) + EPS
+
+        w_norm = float(sum(scale_weights))
+        total = pred_gray.new_zeros((pred_gray.shape[0],), dtype=torch.float32)
+        h, w = pred_gray.shape[-2], pred_gray.shape[-1]
+        for k, sw in zip(scales, scale_weights):
+            k_int = int(k)
+            if k_int > 1 and h >= k_int and w >= k_int:
+                pad = k_int // 2
+                p_s = F.avg_pool2d(comp_gray, k_int, stride=1, padding=pad)
+                g_s = F.avg_pool2d(gt_gray, k_int, stride=1, padding=pad)
+            else:
+                p_s, g_s = comp_gray, gt_gray
+            dx_p = p_s[:, :, :, 1:] - p_s[:, :, :, :-1]
+            dx_g = g_s[:, :, :, 1:] - g_s[:, :, :, :-1]
+            dy_p = p_s[:, :, 1:, :] - p_s[:, :, :-1, :]
+            dy_g = g_s[:, :, 1:, :] - g_s[:, :, :-1, :]
+            lx = (F.smooth_l1_loss(dx_p, dx_g, reduction="none", beta=beta) * sup_x).sum(
+                dim=(1, 2, 3)
+            ) / nx
+            ly = (F.smooth_l1_loss(dy_p, dy_g, reduction="none", beta=beta) * sup_y).sum(
+                dim=(1, 2, 3)
+            ) / ny
+            total = total + (float(sw) / w_norm) * 0.5 * (lx + ly)
+        return torch.where(all_n > 0, total, pred_gray.new_zeros(()))
+
+
 def sharp_edge_loss(
     pred,
     target,
@@ -244,6 +301,8 @@ def local_bf_loss(
     bf_extra_domain=None,
     bf_missing_domain=None,
     defect_k=1.5,
+    extra_defect_k=None,
+    missing_defect_k=None,
     overlap_policy="independent",
     beta=0.01,
     min_support_pixels=64,
@@ -251,10 +310,10 @@ def local_bf_loss(
 ):
     """Per-sample pure Local BF loss with bounded full-area (default) or union denominator.
 
-    Using norm_mode='full' normalizes by total valid lower-glyph channels (same scale as
-    uniform RGB), bounding per-pixel emphasis smoothly (~1.8x-2.2x) and eliminating the
-    teacher gray=0.50 threshold cliff that caused 16x16 gray blocks under union norm.
-    Returns (per_sample_loss [B], active_mask [B]).
+    Supports asymmetric defect weighting (extra_defect_k vs missing_defect_k): keeping
+    extra_defect_k gentle (~1.0) avoids the teacher gray=0.50 gray-block cliff, while
+    boosting missing_defect_k (~4.0) recovers thin/missing GT strokes without bloating
+    white background. Returns (per_sample_loss [B], active_mask [B]).
     """
     with torch.autocast(device_type=pred_lower.device.type, enabled=False):
         pg, gt = pred_lower.float(), target_lower.float()
@@ -269,7 +328,9 @@ def local_bf_loss(
         rgb_error = F.smooth_l1_loss(pg, gt, reduction="none", beta=beta)
         base_mask = valid_rgb & union
         weight = base_mask.to(pg.dtype)
-        if defect_k != 1.0:
+        ek = float(defect_k if extra_defect_k is None else extra_defect_k)
+        mk = float(defect_k if missing_defect_k is None else missing_defect_k)
+        if ek != 1.0 or mk != 1.0:
             if (
                 bf_extra_domain is None
                 or bf_missing_domain is None
@@ -286,8 +347,10 @@ def local_bf_loss(
             elif overlap_policy != "independent":
                 raise ValueError(f"Unknown BF overlap policy: {overlap_policy}")
             extra_ink = pg < gt
-            boost = (extra_ink & extra_domain) | (~extra_ink & missing_domain)
-            weight = torch.where(boost & base_mask, weight.new_tensor(float(defect_k)), weight)
+            if ek != 1.0:
+                weight = torch.where(extra_ink & extra_domain & base_mask, weight.new_tensor(ek), weight)
+            if mk != 1.0:
+                weight = torch.where((~extra_ink) & missing_domain & base_mask, weight.new_tensor(mk), weight)
 
         w_sum = weight.sum(dim=(1, 2, 3))
         if norm_mode == "full":

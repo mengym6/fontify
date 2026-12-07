@@ -1,11 +1,11 @@
-"""v7.5 loss routing: uniform per-sample RGB, YingXu124 style, full-area Local BF & sharp Edge."""
+"""v7.6 loss routing: uniform RGB, YingXu124 style, asymmetric full-area Local BF & smooth MS Edge."""
 
 import torch
 
 from util.pen_loss import (
     local_bf_loss,
     pixel_domain,
-    sharp_edge_loss,
+    smooth_multiscale_edge_loss,
     uniform_rgb_loss,
     vgg_style_per_sample,
 )
@@ -14,14 +14,17 @@ from util.pen_loss import (
 GLOBAL_RGB_EXTRA_WEIGHT = 1.0
 SMOOTH_L1_BETA = 0.01
 EDGE_BETA = 0.02
-EDGE_POOL_SIZE = 4
+EDGE_SCALES = (1, 3, 5)
+EDGE_SCALE_WEIGHTS = (0.35, 0.35, 0.30)
 EDGE_WARMUP_EPOCHS = 5
 EDGE_WARMUP_DURATION = 5
-EDGE_WEIGHT_FINAL = 1.0
+EDGE_WEIGHT_FINAL = 0.50
 STYLE_WEIGHT_FINAL = 14.73
 BF_WARMUP_EPOCHS = 5
 BF_WARMUP_DURATION = 5
-BF_WEIGHT_FINAL = 0.20
+BF_WEIGHT_FINAL = 0.32
+BF_EXTRA_DEFECT_WEIGHT = 1.0
+BF_MISSING_DEFECT_WEIGHT = 4.0
 BF_MIN_SUPPORT_PIXELS = 64
 BF_NORM_MODE = "full"
 DEFAULT_MODE_WEIGHTS = {"BF": 0.7, "JT": 0.2, "FULL": 0.1}
@@ -38,10 +41,13 @@ def configure_v7(model, teacher):
     model.loss_warmup_duration = EDGE_WARMUP_DURATION
     model.edge_weight_final = EDGE_WEIGHT_FINAL
     model.edge_beta = EDGE_BETA
-    model.edge_pool_size = EDGE_POOL_SIZE
+    model.edge_scales = EDGE_SCALES
+    model.edge_scale_weights = EDGE_SCALE_WEIGHTS
     model.bf_warmup_epochs = BF_WARMUP_EPOCHS
     model.bf_warmup_duration = BF_WARMUP_DURATION
     model.bf_weight_final = BF_WEIGHT_FINAL
+    model.bf_extra_defect_weight = BF_EXTRA_DEFECT_WEIGHT
+    model.bf_missing_defect_weight = BF_MISSING_DEFECT_WEIGHT
     model.bf_min_support_pixels = BF_MIN_SUPPORT_PIXELS
     model.bf_norm_mode = BF_NORM_MODE
     model.mode_weights = dict(DEFAULT_MODE_WEIGHTS)
@@ -87,10 +93,11 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
       0.5 Bayes ink threshold so larger masks (JT/FULL) never bloat stroke thickness.
     - Style: original Fontify (YingXu124) raw full-canvas 896x448 -> 224x224 5-layer Gram L1
       uniformly across BF, JT and FULL (weight 14.73).
-    - Edge: shift-tolerant 4x4 pooled Sobel alignment + mean/RMS edge-sharpness conservation
-      (penalizes gray blur rather than double-penalizing crisp shifted strokes).
-    - Local BF: pure frozen-teacher stroke domain normalized by full valid area (bounded
-      1.8x-2.2x pixel emphasis, eliminating the gray=0.50 threshold cliff).
+    - Edge: translation-invariant (stride=1) multi-scale (1x1, 3x3, 5x5) adjacent-difference
+      alignment with NO mean/RMS conservation term (eliminates 1-3px sawtooth and 2px/4px grids).
+    - Local BF: pure frozen-teacher stroke domain normalized by full valid area with asymmetric
+      defect weights (gentle extra_k=1.0 avoids gray=0.50 cliff; strong missing_k=4.0 recovers
+      thin/missing strokes without inflating background ink).
     """
     area = pixel_domain(mask, target, model.patch_size)
     modes = batch["mode"]
@@ -100,8 +107,11 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
 
     beta = float(getattr(model, "smooth_l1_beta", SMOOTH_L1_BETA))
     edge_beta = float(getattr(model, "edge_beta", EDGE_BETA))
-    edge_pool_size = int(getattr(model, "edge_pool_size", EDGE_POOL_SIZE))
+    edge_scales = tuple(getattr(model, "edge_scales", EDGE_SCALES))
+    edge_scale_weights = tuple(getattr(model, "edge_scale_weights", EDGE_SCALE_WEIGHTS))
     defect_k = float(getattr(model, "bf_defect_ink_weight", 1.5))
+    extra_k = getattr(model, "bf_extra_defect_weight", BF_EXTRA_DEFECT_WEIGHT)
+    missing_k = getattr(model, "bf_missing_defect_weight", BF_MISSING_DEFECT_WEIGHT)
     overlap_policy = getattr(model, "bf_overlap_policy", "independent")
     min_support = int(getattr(model, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
     bf_norm_mode = getattr(model, "bf_norm_mode", BF_NORM_MODE)
@@ -122,12 +132,13 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
         rgb_valid = area[bf_rows] & valid[bf_rows].bool()
         rgb_bf = uniform_rgb_loss(pred[bf_rows], target[bf_rows], rgb_valid, beta=beta)
         edge_sup = area[bf_rows] & valid[bf_rows].bool().all(dim=1, keepdim=True)
-        edge_bf = sharp_edge_loss(
+        edge_bf = smooth_multiscale_edge_loss(
             pred[bf_rows],
             target[bf_rows],
             edge_sup,
             beta=edge_beta,
-            pool_size=edge_pool_size,
+            scales=edge_scales,
+            scale_weights=edge_scale_weights,
         )
         for pos, i in enumerate(bf_rows):
             rgb_list[i] = rgb_bf[pos]
@@ -149,12 +160,13 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
             p_teacher = p_raw
         pg, gt_l, v_l = p_raw[:, :, lower:], gt[:, :, lower:], v_eff[:, :, lower:]
         rgb_i = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
-        edge_i = sharp_edge_loss(
+        edge_i = smooth_multiscale_edge_loss(
             pg,
             gt_l,
             v_l.all(dim=1, keepdim=True),
             beta=edge_beta,
-            pool_size=edge_pool_size,
+            scales=edge_scales,
+            scale_weights=edge_scale_weights,
         )
         rgb_list[i] = rgb_i[0]
         edge_list[i] = edge_i[0]
@@ -174,6 +186,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch):
                 bf_extra_domain=d.bf_extra,
                 bf_missing_domain=d.bf_missing,
                 defect_k=defect_k,
+                extra_defect_k=extra_k,
+                missing_defect_k=missing_k,
                 overlap_policy=overlap_policy,
                 beta=beta,
                 min_support_pixels=min_support,

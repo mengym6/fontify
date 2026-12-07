@@ -1,4 +1,4 @@
-"""Unit tests for v7.5 patch/pixel routing, YingXu124 style, uniform RGB, full-area Local BF & sharp Edge."""
+"""Unit tests for v7.6 patch/pixel routing, YingXu124 style, uniform RGB, asym Local BF & smooth MS Edge."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,7 +12,7 @@ from util.lr_decay import get_layer_id_for_vit, param_groups_lrd
 from util.pen_loss import (
     local_bf_loss,
     pixel_domain,
-    sharp_edge_loss,
+    smooth_multiscale_edge_loss,
     uniform_rgb_loss,
     vgg_style_per_sample,
 )
@@ -213,6 +213,43 @@ def test_local_bf_uses_full_area_denominator_min_support_guard_and_5_plus_5_warm
     torch.testing.assert_close(g[0, 0, 0, 0] / g[0, 0, 3, 0], g.new_tensor(1.5), rtol=1e-5, atol=1e-6)
     assert not g[:, :, 4:, :].any()
 
+    # Asymmetric full-area Local BF verification: extra_defect_k=1.0 keeps extra-ink gentle
+    # while missing_defect_k=4.0 boosts missing-stroke recall 4.0x over matched pixels.
+    gt_asym = torch.zeros((1, 3, 8, 8))
+    p_asym = torch.zeros((1, 3, 8, 8))
+    p_asym[:, :, :2, :4] = -0.3  # extra ink (p < gt) in extra_domain
+    p_asym[:, :, 2:4, :4] = 0.3  # missing ink (p > gt) in missing_domain
+    p_asym.requires_grad_()
+    miss_dom = torch.zeros_like(bf)
+    miss_dom[:, :, 2:4, :2] = True  # 4 missing pixels (4.0x) vs 4 normal pixels (1.0x)
+    loss_asym, active_asym = local_bf_loss(
+        p_asym,
+        gt_asym,
+        valid,
+        bf,
+        torch.tensor([True]),
+        bf_extra_domain=extra,
+        bf_missing_domain=miss_dom,
+        extra_defect_k=1.0,
+        missing_defect_k=4.0,
+        beta=0.01,
+        min_support_pixels=10,
+        norm_mode="full",
+    )
+    assert active_asym.item() is True
+    (g_asym,) = torch.autograd.grad(loss_asym[0], p_asym)
+    # Extra-ink pixel (0,0) has 1.0x magnitude equal to normal matched pixel (2,3).
+    torch.testing.assert_close(
+        g_asym[0, 0, 0, 0].abs(), g_asym[0, 0, 2, 3].abs(), rtol=1e-5, atol=1e-6
+    )
+    # Missing-stroke pixel (2,0) has exact 4.0x magnitude of normal matched pixel (2,3).
+    torch.testing.assert_close(
+        g_asym[0, 0, 2, 0].abs() / g_asym[0, 0, 2, 3].abs(),
+        g_asym.new_tensor(4.0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
     # Legacy union denominator option still returns exact const_err when requested explicitly.
     loss_union, active_union = local_bf_loss(
         p,
@@ -247,7 +284,7 @@ def test_local_bf_uses_full_area_denominator_min_support_guard_and_5_plus_5_warm
     assert active_small.item() is False and loss_small[0].item() == 0.0
 
 
-def test_sharp_edge_loss_penalizes_blur_tolerates_shift_and_respects_support():
+def test_smooth_multiscale_edge_loss_penalizes_sawtooth_and_checkerboard_and_respects_support():
     # Sharp black vertical stroke on white background (32x32).
     gt_gray = torch.ones((1, 1, 32, 32))
     gt_gray[:, :, 8:24, 12:18] = 0.0
@@ -255,29 +292,30 @@ def test_sharp_edge_loss_penalizes_blur_tolerates_shift_and_respects_support():
 
     # Exact match gives strictly zero loss.
     sup = torch.ones((1, 1, 32, 32), dtype=torch.bool)
-    assert sharp_edge_loss(gt, gt, sup).item() == pytest.approx(0.0, abs=1e-7)
+    assert smooth_multiscale_edge_loss(gt, gt, sup).item() == pytest.approx(0.0, abs=1e-7)
 
-    # Blurred stroke produces strong positive loss and non-trivial gradients.
-    pred_gray = F.avg_pool2d(gt_gray, kernel_size=5, stride=1, padding=2)
-    p = _norm_rgb(pred_gray).requires_grad_()
-    loss_blur = sharp_edge_loss(p, gt, sup)
-    assert loss_blur.item() > 0.02
-    (g,) = torch.autograd.grad(loss_blur[0], p)
-    assert g.norm().item() > 1e-3
+    # 1px sawtooth serration along stroke boundary MUST incur strictly positive loss & gradient.
+    saw_gray = gt_gray.clone()
+    saw_gray[:, :, 8:24:2, 11] = 0.0  # alternating 1px teeth sticking out along left edge
+    p_saw = _norm_rgb(saw_gray).requires_grad_()
+    loss_saw = smooth_multiscale_edge_loss(p_saw, gt, sup)
+    assert loss_saw.item() > 1e-3
+    (g_saw,) = torch.autograd.grad(loss_saw[0], p_saw)
+    # Gradient on protruding black teeth (0.0 vs white 1.0) is strictly negative (pushes teeth back to white).
+    assert g_saw[:, :, 8:24:2, 11].mean().item() < -5e-5
 
-    # Crisp 2px-shifted stroke MUST incur lower loss than fading the stroke into medium gray!
-    shifted_gray = torch.ones((1, 1, 32, 32))
-    shifted_gray[:, :, 8:24, 14:20] = 0.0
-    gray_wash = 0.65 + 0.35 * gt_gray  # grayed-out ink (0.65) on white
-    loss_shifted = sharp_edge_loss(_norm_rgb(shifted_gray), gt, sup)
-    loss_gray = sharp_edge_loss(_norm_rgb(gray_wash), gt, sup)
-    assert loss_shifted.item() < loss_gray.item()
+    # 2px alternating checkerboard (Sobel [-1,0,1] nullspace) MUST incur strong positive loss!
+    y, x = torch.meshgrid(torch.arange(32), torch.arange(32), indexing="ij")
+    checker = ((x + y) % 2).float().view(1, 1, 32, 32)
+    flat_white = torch.ones((1, 1, 32, 32))
+    loss_chk = smooth_multiscale_edge_loss(_norm_rgb(checker), _norm_rgb(flat_white), sup)
+    assert loss_chk.item() > 0.15
 
     # Masked support: zero gradient strictly outside support.
     partial_sup = torch.zeros_like(sup)
     partial_sup[:, :, 8:24, 10:20] = True
-    p2 = _norm_rgb(pred_gray).requires_grad_()
-    loss2 = sharp_edge_loss(p2, gt, partial_sup)
+    p2 = _norm_rgb(saw_gray).requires_grad_()
+    loss2 = smooth_multiscale_edge_loss(p2, gt, partial_sup)
     (g2,) = torch.autograd.grad(loss2[0], p2)
     assert g2[partial_sup.expand_as(g2)].abs().sum() > 0
     assert not g2[~partial_sup.expand_as(g2)].any()

@@ -12,15 +12,15 @@ Run B v7 单前向混合遮盖训练
 * **JT，20%。** 从查询字有效构件中选一个，默认采用原始 patch 级遮盖（参考行全可见，下半目标行仅遮盖该构件覆盖率超过 0.1 的 16×16 patch，不做背景并集）。设 M 为该 patch 掩模在像素上的展开。冻结教师读取 M 内为 GEN、M 外为 GT 的完整混合画布以保证全字配准；RGB、Edge 与局部 BF 仅在 M 内回传梯度。VGG Style 沿用原 Fontify 作者（YingXu124）设置，直接比较原始 ``896×448`` GEN 与 GT 画布（三模式完全一致）。JT-only 保留 RGB、Style、Edge 三项，跳过提取器，局部 BF 项为零。
 * **FULL，10%。** 默认从有 BF 的记录抽取，参考行全可见，下半幅 28×28 patch 全遮。整字预测没有布局残差。
 
-多模式混合损失与归一化（v7.5，2026-12-07）
+多模式混合损失与归一化（v7.6，2026-12-07）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-当前 checkpoint 协议为 ``runb-v7.5-sharp-balanced-7``。离线评测同时兼容历史 ``runb-v7.4-patch-balanced-6``、``runb-v7.3-pixel-balanced-5``、``runb-v7.2-anti-smudge-4``、``runb-v7-rgb-symmetric-3`` 与 ``runb-v7-rgb-local-batch-2``。
+当前 checkpoint 协议为 ``runb-v7.6-clean-recall-8``。离线评测同时兼容历史 ``runb-v7.5-sharp-balanced-7``、``runb-v7.4-patch-balanced-6``、``runb-v7.3-pixel-balanced-5``、``runb-v7.2-anti-smudge-4``、``runb-v7-rgb-symmetric-3`` 与 ``runb-v7-rgb-local-batch-2``。
 
 * **全局 RGB（每样本均匀 Smooth L1）**：不再跨样本或跨模式共享通道分母，也不对前景/背景做不等权缩放（避免降低黑墨贝叶斯判决阈值造成 ``JT/FULL`` 笔画膨胀多墨）。每个样本在自身有效遮盖域内计算对称均匀 Smooth L1（``beta=0.01``，多墨与少墨等权 1:1）。
 * **VGG Style（原作者全画布口径）**：三种模式统一输入原始 ``896×448`` GEN 与 GT（双线性抗锯齿缩至 ``224×224``，五层 Gram 矩阵 L1，单次 ImageNet 归一化），权重保留 ``14.73``。
-* **抗微移保锐度 Edge（``sharp_edge_loss``）**：FP32 线性 ``[0, 1]`` 灰度，计算归一化 ``3×3`` Sobel/8 的方向分量 ``(gx, gy)`` 与 Charbonnier 幅值 ``m``，由两部分构成：（1）``4×4`` 池化方向与幅值对齐（``beta=0.02``），容忍书法微移、避免双倍惩罚清晰偏移笔画；（2）遮盖域内平均与均方根（RMS）边缘幅值守恒（``beta=0.01``），直接惩罚笔画变糊变灰。采用 ``5+5`` 线性 warmup（ep0–4 为 0，ep5–9 升至终值 ``1.0``）。
-* **纯局部 BF（整字面积分母，防灰块断崖）**：仅保留冻结 v3 教师在 ``JT/FULL``（``has_bf=True``）上的原生匹配/多笔/少笔并集；多笔域仅放大多墨方向、少笔域仅放大少墨方向（``1.5×``，独立重叠策略），加 ``min_support_pixels=64`` 保护。归一化分母采用与全局 RGB 同口径的整字有效通道数（``bf_norm_mode="full"``），配合 ``5+5`` 线性 warmup（ep0–4 为 0，ep5–9 升至 ``0.20``），将 ``FULL`` 上匹配/缺陷像素相对权重平滑限定在 ``1.8×/2.2×``，消除旧并集分母在小面积下产生的 ``8×–20×`` 梯度断崖与教师 ``0.5`` 阈值灰块漏洞。
+* **平移不变多尺度平滑 Edge（``smooth_multiscale_edge_loss``）**：FP32 线性 ``[0, 1]`` 灰度，在 ``1×1``、``3×3``、``5×5`` 三个 ``stride=1`` 重叠平滑尺度上计算相邻一阶差分 ``(dx, dy)`` 的 Smooth L1（``beta=0.02``，尺度权重 ``0.35/0.35/0.30``），**彻底移除全局均值/RMS 锐度守恒项**（根除 ``v7.5`` 的 1–3px 边缘锯齿毛刺，同时消除 Sobel 2px 棋盘零空间与 ``stride=2/4`` 网格）。采用 ``5+5`` 线性 warmup（ep0–4 为 0，ep5–9 升至终值 ``0.50``）。
+* **非对称全图分母局部 BF（定向补笔、不触灰块断崖）**：仅保留冻结 v3 教师在 ``JT/FULL``（``has_bf=True``）上的原生匹配/多笔/少笔并集，分母采用与全局 RGB 同口径的整字有效通道数（``bf_norm_mode="full"``），加 ``min_support_pixels=64`` 保护与 ``5+5`` 线性 warmup（ep0–4 为 0，ep5–9 升至 ``0.32``）。多笔域保持温和 ``extra_defect_k=1.0``（避免在教师 ``gray=0.50`` 阈值形成断崖诱发灰块），少笔/漏笔域定向强化 ``missing_defect_k=4.0``（锚定 GT 真笔画，专攻细笔/短横/点画召回而不膨胀白底）。
 * **窗口等价加权与 DDP 累积**：每个 64 样本有效更新窗口按 ``BF 70% / JT 20% / FULL 10%`` 固定模式权重组合基础项（RGB/Style/Edge），局部 BF 按窗口内有效 BF 样本数条件平均；每个微批自带 ``world_size × w_m / win_mode_count`` 与 ``world_size × bf_weight / win_bf_active_count`` 系数，直接反传不再额外除以 ``accum``，从而在任意卡数、微批大小与累积步数组合下保持严格一致的窗口梯度。
 
 采样与计算量
@@ -39,20 +39,20 @@ Run B v7 单前向混合遮盖训练
 
 .. code-block:: bash
 
-    OUTPUT_DIR=models/fontify-stroke-v7.5 bash finetune_stroke_regions_v7.sh
+    OUTPUT_DIR=models/fontify-stroke-v7.6 bash finetune_stroke_regions_v7.sh
     # 关闭 BF 增强作回归对照
-    OUTPUT_DIR=models/fontify-stroke-v7.5-noaug bash finetune_stroke_regions_v7.sh --no-bf-augment
+    OUTPUT_DIR=models/fontify-stroke-v7.6-noaug bash finetune_stroke_regions_v7.sh --no-bf-augment
 
-默认双卡、每卡 batch 2、累积 16、51 epochs。原 AdamW、betas 0.9/0.999、权重衰减 0.1、分层衰减 0.8（``mask_token``、``segment_token_x``、``segment_token_y`` 与 ``patch_embed``/``pos_embed`` 同归第 0 层）、梯度裁剪 3.0 均保留；微调学习率调整为 ``5e-4``、5 轮学习率 warmup（窗口中点 ``(cursor + 32) / size`` 避免第 0 步 ``lr=0``）+ 半余弦衰减，保护预训练 ``ep14`` 与 50M 参数 ``decoder_embed`` 的空间对齐。CUDA 训练主干使用 bf16（禁用冗余 FP16 ``GradScaler``，保留梯度裁剪与范数记录），解码器末端 ``decoder_pred``（含 ``LayerNorm2D``）固定在 FP32 执行，将纯白区间 ``decoder_pred.3`` 的 ``BF16`` 相对误差压至 ``< 0.1%``。初始化直接严格载入原 RGB ep14。旧标定、checkpoint 与输出目录均无需改写。
+默认双卡、每卡 batch 2、累积 16、51 epochs。原 AdamW、betas 0.9/0.999、权重衰减 0.1、分层衰减 0.8（``mask_token``、``segment_token_x``、``segment_token_y`` 与 ``patch_embed``/``pos_embed`` 同归第 0 层）、梯度裁剪 3.0 均保留；沿用原学习率配置 ``lr=0.00195699``、10 轮学习率 warmup（窗口中点 ``(cursor + 32) / size`` 避免第 0 步 ``lr=0``）+ 半余弦衰减。CUDA 训练主干使用 bf16（禁用冗余 FP16 ``GradScaler``，保留梯度裁剪与范数记录），解码器末端 ``decoder_pred``（含 ``LayerNorm2D``）固定在 FP32 执行，将纯白区间 ``decoder_pred.3`` 的 ``BF16`` 相对误差压至 ``< 0.1%``。初始化直接严格载入原 RGB ep14。旧标定、checkpoint 与输出目录均无需改写。
 
-新运行使用不存在的输出目录，默认 ``models/fontify-stroke-v7.5/``。中断后对同一输出目录传 ``--resume``。默认每轮原子保存恢复点，也可用 ``--save-every-updates N`` 启用轮内恢复点。只按已完成的累积窗口提交采样游标，DataLoader 预取不推进游标。恢复检查数据/权重身份及分布式配置，保存生成器、优化器、AMP、各 rank 的随机态、部分统计、各队列和计划。相同软件与设备配置下可重放抽样。CUDA 数值确定性取决于所用算子。
+新运行使用不存在的输出目录，默认 ``models/fontify-stroke-v7.6/``。中断后对同一输出目录传 ``--resume``。默认每轮原子保存恢复点，也可用 ``--save-every-updates N`` 启用轮内恢复点。只按已完成的累积窗口提交采样游标，DataLoader 预取不推进游标。恢复检查数据/权重身份及分布式配置，保存生成器、优化器、AMP、各 rank 的随机态、部分统计、各队列和计划。相同软件与设备配置下可重放抽样。CUDA 数值确定性取决于所用算子。
 
 固定验证与图卡
 --------------
 
 按旧清单顺序计算 229 个固定配对（133 BF、96 JT），上半是原 query，下半是固定 partner。验证不做增强，不补重复样本。每个验证样本只做一次整字全遮生成。
 
-Time Series 的 ``train/total``、``val/total`` 分别表示混合训练目标与整字全遮验证目标。``train/components``、``val/components`` 各在一张原生折线图里比较四条实际加权贡献，分别为 RGB（逐样本均匀 Smooth L1）、VGG Style（×14.73）、Edge（抗微移保锐度，5+5 warmup 终值 1.0）和局部 BF（整字面积分母，5+5 warmup 终值 0.20，按有效 BF 样本数条件平均）。每张图的四项相加应与对应总损失一致。同时在主运行记录 ``val/FG_L1``、``val/BG_L1``、``val/IoU``、``val/BF_match_rate``、``val/ink_ratio`` 与 ``val/mid_gray`` 诊断指标。原固定集未加权 RGB L1 保留在单独的 ``historical/L1``，继续用于最低 L1 选模。逐轮 JSON 的 ``validation.loss`` 保持这一历史含义，``validation.objective`` 存新的验证总损失。
+Time Series 的 ``train/total``、``val/total`` 分别表示混合训练目标与整字全遮验证目标。``train/components``、``val/components`` 各在一张原生折线图里比较四条实际加权贡献，分别为 RGB（逐样本均匀 Smooth L1）、VGG Style（×14.73）、Edge（stride=1 多尺度相邻差分，5+5 warmup 终值 0.50）和局部 BF（非对称整字面积分母，extra 1.0 / missing 4.0，5+5 warmup 终值 0.32，按有效 BF 样本数条件平均）。每张图的四项相加应与对应总损失一致。同时在主运行记录 ``val/FG_L1``、``val/BG_L1``、``val/IoU``、``val/BF_match_rate``、``val/ink_ratio`` 与 ``val/mid_gray`` 诊断指标。原固定集未加权 RGB L1 保留在单独的 ``historical/L1``，继续用于最低 L1 选模。逐轮 JSON 的 ``validation.loss`` 保持这一历史含义，``validation.objective`` 存新的验证总损失。
 
 ``train_samples/sample`` 是独立的训练图卡组。默认每轮从真实 rank 0 抽样序列按三种模式的实际占比择取 128 个点，覆盖轮初至轮末，来自已经执行的前向。全程共用一个滑条，Step 为零基 epoch × 128 + 本轮零基样本序号。图头标注轮次、样本序号、模式与字形。可用 ``--train-preview-count`` 减少每轮数量。轮末一次发布，轮内恢复保留已采集的预览和分项累计值。
 

@@ -1,4 +1,4 @@
-"""End-to-end CPU tests of the real v7.5 trainer, DDP routing, checkpoints and event tags."""
+"""End-to-end CPU tests of the real v7.6 trainer, DDP routing, checkpoints and event tags."""
 
 import json
 from pathlib import Path
@@ -205,12 +205,15 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     assert hparams["bf_warmup_epochs"] == 5
     assert hparams["bf_warmup_duration"] == 5
     assert hparams["bf_weight_final"] == pytest.approx(BF_WEIGHT_FINAL)
+    assert hparams["bf_extra_defect_weight"] == pytest.approx(1.0)
+    assert hparams["bf_missing_defect_weight"] == pytest.approx(4.0)
     assert hparams["bf_norm_mode"] == "full"
     assert hparams["edge_warmup_epochs"] == 5
     assert hparams["edge_warmup_duration"] == 5
-    assert hparams["edge_pool_size"] == 4
-    assert hparams["lr"] == pytest.approx(5e-4)
-    assert hparams["warmup_epochs"] == 5
+    assert hparams["edge_weight_final"] == pytest.approx(0.50)
+    assert hparams["edge_scales"] == [1, 3, 5]
+    assert hparams["lr"] == pytest.approx(0.00195699)
+    assert hparams["warmup_epochs"] == 10
     assert hparams["fp32_decoder_pred"] is True
     assert hparams["input_tokens_lrd_layer0"] is True
     assert hparams["bf16_grad_scaler_enabled"] is False
@@ -222,10 +225,13 @@ class WindowProbe(torch.nn.Module):
     smooth_l1_beta = 0.01
     style_weight = 0.0
     edge_weight_final = 0.0
-    edge_pool_size = 4
+    edge_scales = (1, 3, 5)
+    edge_scale_weights = (0.35, 0.35, 0.30)
     bf_warmup_epochs = 0
     bf_warmup_duration = 0
-    bf_weight_final = 0.20
+    bf_weight_final = 0.32
+    bf_extra_defect_weight = 1.0
+    bf_missing_defect_weight = 4.0
     bf_norm_mode = "full"
     bf_defect_ink_weight = 1.5
     bf_overlap_policy = "independent"
@@ -324,6 +330,8 @@ def check_ddp_window_equivalence(rank):
                     bf_extra_domain=z_dom,
                     bf_missing_domain=z_dom,
                     defect_k=1.5,
+                    extra_defect_k=1.0,
+                    missing_defect_k=4.0,
                     beta=0.01,
                     min_support_pixels=1,
                     norm_mode="full",

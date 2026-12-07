@@ -13,7 +13,7 @@ from train_runb_v7 import check_inputs, datasets, generator, parser
 from util.pen_loss import (
     local_bf_loss,
     pixel_domain,
-    sharp_edge_loss,
+    smooth_multiscale_edge_loss,
     uniform_rgb_loss,
     vgg_style_per_sample,
 )
@@ -98,24 +98,26 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
             style_ref = raw.style_weight * vgg_style_per_sample(raw, p, gt)[0]
             if mode == "BF":
                 rgb_ref = uniform_rgb_loss(p, gt, area & valid.bool(), beta=raw.smooth_l1_beta)
-                edge_ref = sharp_edge_loss(
+                edge_ref = smooth_multiscale_edge_loss(
                     p,
                     gt,
                     area & valid.bool().all(1, keepdim=True),
                     beta=raw.edge_beta,
-                    pool_size=raw.edge_pool_size,
+                    scales=raw.edge_scales,
+                    scale_weights=raw.edge_scale_weights,
                 )
                 base = rgb_ref[0] + style_ref + edge_w * edge_ref[0]
             else:
                 v_eff = (valid.bool() & area) if mode == "JT" else valid.bool()
                 pg, gt_l, v_l = p[:, :, 448:], gt[:, :, 448:], v_eff[:, :, 448:]
                 rgb_ref = uniform_rgb_loss(pg, gt_l, v_l, beta=raw.smooth_l1_beta)
-                edge_ref = sharp_edge_loss(
+                edge_ref = smooth_multiscale_edge_loss(
                     pg,
                     gt_l,
                     v_l.all(1, keepdim=True),
                     beta=raw.edge_beta,
-                    pool_size=raw.edge_pool_size,
+                    scales=raw.edge_scales,
+                    scale_weights=raw.edge_scale_weights,
                 )
                 bf_ref = p.new_zeros(())
                 if regions[0] is not None:
@@ -129,6 +131,8 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                         bf_extra_domain=d.bf_extra,
                         bf_missing_domain=d.bf_missing,
                         defect_k=raw.bf_defect_ink_weight,
+                        extra_defect_k=raw.bf_extra_defect_weight,
+                        missing_defect_k=raw.bf_missing_defect_weight,
                         overlap_policy=raw.bf_overlap_policy,
                         beta=raw.smooth_l1_beta,
                         min_support_pixels=raw.bf_min_support_pixels,

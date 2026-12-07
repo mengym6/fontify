@@ -1,4 +1,4 @@
-"""Train Run B v7.5. Patch masking, YingXu124 style, uniform RGB, full-area Local BF & sharp Edge."""
+"""Train Run B v7.6. Patch masking, YingXu124 style, uniform RGB, asymmetric Local BF & smooth MS Edge."""
 
 import argparse
 from collections import Counter
@@ -32,21 +32,24 @@ from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import (
     local_bf_loss,
     pixel_domain,
-    sharp_edge_loss,
+    smooth_multiscale_edge_loss,
     uniform_rgb_loss,
     vgg_style_per_sample,
 )
 from util.runb_data import fixed_counts, validation_files
 from util.stroke_rgb_validation import rgb01
 from util.v7_loss import (
+    BF_EXTRA_DEFECT_WEIGHT,
     BF_MIN_SUPPORT_PIXELS,
+    BF_MISSING_DEFECT_WEIGHT,
     BF_NORM_MODE,
     BF_WARMUP_DURATION,
     BF_WARMUP_EPOCHS,
     BF_WEIGHT_FINAL,
     DEFAULT_MODE_WEIGHTS,
     EDGE_BETA,
-    EDGE_POOL_SIZE,
+    EDGE_SCALES,
+    EDGE_SCALE_WEIGHTS,
     EDGE_WARMUP_DURATION,
     EDGE_WARMUP_EPOCHS,
     EDGE_WEIGHT_FINAL,
@@ -61,7 +64,7 @@ from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
 from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
 
-VERSION = "runb-v7.5-sharp-balanced-7"
+VERSION = "runb-v7.6-clean-recall-8"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
 VAL_SHA = "5a21de10e308f3f204e042203d7b17d65f96954c0523a7815a6ac8177bb4a384"
 CACHE_SHA = "8798820cc0043ffc37cf6965af78fb1c12a9eff25f18e596c0fa6f7c65f3ac65"
@@ -201,8 +204,11 @@ def validate(raw, loader, device, epoch, world):
 
     beta = float(getattr(raw, "smooth_l1_beta", SMOOTH_L1_BETA))
     edge_beta = float(getattr(raw, "edge_beta", EDGE_BETA))
-    edge_pool_size = int(getattr(raw, "edge_pool_size", EDGE_POOL_SIZE))
+    edge_scales = tuple(getattr(raw, "edge_scales", EDGE_SCALES))
+    edge_scale_weights = tuple(getattr(raw, "edge_scale_weights", EDGE_SCALE_WEIGHTS))
     defect_k = float(getattr(raw, "bf_defect_ink_weight", 1.5))
+    extra_k = getattr(raw, "bf_extra_defect_weight", BF_EXTRA_DEFECT_WEIGHT)
+    missing_k = getattr(raw, "bf_missing_defect_weight", BF_MISSING_DEFECT_WEIGHT)
     overlap_policy = getattr(raw, "bf_overlap_policy", "independent")
     min_support = int(getattr(raw, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
     bf_norm_mode = getattr(raw, "bf_norm_mode", BF_NORM_MODE)
@@ -230,12 +236,13 @@ def validate(raw, loader, device, epoch, world):
         pg, gt_l, v_l = pred[:, :, lower:], gt[:, :, lower:], valid[:, :, lower:].bool()
         rgb_ps = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
         style_ps = vgg_style_per_sample(raw, pred, gt)
-        edge_ps = sharp_edge_loss(
+        edge_ps = smooth_multiscale_edge_loss(
             pg,
             gt_l,
             v_l.all(dim=1, keepdim=True),
             beta=edge_beta,
-            pool_size=edge_pool_size,
+            scales=edge_scales,
+            scale_weights=edge_scale_weights,
         )
         part_acc[0] += rgb_ps.double().sum()
         part_acc[1] += (style_weight * style_ps).double().sum()
@@ -280,6 +287,8 @@ def validate(raw, loader, device, epoch, world):
                     bf_extra_domain=d.bf_extra,
                     bf_missing_domain=d.bf_missing,
                     defect_k=defect_k,
+                    extra_defect_k=extra_k,
+                    missing_defect_k=missing_k,
                     overlap_policy=overlap_policy,
                     beta=beta,
                     min_support_pixels=min_support,
@@ -369,17 +378,20 @@ def fit(args, rank, world, device):
         f2_extra_ink_weight=GLOBAL_RGB_EXTRA_WEIGHT,
         style_scope="yingxu124_full_raw_canvas",
         style_weight=STYLE_WEIGHT_FINAL,
-        edge_formulation="sobel8_pool4_sharpness_conserving",
+        edge_formulation="stride1_adjdiff_ms_1_3_5",
         edge_beta=EDGE_BETA,
-        edge_pool_size=EDGE_POOL_SIZE,
+        edge_scales=list(EDGE_SCALES),
+        edge_scale_weights=list(EDGE_SCALE_WEIGHTS),
         edge_warmup_epochs=EDGE_WARMUP_EPOCHS,
         edge_warmup_duration=EDGE_WARMUP_DURATION,
         edge_weight_final=EDGE_WEIGHT_FINAL,
-        bf_local_reduction="window_conditional_active_full_area_norm",
+        bf_local_reduction="window_conditional_active_full_area_asym_norm",
         bf_norm_mode=BF_NORM_MODE,
         bf_warmup_epochs=BF_WARMUP_EPOCHS,
         bf_warmup_duration=BF_WARMUP_DURATION,
         bf_weight_final=BF_WEIGHT_FINAL,
+        bf_extra_defect_weight=BF_EXTRA_DEFECT_WEIGHT,
+        bf_missing_defect_weight=BF_MISSING_DEFECT_WEIGHT,
         bf_min_support_pixels=BF_MIN_SUPPORT_PIXELS,
         pixel_masking=bool(args.pixel_masking),
         background_gray_threshold=BACKGROUND_GRAY_THRESHOLD if args.pixel_masking else None,
@@ -647,7 +659,7 @@ def parser():
     p.add_argument("--data-path", type=Path, default=Path("fontdata_runb_reviewed"))
     p.add_argument("--parent", type=Path, default=Path("models/vit_base_font/checkpoint-14.pth"))
     p.add_argument("--teacher", type=Path, default=Path("stroke_extraction/weights_v3_ep30"))
-    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.5"))
+    p.add_argument("--output", type=Path, default=Path("models/fontify-stroke-v7.6"))
     p.add_argument("--resume", action="store_true")
     p.add_argument(
         "--save-every-updates",
@@ -675,7 +687,7 @@ def parser():
     p.add_argument("--bf-color-jitter", action="store_true")
     p.add_argument("--pixel-masking", action="store_true")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    p.set_defaults(lr=5e-4, min_lr=0.0, warmup_epochs=5)
+    p.set_defaults(lr=0.00195699, min_lr=0.0, warmup_epochs=10)
     return p
 
 
