@@ -559,3 +559,10 @@ def test_ddp_discriminator_step_syncs_asymmetric_ranks_and_buffers(tmp_path):
     if not torch.distributed.is_gloo_available():
         pytest.skip("the installed PyTorch lacks Gloo")
     torch.multiprocessing.spawn(_ddp_disc_rank, args=(str(tmp_path),), nprocs=2, join=True)
+
+
+def test_discriminator_delay_gate_activates_one_epoch_before_adv_start():
+    sentinel = object()
+    assert [ep for ep in range(42) if train.disc_is_active(sentinel, ep, 40)] == [39, 40, 41]
+    assert train.disc_is_active(sentinel, 0, 1) is True
+    assert train.disc_is_active(None, 40, 40) is False

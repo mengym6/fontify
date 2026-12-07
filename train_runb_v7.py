@@ -236,6 +236,11 @@ def gan_state(raw):
     return dict(discriminator=disc.state_dict(), disc_optimizer=raw._v7_disc_opt.state_dict())
 
 
+def disc_is_active(disc, epoch, adv_start_epoch):
+    """Warm up D only 1 epoch before adv_start_epoch so delayed GAN runs never overtrain D early."""
+    return disc is not None and epoch >= max(0, int(adv_start_epoch) - 1)
+
+
 def _step_disc(disc, opt_d, d_mb_count, device, world):
     """Synchronize (when world > 1) and apply one discriminator optimizer step without DDP deadlock."""
     if world == 1:
@@ -697,7 +702,8 @@ def fit(args, rank, world, device):
                         parameters=raw.parameters(),
                         update_grad=update,
                     )
-                if disc is not None:
+                disc_active = disc_is_active(disc, epoch, args.adv_start_epoch)
+                if disc_active:
                     rows = [i for i, m in enumerate(batch["mode"]) if m != "BF"]
                     if rows:
                         lower = gt.shape[2] // 2
@@ -741,7 +747,7 @@ def fit(args, rank, world, device):
                 local["generator_calls"] += 1
                 if update:
                     opt.zero_grad(set_to_none=True)
-                    if opt_d is not None:
+                    if disc_active:
                         d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
                     sampler.advance(64)
                     local["updates"] += optimizer_calls[0] - previous_calls
