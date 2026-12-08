@@ -79,6 +79,8 @@
     "inkR_min": 0.95,
     "inkR_max": 1.03,
     "mid_gray_max": 0.013,
+    "mid_gray_max_short": 0.018,
+    "short_horizon_epoch_cutoff": 20,
     "perim_ratio_max": 1.05,
     "bf_match_rate_min": 0.94,
     "d_loss_min": 0.4,

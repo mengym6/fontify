@@ -235,10 +235,15 @@ def check_constraints(
     perim = metrics.get("perim_ratio")
     if perim is not None and perim > constraints["perim_ratio_max"]:
         violations.append(f"perim_ratio={perim:.4f} > {constraints['perim_ratio_max']}")
-    if "mid_gray" in telemetry and telemetry["mid_gray"] > constraints["mid_gray_max"]:
-        violations.append(
-            f"mid_gray={telemetry['mid_gray']:.4f} > {constraints['mid_gray_max']}"
+    if "mid_gray" in telemetry:
+        cutoff = int(constraints.get("short_horizon_epoch_cutoff", 20))
+        mg_limit = (
+            float(constraints.get("mid_gray_max_short", constraints["mid_gray_max"]))
+            if telemetry.get("epoch") is not None and int(telemetry["epoch"]) < cutoff
+            else float(constraints["mid_gray_max"])
         )
+        if telemetry["mid_gray"] > mg_limit:
+            violations.append(f"mid_gray={telemetry['mid_gray']:.4f} > {mg_limit}")
     if "bf_match_rate" in telemetry and telemetry["bf_match_rate"] < constraints["bf_match_rate_min"]:
         violations.append(
             f"bf_match_rate={telemetry['bf_match_rate']:.4f} < {constraints['bf_match_rate_min']}"

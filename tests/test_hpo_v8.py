@@ -155,6 +155,14 @@ def test_score_trial_reproduces_real_v8_cont50_and_enforces_hard_constraints(tmp
     assert sc_bad["feasible"] is False
     assert any("inkR=" in v for v in sc_bad["violations"])
 
+    # Short-horizon (15ep) mid_gray gate allows v8-cont50 ep14 level (~0.0145 <= 0.018), while 50ep requires <= 0.013.
+    ok14, v14 = st.check_constraints(sc_open["select"], {"epoch": 14, "mid_gray": 0.0145}, space["constraints"])
+    assert ok14 and not v14
+    ok14_bad, v14_bad = st.check_constraints(sc_open["select"], {"epoch": 14, "mid_gray": 0.019}, space["constraints"])
+    assert not ok14_bad and any("mid_gray=" in v for v in v14_bad)
+    ok49_bad, v49_bad = st.check_constraints(sc_open["select"], {"epoch": 49, "mid_gray": 0.0145}, space["constraints"])
+    assert not ok49_bad and any("mid_gray=" in v for v in v49_bad)
+
 
 def test_ep4_kill_switch_catches_instability_and_passes_healthy_run():
     space = json.loads((HPO_DIR / "search_space.json").read_text(encoding="utf-8"))
