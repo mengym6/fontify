@@ -38,6 +38,20 @@ def test_terminal_loss_penalizes_truncated_tail_and_missing_dot():
     assert good.item() < 1e-6 < bad.item()
 
 
+def test_spread_loss_zero_for_shift_positive_for_shrink():
+    from util.pen_loss import ink_spread_loss
+
+    ink = _canvas()
+    gt = _norm(np.where(ink, 0.0, 1.0))
+    sup = torch.ones(1, 1, 64, 64, dtype=torch.bool)
+    shifted = _norm(np.where(np.roll(ink, (3, 2), (0, 1)), 0.0, 1.0))
+    small = np.zeros_like(ink)
+    small[30:34, 16:48] = True
+    small[14:17, 30:33] = True
+    assert ink_spread_loss(shifted, gt, sup, min_mass=1).item() < 1e-4
+    assert ink_spread_loss(_norm(np.where(small, 0.0, 1.0)), gt, sup, min_mass=1).item() > 0.1
+
+
 def test_hard_weights_upweight_high_loss_record():
     class M:
         hard_gamma = 1.0

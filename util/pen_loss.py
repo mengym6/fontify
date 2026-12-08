@@ -179,6 +179,39 @@ def terminal_detail_loss(pred, target, support, *, radius=6, missing_k=2.0, beta
         return torch.where(n >= float(min_pixels), value, gray.new_zeros(()))
 
 
+def ink_spread_loss(pred, target, support, *, light=0.8, min_mass=50.0):
+    """Per-sample placement-free size/slant loss on ink second moments of the lower glyph.
+
+    Pixel losses under unpredictable placement favour shrunken glyphs and truncated tails; this
+    compares centred spreads |sigma_x^p/sigma_x^g - 1| + |sigma_y^p/sigma_y^g - 1| and the x-y
+    correlation (slant). Ink mass = clamp((light - gray)/light, 0, 1) so near-white background
+    does not count. composite = pred in `support`, GT outside. Returns [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        g = linear_gray01(target.detach(), clamp=True)
+        p = torch.where(support.bool(), linear_gray01(pred, clamp=False), g)
+        h, w = g.shape[-2:]
+        ys = torch.arange(h, device=g.device, dtype=torch.float32)[:, None] / h
+        xs = torch.arange(w, device=g.device, dtype=torch.float32)[None, :] / w
+
+        def moments(gray):
+            m = ((light - gray) / light).clamp(0.0, 1.0)[:, 0]
+            mass = m.sum(dim=(1, 2))
+            mx = (m * xs).sum(dim=(1, 2)) / (mass + EPS)
+            my = (m * ys).sum(dim=(1, 2)) / (mass + EPS)
+            dx, dy = xs - mx[:, None, None], ys - my[:, None, None]
+            vx = (m * dx * dx).sum(dim=(1, 2)) / (mass + EPS)
+            vy = (m * dy * dy).sum(dim=(1, 2)) / (mass + EPS)
+            cxy = (m * dx * dy).sum(dim=(1, 2)) / (mass + EPS)
+            return mass, vx.clamp_min(1e-8).sqrt(), vy.clamp_min(1e-8).sqrt(), cxy
+
+        mg, sxg, syg, cg = moments(g)
+        _, sxp, syp, cp = moments(p)
+        slant = (cp / (sxp * syp) - cg / (sxg * syg)).abs()
+        value = (sxp / sxg - 1).abs() + (syp / syg - 1).abs() + slant
+        return torch.where(mg >= float(min_mass), value, g.new_zeros(()))
+
+
 def vgg_content_per_sample(model, pred, target, support, *, layers=4):
     """Per-sample native-resolution VGG19 feature L1 (perceptual content) on a composite.
 

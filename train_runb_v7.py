@@ -37,6 +37,7 @@ from util.pen_loss import (
     skeleton_recall_loss,
     terminal_detail_loss,
     smooth_multiscale_edge_loss,
+    ink_spread_loss,
     uniform_rgb_loss,
     vgg_content_per_sample,
     vgg_style_per_sample,
@@ -183,6 +184,7 @@ def generator(args, state=None):
     model.terminal_radius = int(getattr(args, "terminal_radius", 6))
     model.terminal_missing_k = float(getattr(args, "terminal_missing_k", 2.0))
     model.hard_gamma = float(getattr(args, "hard_gamma", 0.0))
+    model.spread_weight = float(getattr(args, "spread_weight", 0.0))
     if getattr(args, "init_from", None) is not None:
         # Warm-started continuation: the parent run already finished its Local BF / Edge warmups.
         model.bf_warmup_epochs = model.bf_warmup_duration = 0
@@ -321,8 +323,9 @@ def validate(raw, loader, device, epoch, world):
     tol_weight = float(getattr(raw, "tolerance_weight", 0.0))
     adv_weight = adv_schedule(raw, epoch)
     term_weight = float(getattr(raw, "terminal_weight", 0.0))
-    # [skeleton_sum, content_sum, tolerance_sum, adversarial_sum, terminal_sum]
-    aux_acc = torch.zeros(5, device=device, dtype=torch.float64)
+    spread_weight = float(getattr(raw, "spread_weight", 0.0))
+    # [skeleton_sum, content_sum, tolerance_sum, adversarial_sum, terminal_sum, spread_sum]
+    aux_acc = torch.zeros(6, device=device, dtype=torch.float64)
 
     for batch in loader:
         im, gt, mask, valid = samples_to(batch, device)
@@ -377,6 +380,8 @@ def validate(raw, loader, device, epoch, world):
                 missing_k=float(getattr(raw, "terminal_missing_k", 2.0)),
             )
             aux_acc[4] += (term_weight * term_ps).double().sum()
+        if spread_weight > 0:
+            aux_acc[5] += (spread_weight * ink_spread_loss(pg, gt_l, full_sup)).double().sum()
 
         # Diagnostic [0,1] FG/BG L1, corpus IoU, ink_ratio and mid_gray fraction.
         pr01, gt01 = rgb01(pg), rgb01(gt_l)
@@ -458,6 +463,7 @@ def validate(raw, loader, device, epoch, world):
         aux_acc[2].item() / total_n,
         aux_acc[3].item() / total_n,
         aux_acc[4].item() / total_n,
+        aux_acc[5].item() / total_n,
     ]
     objective = math.fsum(val_parts)
     stats = dict(
@@ -571,6 +577,8 @@ def fit(args, rank, world, device):
                          terminal_missing_k=args.terminal_missing_k)
     if args.hard_gamma > 0:
         signature.update(hard_gamma=args.hard_gamma, hard_clamp=[0.5, 2.0], hard_ema=0.3)
+    if args.spread_weight > 0:
+        signature.update(spread_weight=args.spread_weight, spread_light=0.8)
     out = args.output
     if not args.resume and rank == 0:
         out.mkdir(parents=True, exist_ok=False)
@@ -907,6 +915,7 @@ def parser():
     p.add_argument("--terminal-radius", type=int, default=6)
     p.add_argument("--terminal-missing-k", type=float, default=2.0)
     p.add_argument("--hard-gamma", type=float, default=0.0)
+    p.add_argument("--spread-weight", type=float, default=0.0)
     p.add_argument("--adv-weight", type=float, default=0.0)
     p.add_argument("--adv-start-epoch", type=int, default=1)
     p.add_argument("--adv-ramp-epochs", type=int, default=2)
