@@ -646,6 +646,138 @@ def prune_non_topk(work_dir: Path, records: list[dict[str, Any]], top_k: int, *,
     return candidates
 
 
+def plan_s0_w1a_chained(
+    work_dir: Path,
+    space_cfg: dict[str, Any],
+    *,
+    seed: int = 20261208,
+    remote_cwd: str | None = None,
+    python_bin: str | None = None,
+    work_rel: str | None = None,
+) -> dict[str, Any]:
+    """Build a 2-phase ARIS manifest chaining stage0_anchor -> wave1a via depends_on."""
+    r_cwd = remote_cwd or space_cfg["server"]["remote_cwd"]
+    py_bin = python_bin or space_cfg["server"]["python"]
+    w_rel = work_rel or f"codex_help/hpo_v8/{work_dir.name}"
+    defaults = space_cfg["defaults"]
+    s0_cfg = space_cfg["waves"]["stage0"]
+    w1a_cfg = space_cfg["waves"]["wave1a"]
+
+    anchor_tid = "s0_anchor_15ep"
+    anchor_res_rel = f"{w_rel}/results/{anchor_tid}_result.json"
+    anchor_entry = {
+        "trial_id": anchor_tid,
+        "wave": "stage0",
+        "exec_mode": "single_gpu",
+        "epochs": int(s0_cfg["epochs"]),
+        "warmup_epochs": float(s0_cfg["warmup_epochs"]),
+        "snapshot_every": int(s0_cfg["epochs"]),
+        "n_train_eval": 0,
+        "reveal_lockbox": False,
+        "seed": int(s0_cfg["seed"]),
+        "master_port": 29600,
+        "python": py_bin,
+        "init_from": space_cfg["anchor"]["init_from"],
+        "data_path": space_cfg["data"]["data_path"],
+        "parent": space_cfg["data"]["parent"],
+        "teacher": space_cfg["data"]["teacher"],
+        "model_dir": f"models/hpo_v8/{work_dir.name}/{anchor_tid}",
+        "train_log": f"{w_rel}/logs/{anchor_tid}_train.log",
+        "result_json": anchor_res_rel,
+        "control_ep4_l1": None,
+        "control_score_json": None,
+        "control_result_json": None,
+        "params": dict(defaults),
+    }
+    atomic_write_text(
+        work_dir / "configs" / f"{anchor_tid}.json",
+        json.dumps(anchor_entry, indent=2, ensure_ascii=False) + "\n",
+    )
+
+    sampled = sample_lhs(
+        w1a_cfg["space"],
+        int(w1a_cfg["n_trials"]),
+        seed + 101,
+        stratify_param=w1a_cfg.get("stratify_param"),
+        existing=set(),
+        base_params=defaults,
+    )
+    w1a_entries: list[dict[str, Any]] = []
+    for i, params in enumerate(sampled, start=1):
+        tid = f"w1a_{i:02d}_eb{int(params['effective_batch'])}"
+        entry = {
+            "trial_id": tid,
+            "wave": "wave1a",
+            "exec_mode": "single_gpu",
+            "epochs": int(w1a_cfg["epochs"]),
+            "warmup_epochs": float(w1a_cfg["warmup_epochs"]),
+            "snapshot_every": int(w1a_cfg["epochs"]),
+            "n_train_eval": 0,
+            "reveal_lockbox": False,
+            "seed": int(w1a_cfg["seed"]),
+            "master_port": 29600 + (int(hashlib.sha256(tid.encode()).hexdigest()[:8], 16) % 200),
+            "python": py_bin,
+            "init_from": space_cfg["anchor"]["init_from"],
+            "data_path": space_cfg["data"]["data_path"],
+            "parent": space_cfg["data"]["parent"],
+            "teacher": space_cfg["data"]["teacher"],
+            "model_dir": f"models/hpo_v8/{work_dir.name}/{tid}",
+            "train_log": f"{w_rel}/logs/{tid}_train.log",
+            "result_json": f"{w_rel}/results/{tid}_result.json",
+            "control_ep4_l1": None,
+            "control_score_json": None,
+            "control_result_json": anchor_res_rel,
+            "params": params,
+        }
+        atomic_write_text(
+            work_dir / "configs" / f"{tid}.json",
+            json.dumps(entry, indent=2, ensure_ascii=False) + "\n",
+        )
+        w1a_entries.append(entry)
+
+    srv = space_cfg["server"]
+
+    def make_jobs(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": e["trial_id"],
+                "cmd": f"{py_bin} tools/hpo_v8/trial_wrapper.py --config {w_rel}/configs/{e['trial_id']}.json --space tools/hpo_v8/search_space.json",
+                "expected_output": e["result_json"],
+            }
+            for e in entries
+        ]
+
+    manifest = {
+        "project": f"{space_cfg['project']}_s0_w1a",
+        "cwd": r_cwd,
+        "conda": srv["conda_env"],
+        "conda_hook": srv["conda_hook"],
+        "gpus": list(srv["gpus"]),
+        "max_parallel": len(srv["gpus"]),
+        "gpu_free_threshold_mib": int(srv["gpu_free_threshold_mib"]),
+        "oom_retry": {"delay": 120, "max_attempts": 2},
+        "phases": [
+            {"name": "stage0_anchor", "depends_on": [], "jobs": make_jobs([anchor_entry])},
+            {"name": "wave1a", "depends_on": ["stage0_anchor"], "jobs": make_jobs(w1a_entries)},
+        ],
+    }
+    manifest_path = work_dir / "manifest_s0_w1a.json"
+    atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    state, _ = ingest_results(work_dir, space_cfg)
+    for w in ("stage0", "wave1a"):
+        if w not in state["waves_planned"]:
+            state["waves_planned"].append(w)
+    state["last_planned_wave"] = "s0_w1a"
+    atomic_write_text(work_dir / "HPO_STATE.json", json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    return {
+        "wave": "s0_w1a",
+        "phases": ["stage0_anchor", "wave1a"],
+        "n_trials": 1 + len(w1a_entries),
+        "trial_ids": [anchor_tid] + [e["trial_id"] for e in w1a_entries],
+        "manifest_path": str(manifest_path),
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -656,7 +788,7 @@ def main() -> None:
 
     p_plan = sub.add_parser("plan-wave")
     p_plan.add_argument("--work-dir", type=Path, required=True)
-    p_plan.add_argument("--wave", choices=("stage0", "wave1a", "wave1b", "wave2", "wave3"), required=True)
+    p_plan.add_argument("--wave", choices=("stage0", "wave1a", "s0_w1a", "wave1b", "wave2", "wave3"), required=True)
     p_plan.add_argument("--space", type=Path, default=DEFAULT_SPACE)
     p_plan.add_argument("--seed", type=int, default=20261208)
     p_plan.add_argument("--remote-cwd", default=None)
@@ -681,15 +813,25 @@ def main() -> None:
         state, _ = ingest_results(args.work_dir, space_cfg)
         print(json.dumps(state, indent=2, ensure_ascii=False))
     elif args.cmd == "plan-wave":
-        summary = plan_wave(
-            args.work_dir,
-            args.wave,
-            space_cfg,
-            seed=args.seed,
-            remote_cwd=args.remote_cwd,
-            python_bin=args.python,
-            work_rel=args.work_rel,
-        )
+        if args.wave == "s0_w1a":
+            summary = plan_s0_w1a_chained(
+                args.work_dir,
+                space_cfg,
+                seed=args.seed,
+                remote_cwd=args.remote_cwd,
+                python_bin=args.python,
+                work_rel=args.work_rel,
+            )
+        else:
+            summary = plan_wave(
+                args.work_dir,
+                args.wave,
+                space_cfg,
+                seed=args.seed,
+                remote_cwd=args.remote_cwd,
+                python_bin=args.python,
+                work_rel=args.work_rel,
+            )
         print(json.dumps(summary, indent=2, ensure_ascii=False))
     elif args.cmd == "ingest":
         state, records = ingest_results(args.work_dir, space_cfg)

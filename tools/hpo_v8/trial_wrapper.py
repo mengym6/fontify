@@ -193,6 +193,21 @@ def run_trial(cfg_path: Path, space_path: Path, *, dry_run: bool = False) -> dic
     check_ep = int(ks_cfg["check_epoch"])
     ks_enabled = bool(ks_cfg.get("enabled", True)) and int(cfg["epochs"]) > check_ep + 1
     control_ep4_l1 = cfg.get("control_ep4_l1")
+    control_score = None
+    if cfg.get("control_result_json"):
+        ctrl_path = Path(cfg["control_result_json"])
+        if not ctrl_path.is_absolute():
+            ctrl_path = ROOT / ctrl_path
+        if not ctrl_path.is_file():
+            raise FileNotFoundError(f"required control_result_json missing: {ctrl_path}")
+        ctrl_res = json.loads(ctrl_path.read_text(encoding="utf-8"))
+        if ctrl_res.get("status") != "completed":
+            raise RuntimeError(
+                f"prerequisite control trial {ctrl_res.get('trial_id')} did not complete: {ctrl_res.get('status')}"
+            )
+        if control_ep4_l1 is None:
+            control_ep4_l1 = ctrl_res.get("ep4_val_l1")
+        control_score = ctrl_res.get("score")
     ep_check_file = model_dir / "epochs" / f"epoch-{check_ep:03d}.json"
     ks_checked = False
     pruned_reasons: list[str] = []
@@ -271,11 +286,8 @@ def run_trial(cfg_path: Path, space_path: Path, *, dry_run: bool = False) -> dic
     import score_trial as st
 
     split_cfg = json.loads((ROOT / space_cfg["data"]["val_split_file"]).read_text(encoding="utf-8"))
-    control_score = (
-        json.loads(Path(cfg["control_score_json"]).read_text(encoding="utf-8"))
-        if cfg.get("control_score_json") and Path(cfg["control_score_json"]).is_file()
-        else None
-    )
+    if control_score is None and cfg.get("control_score_json") and Path(cfg["control_score_json"]).is_file():
+        control_score = json.loads(Path(cfg["control_score_json"]).read_text(encoding="utf-8"))
     diag_dir = result_path.parent / f"{cfg['trial_id']}_diag"
     scores: dict[str, dict[str, Any]] = {}
     for tag, ckpt_path, ep_num in eval_targets:

@@ -295,3 +295,20 @@ def test_end_to_end_hpo_controller_waves_dry_run_and_report(tmp_path):
     assert "Parameter Sensitivity" in report
     assert "Lockbox (81) & Canonical Full (229)" in report
     assert "Multi-Seed Reproducibility" in report
+
+
+def test_s0_w1a_chained_manifest_has_depends_on_and_control_result_json(tmp_path):
+    space = json.loads((HPO_DIR / "search_space.json").read_text(encoding="utf-8"))
+    work = tmp_path / "chained"
+    for d in ("configs", "results", "logs"):
+        (work / d).mkdir(parents=True, exist_ok=True)
+    summary = ctrl.plan_s0_w1a_chained(work, space, work_rel="codex_help/hpo_v8/chained")
+    assert summary["n_trials"] == 11
+    m = json.loads((work / "manifest_s0_w1a.json").read_text(encoding="utf-8"))
+    assert [p["name"] for p in m["phases"]] == ["stage0_anchor", "wave1a"]
+    assert m["phases"][1]["depends_on"] == ["stage0_anchor"]
+    assert len(m["phases"][1]["jobs"]) == 10
+    first_w1a = json.loads((work / "configs" / f"{summary['trial_ids'][1]}.json").read_text(encoding="utf-8"))
+    assert first_w1a["control_result_json"].endswith("s0_anchor_15ep_result.json")
+    tw.run_trial(work / "configs" / f"{summary['trial_ids'][1]}.json", HPO_DIR / "search_space.json", dry_run=True)
+
