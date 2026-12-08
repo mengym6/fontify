@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from typing import NamedTuple
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -124,6 +125,57 @@ def skeleton_recall_loss(
         n = tube.sum(dim=(1, 2, 3))
         gray = linear_gray01(pred, clamp=False).clamp_min(0.0)
         value = (gray * tube).sum(dim=(1, 2, 3)) / (n + EPS)
+        return torch.where(n >= float(min_pixels), value, gray.new_zeros(()))
+
+
+def terminal_region(ink, *, radius=6, spur_len=8, cc_frac=0.03, cc_min=10, cc_pad=3):
+    """Bool [H,W] region around GT stroke terminals and small components (dots) of a bool ink map.
+
+    Terminals are skeleton endpoints; endpoints on branches shorter than `spur_len` that hang off
+    a junction are rubbing-edge spurs and are dropped.
+    """
+    from scipy import ndimage as ndi
+    from skimage.morphology import skeletonize
+
+    if not ink.any():
+        return np.zeros_like(ink)
+    sk = skeletonize(ink)
+    nb = ndi.convolve(sk.astype(np.uint8), np.ones((3, 3), np.uint8), mode="constant") - 1
+    end, junc = sk & (nb == 1), sk & (nb >= 3)
+    if junc.any() and end.any():
+        lab, _ = ndi.label(sk & ~ndi.binary_dilation(junc, np.ones((3, 3), bool)), np.ones((3, 3), int))
+        size = np.bincount(lab.ravel())
+        size[0] = 0
+        end &= size[lab] >= spur_len
+    region = ndi.distance_transform_edt(~end) <= radius if end.any() else np.zeros_like(ink)
+    lab, n = ndi.label(ink)
+    if n > 1:
+        area = np.bincount(lab.ravel())
+        small = (area >= cc_min) & (area < cc_frac * ink.sum())
+        small[0] = False
+        if small.any():
+            region |= ndi.distance_transform_edt(~small[lab]) <= cc_pad
+    return region
+
+
+def terminal_detail_loss(pred, target, support, *, radius=6, missing_k=2.0, beta=0.01, min_pixels=32):
+    """Per-sample Smooth L1 on gray restricted to GT stroke terminals and small components.
+
+    Calligraphic tails (燕尾/撇锋) and dots are a few hundred pixels, so the uniform RGB term
+    barely sees them; this term is normalized over that region only. GT-ink pixels weigh
+    `missing_k` (truncated tails and dropped dots are the observed failure). support: bool
+    [B,1,H,W] lower glyph. Returns [B].
+    """
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        gt_gray = linear_gray01(target.detach(), clamp=True)
+        ink = (gt_gray < 0.5).cpu().numpy()[:, 0]
+        region = torch.from_numpy(np.stack([terminal_region(m, radius=radius) for m in ink]))
+        region = region.to(pred.device)[:, None] & support.bool()
+        gray = linear_gray01(pred, clamp=False)
+        err = F.smooth_l1_loss(gray, gt_gray, reduction="none", beta=beta)
+        w = torch.where(gt_gray < 0.5, float(missing_k), 1.0) * region
+        n = region.sum(dim=(1, 2, 3)).float()
+        value = (err * w).sum(dim=(1, 2, 3)) / (n + EPS)
         return torch.where(n >= float(min_pixels), value, gray.new_zeros(()))
 
 

@@ -9,6 +9,7 @@ from util.pen_loss import (
     pixel_domain,
     skeleton_recall_loss,
     smooth_multiscale_edge_loss,
+    terminal_detail_loss,
     uniform_rgb_loss,
     vgg_content_per_sample,
     vgg_style_per_sample,
@@ -147,6 +148,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     skel_w = float(getattr(model, "skeleton_weight", 0.0))
     content_w = float(getattr(model, "content_weight", 0.0))
     tol_w = float(getattr(model, "tolerance_weight", 0.0))
+    term_w = float(getattr(model, "terminal_weight", 0.0))
     disc = get_discriminator(model)
     adv_on = disc is not None and (
         bool(adv_active) if adv_active is not None else float(getattr(model, "adv_weight", 0.0)) > 0
@@ -161,6 +163,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     skel_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     content_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     tol_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    term_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     adv_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     bf_eligible = [False] * n
     domains = [None] * n
@@ -222,6 +225,12 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
             )[0]
         if tol_w > 0:
             tol_list[i] = blur_pyramid_loss(pg, gt_l, aux_sup)[0]
+        if term_w > 0:
+            term_list[i] = terminal_detail_loss(
+                pg, gt_l, aux_sup,
+                radius=int(getattr(model, "terminal_radius", 6)),
+                missing_k=float(getattr(model, "terminal_missing_k", 2.0)),
+            )[0]
         if adv_on:
             if image is None:
                 raise ValueError("adversarial term needs batch['_image']")
@@ -263,7 +272,31 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
         torch.stack(content_list),
         torch.stack(tol_list),
         torch.stack(adv_list),
+        torch.stack(term_list),
     )
+
+
+def hard_sample_weights(model, keys, modes, losses):
+    """Online hard-sample weights from a per-(record, mode) EMA of the detached RGB loss.
+
+    w = clamp((ema / mode_mean) ** gamma, lo, hi), read before this step's EMA update; records not
+    seen yet get 1. gamma=0 disables. State is per process (each DDP rank sees its own shard).
+    """
+    gamma = float(getattr(model, "hard_gamma", 0.0))
+    if gamma <= 0 or keys is None:
+        return None
+    ema = model.__dict__.setdefault("_hard_ema", {})
+    lo, hi = float(getattr(model, "hard_min", 0.5)), float(getattr(model, "hard_max", 2.0))
+    out = []
+    for k, m, v in zip(keys, modes, losses.tolist()):
+        pool = [x for (_, mm), x in ema.items() if mm == m]
+        key = (k, m)
+        w = 1.0
+        if key in ema and pool:
+            w = min(hi, max(lo, (ema[key] / (sum(pool) / len(pool))) ** gamma))
+        ema[key] = v if key not in ema else 0.7 * ema[key] + 0.3 * v
+        out.append(w)
+    return losses.new_tensor(out, dtype=torch.float32)
 
 
 def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums=None):
@@ -277,10 +310,11 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
     """
     adv_weight = adv_schedule(model, epoch)
     (rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains, skel_ps, content_ps, tol_ps,
-     adv_ps) = per_sample_losses(model, pred, target, mask, valid, batch, adv_active=adv_weight > 0)
+     adv_ps, term_ps) = per_sample_losses(model, pred, target, mask, valid, batch, adv_active=adv_weight > 0)
     skel_weight = float(getattr(model, "skeleton_weight", 0.0))
     content_weight = float(getattr(model, "content_weight", 0.0))
     tol_weight = float(getattr(model, "tolerance_weight", 0.0))
+    term_weight = float(getattr(model, "terminal_weight", 0.0))
     modes = batch["mode"]
     n = len(pred)
     _, edge_weight = model.get_dynamic_loss_weights(epoch)
@@ -321,6 +355,12 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
             [bf_coeff if elig else 0.0 for elig in bf_eligible], dtype=torch.float32
         )
 
+    if model.training:
+        hard_w = hard_sample_weights(model, batch.get("sample_key"), modes, rgb_ps.detach())
+        if hard_w is not None:
+            base_w = base_w * hard_w
+            bf_w = bf_w * hard_w
+
     parts = (
         (base_w * rgb_ps).sum(),
         (base_w * (style_weight * style_ps)).sum(),
@@ -330,6 +370,7 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         (base_w * (content_weight * content_ps)).sum(),
         (base_w * (tol_weight * tol_ps)).sum(),
         (base_w * (adv_weight * adv_ps)).sum(),
+        (base_w * (term_weight * term_ps)).sum(),
     )
     loss = sum(parts)
     if part_sums is not None:

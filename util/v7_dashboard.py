@@ -8,7 +8,7 @@ from PIL import Image
 from tensorboard.compat.proto.summary_pb2 import Summary
 from torch.utils.tensorboard import SummaryWriter
 
-PARTS = ("RGB", "VGG Style", "Edge", "Local BF", "Skeleton", "Content", "Tolerance", "Adversarial")
+PARTS = ("RGB", "VGG Style", "Edge", "Local BF", "Skeleton", "Content", "Tolerance", "Adversarial", "Terminal")
 TRAIN_SLOTS = 128
 TRAIN_TAG = "train_samples/sample"
 HISTORICAL_L1 = "historical/L1"
