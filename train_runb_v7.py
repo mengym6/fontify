@@ -87,6 +87,8 @@ ARCH = "vit_base_patch16_input896x448_win_dec64_8glb_sl1"
 MODE_CYCLES = {
     "bf70": DEFAULT_MODE_CYCLE,
     "full40": ("BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "JT", "BF", "FULL"),
+    "full50": ("BF", "FULL", "JT", "FULL", "BF", "FULL", "BF", "JT", "FULL", "FULL"),
+    "full60": ("FULL", "BF", "FULL", "JT", "FULL", "FULL", "BF", "FULL", "JT", "FULL"),
 }
 
 
@@ -172,6 +174,9 @@ def generator(args, state=None):
         model.load_state_dict(state, strict=True)
     teacher = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True, bf_only=True)
     model = configure_v7(model, teacher)
+    model.style_weight = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
+    model.edge_weight_final = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
+    model.bf_weight_final = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
     model.mode_weights = mode_ratios(mode_cycle(args))
     model.skeleton_weight = float(getattr(args, "skeleton_weight", 0.0))
     model.skeleton_tube_radius = int(getattr(args, "skeleton_tube_radius", 1))
@@ -293,7 +298,7 @@ def samples_to(batch, device):
 
 
 @torch.no_grad()
-def validate(raw, loader, device, epoch, world):
+def validate(raw, loader, device, epoch, world, *, render_cards=True):
     """One full-mask prediction for historical L1, v7.3 objective & FG/BG/IoU/BF diagnostics."""
     raw.eval()
     # [l1_bf_sum, n_bf_hist, l1_jt_sum, n_jt_hist, calls]
@@ -408,7 +413,7 @@ def validate(raw, loader, device, epoch, world):
 
         for i, index in enumerate(batch["fixed_index"].tolist()):
             sl = slice(i, i + 1)
-            shown = index in range(0, 80, 2)
+            shown = render_cards and (index in range(0, 80, 2))
             capture = [] if shown else None
             flags = batch["has_bf"][sl].to(device).bool()
             if flags.item():
@@ -502,15 +507,31 @@ def empty_partial():
 
 
 def fit(args, rank, world, device):
+    eb = int(getattr(args, "effective_batch", 64))
+    wd = float(getattr(args, "weight_decay", 0.1))
+    ld = float(getattr(args, "layer_decay", 0.8))
+    clip_grad = float(getattr(args, "clip_grad", 3.0))
+    style_w = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
+    edge_w = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
+    bf_w = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
     if (
-        min(args.batch_size, args.epochs) < 1
+        min(args.batch_size, args.epochs, eb) < 1
         or args.save_every_updates < 0
         or args.skeleton_tube_radius < 0
         or args.author_balance_power < 0
-        or 64 % (world * args.batch_size)
+        or wd < 0
+        or not (0.0 < ld <= 1.0)
+        or clip_grad < 0
+        or min(style_w, edge_w, bf_w) < 0
+        or not (0 <= args.train_preview_count <= TRAIN_SLOTS)
+        or eb % (world * args.batch_size)
     ):
-        raise ValueError("invalid batch/epochs/skeleton_tube_radius/author_balance_power setting")
-    accum = 64 // (world * args.batch_size)
+        raise ValueError(
+            "invalid batch/effective_batch/epochs/decay/clip/loss-weight/preview setting"
+        )
+    if getattr(args, "no_save_last", False) and (args.resume or args.save_every_updates > 0):
+        raise ValueError("--no-save-last cannot be combined with --resume or --save-every-updates")
+    accum = eb // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
     signature = dict(
@@ -521,19 +542,19 @@ def fit(args, rank, world, device):
         smooth_l1_beta=SMOOTH_L1_BETA,
         f2_extra_ink_weight=GLOBAL_RGB_EXTRA_WEIGHT,
         style_scope="yingxu124_full_raw_canvas",
-        style_weight=STYLE_WEIGHT_FINAL,
+        style_weight=style_w,
         edge_formulation="stride1_adjdiff_ms_1_3_5",
         edge_beta=EDGE_BETA,
         edge_scales=list(EDGE_SCALES),
         edge_scale_weights=list(EDGE_SCALE_WEIGHTS),
         edge_warmup_epochs=EDGE_WARMUP_EPOCHS,
         edge_warmup_duration=EDGE_WARMUP_DURATION,
-        edge_weight_final=EDGE_WEIGHT_FINAL,
+        edge_weight_final=edge_w,
         bf_local_reduction="window_conditional_active_full_area_asym_norm",
         bf_norm_mode=BF_NORM_MODE,
         bf_warmup_epochs=BF_WARMUP_EPOCHS,
         bf_warmup_duration=BF_WARMUP_DURATION,
-        bf_weight_final=BF_WEIGHT_FINAL,
+        bf_weight_final=bf_w,
         bf_extra_defect_weight=BF_EXTRA_DEFECT_WEIGHT,
         bf_missing_defect_weight=BF_MISSING_DEFECT_WEIGHT,
         bf_min_support_pixels=BF_MIN_SUPPORT_PIXELS,
@@ -559,7 +580,7 @@ def fit(args, rank, world, device):
         input_tokens_lrd_layer0=True,
         bf16_grad_scaler_enabled=False,
         batch_size=args.batch_size,
-        effective_batch=64,
+        effective_batch=eb,
         epochs=args.epochs,
         seed=args.seed,
         world_size=world,
@@ -570,6 +591,12 @@ def fit(args, rank, world, device):
         warmup_epochs=args.warmup_epochs,
         min_lr=args.min_lr,
     )
+    if wd != 0.1:
+        signature["weight_decay"] = wd
+    if ld != 0.8:
+        signature["layer_decay"] = ld
+    if clip_grad != 3.0:
+        signature["clip_grad"] = clip_grad
     if float(args.author_balance_power) > 0.0:
         signature["author_balance_power"] = float(args.author_balance_power)
     if args.terminal_weight > 0:
@@ -585,27 +612,27 @@ def fit(args, rank, world, device):
         (out / "epochs").mkdir()
         (out / "hparams.json").write_text(
             json.dumps(
-                dict(
+                {
                     **signature,
-                    optimizer="AdamW",
-                    bf_mask_regions_per_glyph=BF_MASK_REGIONS,
-                    bf_short_glyph_policy="use_all_available",
-                    jt_training_preview=(
+                    "optimizer": "AdamW",
+                    "bf_mask_regions_per_glyph": BF_MASK_REGIONS,
+                    "bf_short_glyph_policy": "use_all_available",
+                    "jt_training_preview": (
                         "bf_only_inside_actual_pixel_mask"
                         if args.pixel_masking
                         else "bf_only_inside_actual_patch_mask"
                     ),
-                    mode_cycle=list(mode_cycle(args)),
-                    init_from=str(args.init_from) if args.init_from else None,
-                    betas=[0.9, 0.999],
-                    weight_decay=0.1,
-                    layer_decay=0.8,
-                    clip_grad=3.0,
-                    bf_extra_ink_weight=1.0,
-                    bf_defect_ink_weight=1.5,
-                    bf_overlap_policy="independent",
-                    data_commit="8ac368d4363c3f8127a5171d0d55d65b1a01246f",
-                ),
+                    "mode_cycle": list(mode_cycle(args)),
+                    "init_from": str(args.init_from) if args.init_from else None,
+                    "betas": [0.9, 0.999],
+                    "weight_decay": wd,
+                    "layer_decay": ld,
+                    "clip_grad": clip_grad,
+                    "bf_extra_ink_weight": 1.0,
+                    "bf_defect_ink_weight": 1.5,
+                    "bf_overlap_policy": "independent",
+                    "data_commit": "8ac368d4363c3f8127a5171d0d55d65b1a01246f",
+                },
                 indent=2,
             )
             + "\n"
@@ -644,7 +671,7 @@ def fit(args, rank, world, device):
         else raw
     )
     opt = torch.optim.AdamW(
-        param_groups_lrd(raw, 0.1, raw.no_weight_decay(), 0.8), lr=args.lr, betas=(0.9, 0.999)
+        param_groups_lrd(raw, wd, raw.no_weight_decay(), ld), lr=args.lr, betas=(0.9, 0.999)
     )
     optimizer_calls = [0]
 
@@ -660,7 +687,7 @@ def fit(args, rank, world, device):
         args.seed,
         mode_cycle=mode_cycle(args),
         microbatch_size=args.batch_size,
-        update_size=64,
+        update_size=eb,
         author_balance_power=args.author_balance_power,
     )
     progress = dict(next_epoch=0, updates=0, samples=0, generator_calls=0, best_val=float("inf"))
@@ -687,13 +714,13 @@ def fit(args, rank, world, device):
     try:
         for epoch in range(progress["next_epoch"], args.epochs):
             raw.train()
-            size = epoch_draw_count(epoch, len(train), 64)
+            size = epoch_draw_count(epoch, len(train), eb)
             sampler.begin(epoch, size)
             slots = (
                 train_slots(
                     sampler.plan, world, args.train_preview_count, microbatch_size=args.batch_size
                 )
-                if rank == 0
+                if rank == 0 and args.train_preview_count > 0
                 else {}
             )
             loader = make_loader(train, sampler.shard(rank, world), args, device, args.seed + epoch)
@@ -703,7 +730,7 @@ def fit(args, rank, world, device):
             d_mb_count = 0
             for step, batch in enumerate(loader):
                 if step % accum == 0:
-                    adjust_learning_rate(opt, epoch + (sampler.cursor + 32) / size, args)
+                    adjust_learning_rate(opt, epoch + (sampler.cursor + 0.5 * eb) / size, args)
                 update = (step + 1) % accum == 0
                 sync = model.no_sync() if world > 1 and not update else nullcontext()
                 im, gt, mask, valid = samples_to(batch, device)
@@ -724,7 +751,7 @@ def fit(args, rank, world, device):
                     scaler(
                         loss,
                         opt,
-                        clip_grad=3.0,
+                        clip_grad=clip_grad if clip_grad > 0 else None,
                         parameters=raw.parameters(),
                         update_grad=update,
                     )
@@ -775,7 +802,7 @@ def fit(args, rank, world, device):
                     opt.zero_grad(set_to_none=True)
                     if disc_active:
                         d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
-                    sampler.advance(64)
+                    sampler.advance(eb)
                     local["updates"] += optimizer_calls[0] - previous_calls
                     if (
                         args.save_every_updates
@@ -811,10 +838,12 @@ def fit(args, rank, world, device):
             loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
             if samples != size or sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
-            epoch_updates = size // 64
+            epoch_updates = size // eb
             train_loss = loss_sum / epoch_updates
             val_loader = make_loader(val, range(rank, len(val), world), args, device, args.seed)
-            val_stats, frames = validate(raw, val_loader, device, epoch, world)
+            val_stats, frames = validate(
+                raw, val_loader, device, epoch, world, render_cards=not getattr(args, "no_val_cards", False)
+            )
             progress["next_epoch"] = epoch + 1
             progress["samples"] += int(samples)
             progress["generator_calls"] += int(calls)
@@ -883,9 +912,10 @@ def fit(args, rank, world, device):
                     atomic_save(snapshot, out / f"checkpoint-epoch-{epoch:03d}.pth")
             local = empty_partial()
             gan_stats = [0.0, 0.0, 0.0, 0]
-            checkpoint(
-                out, raw, opt, scaler, sampler, signature, progress, local, device, rank, world
-            )
+            if not getattr(args, "no_save_last", False):
+                checkpoint(
+                    out, raw, opt, scaler, sampler, signature, progress, local, device, rank, world
+                )
     finally:
         if writer:
             writer.close()
@@ -906,6 +936,9 @@ def parser():
         "Local BF and Edge warmups disabled)",
     )
     p.add_argument("--mode-cycle", choices=sorted(MODE_CYCLES), default="bf70")
+    p.add_argument("--style-weight", type=float, default=STYLE_WEIGHT_FINAL)
+    p.add_argument("--edge-weight", type=float, default=EDGE_WEIGHT_FINAL)
+    p.add_argument("--bf-weight", type=float, default=BF_WEIGHT_FINAL)
     p.add_argument("--skeleton-weight", type=float, default=0.0)
     p.add_argument("--skeleton-tube-radius", type=int, default=1)
     p.add_argument("--author-balance-power", type=float, default=0.0)
@@ -925,6 +958,10 @@ def parser():
     p.add_argument("--lr", type=float, default=0.00195699)
     p.add_argument("--warmup-epochs", type=float, default=10)
     p.add_argument("--min-lr", type=float, default=0.0)
+    p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument("--layer-decay", type=float, default=0.8)
+    p.add_argument("--clip-grad", type=float, default=3.0)
+    p.add_argument("--effective-batch", type=int, default=64)
     p.add_argument(
         "--save-every-updates",
         type=int,
@@ -941,7 +978,17 @@ def parser():
         "--train-preview-count",
         type=int,
         default=TRAIN_SLOTS,
-        help="real rank-zero samples per epoch (1–128)",
+        help="real rank-zero samples per epoch (0–128; 0 disables training preview cards)",
+    )
+    p.add_argument(
+        "--no-val-cards",
+        action="store_true",
+        help="skip rendering 40 per-epoch validation PNG cards (scalars and metrics unchanged)",
+    )
+    p.add_argument(
+        "--no-save-last",
+        action="store_true",
+        help="skip writing 1.2 GB checkpoint-last.pth (keeps best-val-l1 and snapshot checkpoints)",
     )
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--workers", type=int, default=4)

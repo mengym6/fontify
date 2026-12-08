@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "project": "fontify_runb_v8_hpo",
+  "anchor": {
+    "name": "v8_ep79",
+    "init_from": "models/fontify-stroke-v8/checkpoint-best-val-l1.pth",
+    "init_from_sha256": "e84be6a08955bbe1d9c36a0c576e40c06a1780c345b71a1d3f5f625a7743c80f",
+    "target_benchmark": {
+      "name": "v8-cont50 ep49 (finalized Run B anchor)",
+      "all229_iou": 0.6132,
+      "all229_macro9_iou": 0.6321,
+      "all229_bf2": 0.4321,
+      "all229_sk_thin": 0.4464,
+      "all229_inkR": 0.9903,
+      "all229_j_hpo": 0.5567,
+      "select148_j_hpo": 0.5354,
+      "lockbox81_j_hpo": 0.5955
+    }
+  },
+  "data": {
+    "data_path": "fontdata_runb_reviewed",
+    "data_commit": "8ac368d4363c3f8127a5171d0d55d65b1a01246f",
+    "parent": "models/vit_base_font/checkpoint-14.pth",
+    "teacher": "stroke_extraction/weights_v3_ep30",
+    "val_split_file": "tools/hpo_v8/val_split_148_81.json"
+  },
+  "server": {
+    "ssh_host": "root@connect.nmb1.seetacloud.com",
+    "ssh_port": 36196,
+    "ssh_key": "~/.ssh/id_rsa_nopass",
+    "remote_cwd": "/root/autodl-tmp/fontify-stroke-v7",
+    "conda_env": "fontify",
+    "conda_hook": "/root/miniconda3/bin/conda",
+    "python": "/root/miniconda3/envs/fontify/bin/python",
+    "gpus": [0, 1],
+    "gpu_free_threshold_mib": 500
+  },
+  "fixed_args": {
+    "decoder": "progressive",
+    "batch_size": 2,
+    "workers": 4,
+    "skeleton_tube_radius": 1,
+    "author_balance_power": 0.0,
+    "adv_start_epoch": 1,
+    "adv_ramp_epochs": 2,
+    "disc_accum": 4,
+    "clip_grad": 3.0,
+    "terminal_weight": 0.0,
+    "hard_gamma": 0.0,
+    "spread_weight": 0.0
+  },
+  "defaults": {
+    "effective_batch": 64,
+    "lr": 0.0002,
+    "min_lr_ratio": 0.05,
+    "layer_decay": 0.8,
+    "weight_decay": 0.1,
+    "skeleton_weight": 0.3,
+    "content_weight": 0.6,
+    "tolerance_weight": 0.8,
+    "adv_weight": 0.1,
+    "disc_lr": 0.0002,
+    "style_weight": 14.73,
+    "bf_weight": 0.32,
+    "edge_weight": 0.5,
+    "mode_cycle": "full40"
+  },
+  "objective": {
+    "weights": {
+      "iou@0.5": 0.4,
+      "macro9_iou": 0.25,
+      "bF@2": 0.2,
+      "skRecall_w0-8": 0.15
+    },
+    "ink_deadzone": 0.02,
+    "ink_penalty": 0.5
+  },
+  "constraints": {
+    "inkR_min": 0.95,
+    "inkR_max": 1.03,
+    "mid_gray_max": 0.013,
+    "perim_ratio_max": 1.05,
+    "bf_match_rate_min": 0.94,
+    "d_loss_min": 0.4,
+    "d_loss_max": 2.2,
+    "require_d_real_gt_fake": true,
+    "max_author_drop": 0.015
+  },
+  "ep4_kill_switch": {
+    "enabled": true,
+    "check_epoch": 4,
+    "poll_seconds": 15,
+    "mid_gray_max": 0.035,
+    "inkR_min": 0.88,
+    "inkR_max": 1.12,
+    "d_loss_min": 0.25,
+    "d_loss_max": 2.35,
+    "val_l1_margin_over_anchor": 0.06
+  },
+  "waves": {
+    "stage0": {
+      "description": "Single-GPU sanity + 15-epoch full-cosine baseline control from v8 ep79",
+      "exec_mode": "single_gpu",
+      "epochs": 15,
+      "warmup_epochs": 2,
+      "n_train_eval": 0,
+      "reveal_lockbox": false,
+      "seed": 0,
+      "include_smoke_2ep": true
+    },
+    "wave1a": {
+      "description": "Factor Group 1: effective_batch x optimizer/regularization (stratified LHS)",
+      "exec_mode": "single_gpu",
+      "epochs": 15,
+      "warmup_epochs": 2,
+      "n_train_eval": 0,
+      "reveal_lockbox": false,
+      "seed": 0,
+      "n_trials": 10,
+      "sampler": "stratified_lhs",
+      "stratify_param": "effective_batch",
+      "space": {
+        "effective_batch": {"type": "choice", "values": [16, 32, 64, 128]},
+        "lr": {"type": "log_uniform", "low": 8e-5, "high": 5e-4},
+        "min_lr_ratio": {"type": "choice", "values": [0.01, 0.05, 0.15]},
+        "layer_decay": {"type": "uniform", "low": 0.65, "high": 0.92},
+        "weight_decay": {"type": "log_uniform", "low": 0.02, "high": 0.25}
+      }
+    },
+    "wave1b": {
+      "description": "Factor Group 2: multi-task loss balance & mode budget (LHS + adaptive TPE)",
+      "exec_mode": "single_gpu",
+      "epochs": 15,
+      "warmup_epochs": 2,
+      "n_train_eval": 0,
+      "reveal_lockbox": false,
+      "seed": 0,
+      "n_lhs": 8,
+      "n_tpe": 6,
+      "boundary_margin": 0.05,
+      "space": {
+        "skeleton_weight": {"type": "uniform", "low": 0.15, "high": 0.55},
+        "content_weight": {"type": "log_uniform", "low": 0.25, "high": 1.4},
+        "tolerance_weight": {"type": "uniform", "low": 0.3, "high": 1.5},
+        "adv_weight": {"type": "log_uniform", "low": 0.04, "high": 0.22},
+        "disc_lr": {"type": "choice", "values": [1e-4, 2e-4, 4e-4]},
+        "style_weight": {"type": "log_uniform", "low": 5.0, "high": 25.0},
+        "bf_weight": {"type": "uniform", "low": 0.15, "high": 0.55},
+        "mode_cycle": {"type": "choice", "values": ["full40", "full50", "full60"]}
+      }
+    },
+    "wave2": {
+      "description": "Full 50-epoch 2x4090 DDP promotion of diverse Top-4 finalists + lockbox reveal",
+      "exec_mode": "ddp2",
+      "epochs": 50,
+      "warmup_epochs": 3,
+      "snapshot_every": 25,
+      "n_train_eval": 229,
+      "reveal_lockbox": true,
+      "seed": 0,
+      "top_k": 4
+    },
+    "wave3": {
+      "description": "Multi-seed (seed 1, 2) confirmation on lockbox-verified Wave 2 winner",
+      "exec_mode": "ddp2",
+      "epochs": 50,
+      "warmup_epochs": 3,
+      "snapshot_every": 25,
+      "n_train_eval": 229,
+      "reveal_lockbox": true,
+      "seeds": [1, 2]
+    }
+  }
+}
