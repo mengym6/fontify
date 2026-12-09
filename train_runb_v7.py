@@ -898,8 +898,8 @@ def fit(args, rank, world, device):
         samples=0,
         generator_calls=0,
         best_val=float("inf"),
-        best_gen=float("-inf"),
-        best_gen_ema=float("-inf"),
+        best_gen=None,
+        best_gen_ema=None,
     )
     local = empty_partial()
     if saved:
@@ -912,8 +912,10 @@ def fit(args, rank, world, device):
             disc.load_state_dict(saved["discriminator"])
             opt_d.load_state_dict(saved["disc_optimizer"])
         progress = saved["progress"]
-        progress.setdefault("best_gen", float("-inf"))
-        progress.setdefault("best_gen_ema", float("-inf"))
+        for _gk in ("best_gen", "best_gen_ema"):
+            if progress.get(_gk) is not None and not math.isfinite(progress[_gk]):
+                progress[_gk] = None
+            progress.setdefault(_gk, None)
         shard = saved["shards"][rank]
         previous = shard["partial"]
         local.update(previous)
@@ -1113,13 +1115,13 @@ def fit(args, rank, world, device):
             best_gen = False
             best_gen_ema = False
             if use_gen_metric:
-                best_gen = val_stats["G_score"] > progress["best_gen"]
-                progress["best_gen"] = max(progress["best_gen"], val_stats["G_score"])
+                prev_g = progress.get("best_gen")
+                best_gen = prev_g is None or val_stats["G_score"] > prev_g
+                progress["best_gen"] = val_stats["G_score"] if best_gen else prev_g
                 if ema_val_stats is not None:
-                    best_gen_ema = ema_val_stats["G_score"] > progress["best_gen_ema"]
-                    progress["best_gen_ema"] = max(
-                        progress["best_gen_ema"], ema_val_stats["G_score"]
-                    )
+                    prev_ge = progress.get("best_gen_ema")
+                    best_gen_ema = prev_ge is None or ema_val_stats["G_score"] > prev_ge
+                    progress["best_gen_ema"] = ema_val_stats["G_score"] if best_gen_ema else prev_ge
             if rank == 0:
                 train_parts = (
                     parts_dict(x / epoch_updates for x in component_sums)
