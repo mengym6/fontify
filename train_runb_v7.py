@@ -407,7 +407,8 @@ def validate(
         lower = gt.shape[2] // 2
         pg, gt_l, v_l = pred[:, :, lower:], gt[:, :, lower:], valid[:, :, lower:].bool()
         rgb_ps = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
-        style_ps = vgg_style_per_sample(raw, pred, gt)
+        style_pred = torch.cat((gt[:, :, :lower], pg), dim=2)
+        style_ps = vgg_style_per_sample(raw, style_pred, gt)
         edge_ps = _edge_loss(
             raw,
             pg,
@@ -693,7 +694,7 @@ def fit(args, rank, world, device):
         rgb_reduction="per_sample_uniform_window_mean",
         smooth_l1_beta=SMOOTH_L1_BETA,
         f2_extra_ink_weight=GLOBAL_RGB_EXTRA_WEIGHT,
-        style_scope="yingxu124_full_raw_canvas",
+        style_scope="masked_composite_canvas",
         style_weight=style_w,
         edge_formulation="stride1_adjdiff_ms_1_3_5",
         edge_beta=EDGE_BETA,

@@ -32,7 +32,7 @@ def test_resume_checks_exact_84a07d3c_signature(monkeypatch, switches, changes):
     signature = dict(
         fixture="test", version="runb-v7.7-full-budget-9", sampler_version=2,
         rgb_reduction="per_sample_uniform_window_mean", smooth_l1_beta=0.01,
-        f2_extra_ink_weight=1., style_scope="yingxu124_full_raw_canvas", style_weight=14.73,
+        f2_extra_ink_weight=1., style_scope="masked_composite_canvas", style_weight=14.73,
         edge_formulation="stride1_adjdiff_ms_1_3_5", edge_beta=0.02, edge_scales=[1, 3, 5],
         edge_scale_weights=[0.35, 0.35, 0.30], edge_warmup_epochs=5, edge_warmup_duration=5,
         edge_weight_final=0.5, bf_local_reduction="window_conditional_active_full_area_asym_norm",

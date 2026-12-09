@@ -307,6 +307,52 @@ class TestRouteBRHSEDBReplay(unittest.TestCase):
         finally:
             v7l.vgg_style_per_sample = orig_style
 
+    def test_masked_style_zero_leak_grad_and_progressive_decoder_row_isolation(self):
+        # 1) Verify VGG Style gradient stays strictly zero outside masked domain in FULL mode.
+        class _DummyVGG(torch.nn.Module):
+            def forward(self, a, b, per_sample=True):
+                return (a - b).pow(2).mean(dim=(1, 2, 3))
+
+        m = _DummyModel()
+        m.vgg_loss = _DummyVGG()
+        configure_v7(m, _DummyTeacher())
+        m.style_weight = 14.73
+        m.edge_weight_final = 0.5
+        m.bf_weight_final = 0.0
+
+        pred = torch.zeros(1, 3, 64, 32, requires_grad=True)
+        target = torch.ones(1, 3, 64, 32)
+        mask = torch.zeros(1, 8, dtype=torch.bool)
+        mask[:, 4:] = True  # FULL mode: only lower half (y>=32) is masked
+        valid = torch.ones_like(target)
+        batch = {
+            "_image": target,
+            "mode": ["FULL"],
+            "has_bf": torch.tensor([True]),
+            "is_replay": torch.tensor([True]),
+            "win_mode_count": torch.tensor([1]),
+            "win_bf_active_count": torch.tensor([0]),
+        }
+        loss, _ = mixed_objective(m, pred, target, mask, valid, epoch=10, batch=batch)
+        (g,) = torch.autograd.grad(loss, pred)
+        self.assertEqual(float(g[:, :, :32].abs().max()), 0.0)
+        self.assertGreater(float(g[:, :, 32:].abs().max()), 0.0)
+
+        # 2) Verify ProgressiveDecoder upsamples upper/lower rows with zero cross-seam conv bleed.
+        try:
+            from models_train import ProgressiveDecoder
+        except ModuleNotFoundError:
+            return
+        dec = ProgressiveDecoder(in_dim=64, patch_size=4, start_dim=32, min_dim=16).eval()
+        x1 = torch.randn(1, 8, 4, 64)
+        x2 = x1.clone()
+        x2[:, 4:, :, :] += 5.0  # Perturb lower row only
+        with torch.no_grad():
+            y1 = dec(x1)
+            y2 = dec(x2)
+        torch.testing.assert_close(y1[:, :, :16], y2[:, :, :16], rtol=0.0, atol=0.0)
+        self.assertGreater(float((y1[:, :, 16:] - y2[:, :, 16:]).abs().max()), 0.0)
+
 
 class TestRouteEMetrics(unittest.TestCase):
     def test_shift_align_forgives_shift_but_catches_shrinkage(self):

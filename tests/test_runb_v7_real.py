@@ -93,9 +93,9 @@ def test_real_pretrained_generator_and_frozen_v3_on_all_routes():
                 (g,) = torch.autograd.grad(candidate, p)
             torch.testing.assert_close(loss, candidate, rtol=1e-6, atol=1e-6)
 
-            # Independent reference check across all 4 terms including YingXu124 full-canvas style.
+            # Independent reference check across all 4 terms including masked-composite style.
             _, edge_w = raw.get_dynamic_loss_weights(30)
-            style_ref = raw.style_weight * vgg_style_per_sample(raw, p, gt)[0]
+            style_ref = raw.style_weight * vgg_style_per_sample(raw, torch.where(area, p, gt.detach()), gt)[0]
             if mode == "BF":
                 rgb_ref = uniform_rgb_loss(p, gt, area & valid.bool(), beta=raw.smooth_l1_beta)
                 edge_ref = smooth_multiscale_edge_loss(

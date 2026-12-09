@@ -44,12 +44,13 @@ def card(batch, i, pred, domains, patch_size, *, caption="", large=False):
     def rgb(x):
         return np.rint(255 * rgb01(x[i : i + 1])[0].permute(1, 2, 0).cpu().numpy()).astype(np.uint8)
 
-    image, gt, gen = rgb(batch["image"]), rgb(batch["target"]), rgb(pred)
+    image, gt, raw_gen = rgb(batch["image"]), rgb(batch["target"]), rgb(pred)
     area = (
         pixel_domain(batch["mask"][i : i + 1], batch["target"][i : i + 1], patch_size)[0, 0]
         .cpu()
         .numpy()
     )
+    gen = np.where(area[..., None], raw_gen, gt)
     masked = gt.copy()
     masked[area] = (125, 145, 162)
     mode = batch.get("mode", ["FULL"] * len(pred))[i]

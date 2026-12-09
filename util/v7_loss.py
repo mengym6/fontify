@@ -181,8 +181,10 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     bf_norm_mode = getattr(model, "bf_norm_mode", BF_NORM_MODE)
     bf_active = float(getattr(model, "bf_weight_final", BF_WEIGHT_FINAL)) > 0
 
-    # Original YingXu124 VGG Style on raw full 896x448 canvas for ALL three modes.
-    style_ps = vgg_style_per_sample(model, pred, target)
+    # Composite unmasked pixels from GT before VGG Style so gradients stay strictly inside the
+    # masked reconstruction domain (preventing seam-bar cheating on the unmasked upper reference).
+    style_pred = torch.where(area, pred, target.detach())
+    style_ps = vgg_style_per_sample(model, style_pred, target)
     skel_w = float(getattr(model, "skeleton_weight", 0.0))
     content_w = float(getattr(model, "content_weight", 0.0))
     tol_w = float(getattr(model, "tolerance_weight", 0.0))

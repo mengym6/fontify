@@ -104,13 +104,24 @@ class ProgressiveDecoder(nn.Module):
 
     def forward(self, x, fp32_head=False):
         x = x.permute(0, 3, 1, 2).contiguous()
+        _, _, h, w = x.shape
+        split_rows = h == 2 * w
+        if split_rows:
+            # Upsample upper (reference) and lower (target) glyphs independently so 3x3 convs
+            # never cross the y=448 seam between stacked characters.
+            x = torch.cat((x[:, :, :w], x[:, :, w:]), dim=0)
         x = self.proj(x)
         for stage in self.up:
             x = stage(x)
         if fp32_head:
             with torch.autocast(device_type=x.device.type, enabled=False):
-                return self.head(x.float())
-        return self.head(x)
+                x = self.head(x.float())
+        else:
+            x = self.head(x)
+        if split_rows:
+            top, bot = x.chunk(2, dim=0)
+            x = torch.cat((top, bot), dim=2)
+        return x
 
 
 class PerceptualLoss(nn.Module):
@@ -889,9 +900,11 @@ class Fontify(nn.Module):
             if not torch.equal(supplied, full_mask):
                 raise ValueError("Full inference mask must cover the lower half")
         if f1_only or not getattr(self, "dual_view", False):
-            return self.forward_decoder(
+            pred = self.forward_decoder(
                 self.forward_encoder(imgs, tgts, full_mask)
             )
+            lower = tgts.shape[2] // 2
+            return torch.cat((tgts[:, :, :lower].to(dtype=pred.dtype), pred[:, :, lower:]), dim=2)
         prediction, _, _ = self._dual_full_prediction(imgs, tgts)
         return prediction
 
