@@ -191,14 +191,15 @@ class OfflineVGGPerceptual(nn.Module):
     @torch.no_grad()
     def per_sample_distance(self, pred_norm, gt_norm):
         """Return per-sample L1 distance across first 4 VGG19 blocks on ImageNet-normalized tensors."""
-        pred_f = pred_norm.float()
-        gt_f = gt_norm.float()
+        dev = next(self.vgg.parameters()).device
+        pred_f = pred_norm.to(device=dev, dtype=torch.float32)
+        gt_f = gt_norm.to(device=dev, dtype=torch.float32)
         if pred_f.shape[-1] > 224:
             pred_f = F.interpolate(pred_f, size=(224, 224), mode="bilinear", align_corners=False)
             gt_f = F.interpolate(gt_f, size=(224, 224), mode="bilinear", align_corners=False)
         feats_p = self.vgg.vgg(pred_f)[:4]
         feats_g = self.vgg.vgg(gt_f)[:4]
-        dists = torch.zeros(pred_f.shape[0], device=pred_f.device, dtype=torch.float32)
+        dists = torch.zeros(pred_f.shape[0], device=dev, dtype=torch.float32)
         for fp, fg in zip(feats_p, feats_g):
             dists = dists + (fp - fg).abs().mean(dim=(1, 2, 3))
         return (dists / len(feats_p)).cpu().tolist()
