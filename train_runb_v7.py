@@ -665,7 +665,7 @@ def fit(args, rank, world, device):
     accum = eb // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
-    train_chars = {r["character"] for r in train.pairs}
+    train_chars = {r["character"] for r in train.pairs} if train is not None else set()
     replay_ds = None
     if replay_path is not None:
         from data.rhsedb_dataset import MixedReplayDataset, MixedReplaySampler, RHSEDBReplayDataset
