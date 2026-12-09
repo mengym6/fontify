@@ -193,6 +193,13 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
         bool(adv_active) if adv_active is not None else float(getattr(model, "adv_weight", 0.0)) > 0
     )
     image = batch.get("_image")
+    is_replay_raw = batch.get("is_replay")
+    if is_replay_raw is None:
+        is_replay = [False] * n
+    elif torch.is_tensor(is_replay_raw):
+        is_replay = [bool(x) for x in is_replay_raw.tolist()]
+    else:
+        is_replay = [bool(x) for x in is_replay_raw]
     tube_radius = int(getattr(model, "skeleton_tube_radius", SKELETON_TUBE_RADIUS))
     content_layers = int(getattr(model, "content_layers", CONTENT_LAYERS))
 
@@ -275,14 +282,14 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
             )[0]
         if spread_w > 0:
             spread_list[i] = ink_spread_loss(pg, gt_l, aux_sup)[0]
-        if adv_on:
+        if adv_on and not is_replay[i]:
             if image is None:
                 raise ValueError("adversarial term needs batch['_image']")
             glyph = torch.where(aux_sup.expand_as(pg), pg, gt_l.detach())
             adv_list[i] = generator_adv_per_sample(disc, image[sl, :, lower:], glyph)[0]
 
         has_bf = batch["has_bf"][sl].to(p_raw.device).bool()
-        if bf_active and has_bf.item():
+        if bf_active and has_bf.item() and not is_replay[i]:
             bf_eligible[i] = True
             labels = teacher_row(batch, i)
             with torch.no_grad():
@@ -385,18 +392,44 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         win_bf_vals = [0] * n
 
     use_window = all(c > 0 for c in win_mode_vals)
+    replay_ratio = float(getattr(model, "replay_ratio", 0.0))
+    replay_mode_weights = getattr(model, "replay_mode_weights", {"BF": 0.5, "FULL": 0.5, "JT": 0.0})
+    is_replay_raw = batch.get("is_replay")
+    if is_replay_raw is None:
+        is_replay = [False] * n
+    elif torch.is_tensor(is_replay_raw):
+        is_replay = [bool(x) for x in is_replay_raw.tolist()]
+    else:
+        is_replay = [bool(x) for x in is_replay_raw]
     if use_window:
-        base_w = pred.new_tensor(
-            [world_size * float(mode_weights[m]) / c for m, c in zip(modes, win_mode_vals)],
-            dtype=torch.float32,
-        )
-        bf_w = pred.new_tensor(
-            [
-                (world_size * bf_weight / bc) if (elig and bc > 0) else 0.0
-                for elig, bc in zip(bf_eligible, win_bf_vals)
-            ],
-            dtype=torch.float32,
-        )
+        if replay_ratio > 0.0:
+            calli_scale = 1.0 - replay_ratio
+            base_w = pred.new_tensor(
+                [
+                    world_size * (replay_ratio * float(replay_mode_weights[m]) if r_flag else calli_scale * float(mode_weights[m])) / c
+                    for m, c, r_flag in zip(modes, win_mode_vals, is_replay)
+                ],
+                dtype=torch.float32,
+            )
+            bf_w = pred.new_tensor(
+                [
+                    (world_size * calli_scale * bf_weight / bc) if (elig and not r_flag and bc > 0) else 0.0
+                    for elig, bc, r_flag in zip(bf_eligible, win_bf_vals, is_replay)
+                ],
+                dtype=torch.float32,
+            )
+        else:
+            base_w = pred.new_tensor(
+                [world_size * float(mode_weights[m]) / c for m, c in zip(modes, win_mode_vals)],
+                dtype=torch.float32,
+            )
+            bf_w = pred.new_tensor(
+                [
+                    (world_size * bf_weight / bc) if (elig and bc > 0) else 0.0
+                    for elig, bc in zip(bf_eligible, win_bf_vals)
+                ],
+                dtype=torch.float32,
+            )
     else:
         base_w = pred.new_full((n,), 1.0 / n, dtype=torch.float32)
         n_active = sum(bf_eligible)

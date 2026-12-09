@@ -3,7 +3,7 @@ and native-resolution VGG content on the JT/FULL lower glyph."""
 
 import argparse
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import math
 import os
@@ -41,8 +41,14 @@ from util.pen_loss import (
     vgg_content_per_sample,
     vgg_style_per_sample,
 )
-from util.runb_data import fixed_counts, validation_files
+from util.runb_data import DATA_PROFILES, fixed_counts, validation_files
 from util.stroke_rgb_validation import rgb01
+from util.v8_gen_metrics import (
+    ModelEMA,
+    OfflineVGGPerceptual,
+    per_glyph_gen_metrics,
+    summarize_gen_metrics,
+)
 from util.v7_gan import (
     PatchDiscriminator,
     attach_discriminator,
@@ -87,6 +93,8 @@ ARCH = "vit_base_patch16_input896x448_win_dec64_8glb_sl1"
 # Named mode cycles. bf70 is the v7.4-v7.6 default; full40 moves budget from saturated BF to FULL.
 MODE_CYCLES = {
     "bf70": DEFAULT_MODE_CYCLE,
+    "bf60_jt20_full20": ("BF", "BF", "JT", "BF", "FULL", "BF", "BF", "JT", "BF", "FULL"),
+    "bf50_jt20_full30": ("BF", "FULL", "JT", "BF", "BF", "FULL", "BF", "JT", "BF", "FULL"),
     "full100": ("FULL",),
     "bf50_full50": ("BF", "FULL"),
     "full40": ("BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "JT", "BF", "FULL"),
@@ -103,8 +111,16 @@ def mode_ratios(cycle):
     return {m: cycle.count(m) / len(cycle) for m in ("BF", "JT", "FULL")}
 
 
+def data_profile(args):
+    name = getattr(args, "data_profile", "reviewed_229")
+    if name not in DATA_PROFILES:
+        raise ValueError(f"unknown data profile: {name}")
+    return name, DATA_PROFILES[name]
+
+
 def check_inputs(args):
     root = args.data_path
+    _, profile = data_profile(args)
     train_file = root / "train_json_dual_complete/train_dual.json"
     fixed = root / "val_pairs_fixed_clean.json"
     val_files = validation_files(root)
@@ -123,15 +139,23 @@ def check_inputs(args):
         stamp["target_cache_sha256"],
         stamp["teacher_sha256"],
         stamp["parent_sha256"],
-    ) != (TRAIN_SHA, VAL_SHA, (133, 96), CACHE_SHA, V3_TEACHER_SHA256, RGB_PARENT_SHA256):
+    ) != (
+        profile["train_sha256"],
+        profile["val_sha256"],
+        profile["fixed_counts"],
+        profile["cache_sha256"],
+        V3_TEACHER_SHA256,
+        RGB_PARENT_SHA256,
+    ):
         raise ValueError(
-            "v7 requires the reviewed split, original RGB ep14 and frozen v3 epoch-30 teacher"
+            "dataset split, RGB ep14 parent, or frozen v3 epoch-30 teacher does not match profile"
         )
     return train_file, val_files, fixed, stamp
 
 
 def datasets(args, train_file, val_files, fixed):
     root = args.data_path
+    _, profile = data_profile(args)
     mask = MaskingGenerator((56, 28), 784, max_num_patches=392)
     cache = root / "dual_targets_complete"
     train = V7TrainDataset(
@@ -142,14 +166,18 @@ def datasets(args, train_file, val_files, fixed):
         augment_bf=not args.no_bf_augment,
         color_jitter=args.bf_color_jitter,
         pixel_masking=args.pixel_masking,
+        augment_all_modes=bool(getattr(args, "augment_all_modes", False)),
+        augment_shift=float(getattr(args, "augment_shift", 0.05)),
+        augment_scale=float(getattr(args, "augment_scale", 0.10)),
+        independent_row_augment=bool(getattr(args, "independent_row_augment", False)),
+        no_self_pair=bool(getattr(args, "no_self_pair", False)),
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
     )
     if (
-        Counter(r["pool_type"] for r in train.pairs)
-        != {"dual": 617, "bf_only": 263, "jt_only": 193}
-        or len(val) != 229
+        Counter(r["pool_type"] for r in train.pairs) != profile["train_pools"]
+        or len(val) != profile["val_len"]
     ):
         raise ValueError("wrong v7 training or fixed validation population")
     return train, val
@@ -159,7 +187,10 @@ def generator(args, state=None):
     import models_train
 
     decoder_type = getattr(args, "decoder", "linear")
-    model = getattr(models_train, ARCH)(dual_view=False, decoder_type=decoder_type)
+    drop_path_rate = float(getattr(args, "drop_path", 0.1))
+    model = getattr(models_train, ARCH)(
+        dual_view=False, decoder_type=decoder_type, drop_path_rate=drop_path_rate
+    )
     if state is None:
         state = read_rgb_checkpoint(args.parent)["model"]
     if decoder_type == "progressive" and not any(
@@ -218,7 +249,9 @@ def atomic_save(value, path):
     tmp.replace(path)
 
 
-def checkpoint(output, raw, opt, scaler, sampler, signature, progress, local, device, rank, world):
+def checkpoint(
+    output, raw, opt, scaler, sampler, signature, progress, local, device, rank, world, ema=None
+):
     shard = dict(
         partial=local,
         cpu_rng=torch.get_rng_state(),
@@ -226,6 +259,9 @@ def checkpoint(output, raw, opt, scaler, sampler, signature, progress, local, de
     )
     shards = gather(shard, world)
     if rank == 0:
+        extra = gan_state(raw)
+        if ema is not None:
+            extra["ema"] = ema.state_dict()
         atomic_save(
             dict(
                 version=VERSION,
@@ -242,7 +278,7 @@ def checkpoint(output, raw, opt, scaler, sampler, signature, progress, local, de
                 scaler=scaler.state_dict(),
                 progress=progress,
                 shards=shards,
-                **gan_state(raw),
+                **extra,
             ),
             output / "checkpoint-last.pth",
         )
@@ -305,8 +341,19 @@ def samples_to(batch, device):
 
 
 @torch.no_grad()
-def validate(raw, loader, device, epoch, world, *, render_cards=True):
-    """One full-mask prediction for historical L1, v7.3 objective & FG/BG/IoU/BF diagnostics."""
+def validate(
+    raw,
+    loader,
+    device,
+    epoch,
+    world,
+    *,
+    render_cards=True,
+    expected_counts=(133, 96),
+    compute_gen_metrics=False,
+    train_chars=None,
+):
+    """One full-mask prediction for historical L1, v7.3 objective & optional Route-E G_score."""
     raw.eval()
     # [l1_bf_sum, n_bf_hist, l1_jt_sum, n_jt_hist, calls]
     sums = torch.zeros(5, device=device, dtype=torch.float64)
@@ -316,6 +363,8 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
     #  pred_ink_px, gt_ink_px, mid_gray_px, valid_px]
     diag = torch.zeros(10, device=device, dtype=torch.float64)
     frames = {}
+    gen_rows = []
+    vgg_perc = OfflineVGGPerceptual(raw.vgg_loss) if compute_gen_metrics else None
 
     beta = float(getattr(raw, "smooth_l1_beta", SMOOTH_L1_BETA))
     edge_beta = float(getattr(raw, "edge_beta", EDGE_BETA))
@@ -404,6 +453,15 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
         mid_g = (pr_gray >= 0.15) & (pr_gray <= 0.85)
         q = v_l.all(dim=1)
         err01 = (pr01 - gt01).abs().mean(dim=1)
+        vgg_dists = (
+            vgg_perc.per_sample_distance(pg, gt_l) if vgg_perc is not None else [None] * len(pred)
+        )
+        batch_gen_rows = [None] * len(pred)
+        if compute_gen_metrics:
+            pg_np = pr_gray.cpu().numpy()
+            gg_np = gt_gray.cpu().numpy()
+            pr_rgb_np = pr01.permute(0, 2, 3, 1).cpu().numpy()
+            gt_rgb_np = gt01.permute(0, 2, 3, 1).cpu().numpy()
         for i in range(len(pred)):
             qi = q[i]
             fg_m = qi & gm[i]
@@ -418,6 +476,23 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
             diag[7] += (gm[i] & qi).double().sum()
             diag[8] += (mid_g[i] & qi).double().sum()
             diag[9] += qi.double().sum()
+            if compute_gen_metrics:
+                tpath = batch["target_path"][i]
+                folder = Path(tpath).parts[3]
+                author = folder[:-2] if folder.endswith(("BF", "JT")) else folder
+                g_row = dict(
+                    index=int(batch["fixed_index"][i]),
+                    author=author,
+                    character=Path(tpath).stem.rstrip("0123456789") or Path(tpath).stem,
+                    target_path=tpath,
+                    has_bf=bool(batch["has_bf"][i]),
+                )
+                g_row.update(
+                    per_glyph_gen_metrics(
+                        pg_np[i], gg_np[i], pr_rgb_np[i], gt_rgb_np[i], vgg_dist=vgg_dists[i]
+                    )
+                )
+                batch_gen_rows[i] = g_row
 
         for i, index in enumerate(batch["fixed_index"].tolist()):
             sl = slice(i, i + 1)
@@ -452,6 +527,12 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
                 if getattr(d, "bf_counts", None) is not None:
                     diag[4] += d.bf_counts[0, 0].double()
                     diag[5] += d.bf_counts[0, 1].double()
+                    if compute_gen_metrics and batch_gen_rows[i] is not None:
+                        m_cnt, t_cnt = d.bf_counts[0].tolist()
+                        batch_gen_rows[i]["bf_matched_count"] = int(m_cnt)
+                        batch_gen_rows[i]["bf_total_refs"] = int(t_cnt)
+            if compute_gen_metrics and batch_gen_rows[i] is not None:
+                gen_rows.append(batch_gen_rows[i])
             if shown:
                 frames[index] = validation_card(
                     batch, i, pred, raw.stroke_regions, raw.patch_size, epoch, captured=capture
@@ -463,9 +544,10 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
         dist.all_reduce(diag)
         dist.all_reduce(aux_acc)
     shards = gather(frames, world)
+    gen_shards = gather(gen_rows, world) if compute_gen_metrics else None
     bf_sum, bf_n, jt_sum, jt_n, calls = sums.tolist()
-    if (bf_n, jt_n) != (133, 96):
-        raise ValueError(f"fixed validation evaluated BF={bf_n}, JT={jt_n}")
+    if (bf_n, jt_n) != expected_counts:
+        raise ValueError(f"fixed validation evaluated BF={bf_n}, JT={jt_n}, expected {expected_counts}")
     if not all(map(math.isfinite, (bf_sum, jt_sum))):
         raise FloatingPointError("nonfinite fixed validation loss")
     total_n = bf_n + jt_n
@@ -502,6 +584,18 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
         objective=objective,
         components=parts_dict(val_parts),
     )
+    if compute_gen_metrics:
+        g_score_val = 0.0
+        if gen_shards is not None:
+            all_rows = [r for shard_rows in gen_shards for r in shard_rows]
+            gen_summary = summarize_gen_metrics(all_rows, train_chars=train_chars)
+            stats["G_score"] = gen_summary["G_score"]
+            stats["gen_summary"] = gen_summary
+            g_score_val = float(gen_summary["G_score"])
+        if world > 1:
+            g_tensor = torch.tensor([g_score_val], dtype=torch.float64, device=device)
+            dist.broadcast(g_tensor, src=0)
+            stats["G_score"] = float(g_tensor.item())
     return stats, (
         {i: frame for d in shards for i, frame in d.items()} if shards is not None else {}
     )
@@ -532,6 +626,18 @@ def fit(args, rank, world, device):
     bf_source = getattr(args, "bf_source", "teacher")
     edge_mode = getattr(args, "edge_mode", "smooth_ms")
     sampler_mode = getattr(args, "sampler_mode", "v2")
+    profile_name, profile = data_profile(args)
+    drop_path = float(getattr(args, "drop_path", 0.1))
+    ema_decay = float(getattr(args, "ema_decay", 0.0))
+    replay_path = getattr(args, "replay_path", None)
+    replay_ratio = float(getattr(args, "replay_ratio", 0.0))
+    replay_bf_fraction = float(getattr(args, "replay_bf_fraction", 0.5))
+    val_metric = getattr(args, "val_metric", "val_l1")
+    augment_all_modes = bool(getattr(args, "augment_all_modes", False))
+    augment_shift = float(getattr(args, "augment_shift", 0.05))
+    augment_scale = float(getattr(args, "augment_scale", 0.10))
+    independent_row_augment = bool(getattr(args, "independent_row_augment", False))
+    no_self_pair = bool(getattr(args, "no_self_pair", False))
     if (
         min(args.batch_size, args.epochs, eb) < 1
         or args.save_every_updates < 0
@@ -540,6 +646,10 @@ def fit(args, rank, world, device):
         or wd < 0
         or not (0.0 < ld <= 1.0)
         or clip_grad < 0
+        or not (0.0 <= drop_path < 1.0)
+        or not (0.0 <= ema_decay < 1.0)
+        or not (0.0 <= replay_ratio < 1.0)
+        or not (0.0 <= replay_bf_fraction <= 1.0)
         or min(style_w, edge_w, bf_w) < 0
         or not all(math.isfinite(k) and k >= 0 for k in (extra_k, missing_k))
         or not (0 <= args.train_preview_count <= TRAIN_SLOTS)
@@ -548,11 +658,29 @@ def fit(args, rank, world, device):
         raise ValueError(
             "invalid batch/effective_batch/epochs/decay/clip/loss-weight/preview setting"
         )
+    if (replay_ratio > 0.0) != (replay_path is not None):
+        raise ValueError("--replay-path and --replay-ratio (> 0) must be specified together")
     if getattr(args, "no_save_last", False) and (args.resume or args.save_every_updates > 0):
         raise ValueError("--no-save-last cannot be combined with --resume or --save-every-updates")
     accum = eb // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
+    train_chars = {r["character"] for r in train.pairs}
+    replay_ds = None
+    if replay_path is not None:
+        from data.rhsedb_dataset import MixedReplayDataset, MixedReplaySampler, RHSEDBReplayDataset
+
+        replay_ds = RHSEDBReplayDataset(
+            replay_path,
+            augment_all_modes=augment_all_modes or (not args.no_bf_augment),
+            augment_shift=augment_shift,
+            augment_scale=augment_scale,
+            independent_row_augment=independent_row_augment,
+            pixel_masking=args.pixel_masking,
+        )
+        train_source = MixedReplayDataset(train, replay_ds)
+    else:
+        train_source = train
     signature = dict(
         **files[3],
         version=VERSION,
@@ -631,6 +759,30 @@ def fit(args, rank, world, device):
         signature.update(hard_gamma=args.hard_gamma, hard_clamp=[0.5, 2.0], hard_ema=0.3)
     if args.spread_weight > 0:
         signature.update(spread_weight=args.spread_weight, spread_light=0.8)
+    if profile_name != "reviewed_229":
+        signature["data_profile"] = profile_name
+    if augment_all_modes:
+        signature.update(
+            augment_all_modes=True,
+            augment_shift=augment_shift,
+            augment_scale=augment_scale,
+        )
+    if independent_row_augment:
+        signature["independent_row_augment"] = True
+    if no_self_pair:
+        signature["no_self_pair"] = True
+    if drop_path != 0.1:
+        signature["drop_path"] = drop_path
+    if ema_decay > 0.0:
+        signature["ema_decay"] = ema_decay
+    if replay_ds is not None:
+        signature.update(
+            replay_ratio=replay_ratio,
+            replay_bf_fraction=replay_bf_fraction,
+            replay_records=len(replay_ds),
+        )
+    if val_metric != "val_l1":
+        signature["val_metric"] = val_metric
     out = args.output
     if not args.resume and rank == 0:
         out.mkdir(parents=True, exist_ok=False)
@@ -676,6 +828,7 @@ def fit(args, rank, world, device):
         init_state = init["model"]
         del init
     raw = generator(args, saved["model"] if saved else init_state).to(device)
+    ema = ModelEMA(raw, ema_decay) if ema_decay > 0.0 else None
     disc = opt_d = None
     if args.adv_weight > 0:
         disc = PatchDiscriminator().to(device)
@@ -706,26 +859,56 @@ def fit(args, rank, world, device):
     opt.register_step_post_hook(count_update)
     # Disable redundant FP16 GradScaler under bfloat16/CPU while keeping grad clipping & norm count.
     scaler = NativeScalerWithGradNormCount(enabled=False)
-    sampler = ModeSampler(
-        train.pairs,
-        train.weights,
-        args.seed,
-        mode_cycle=mode_cycle(args),
-        microbatch_size=args.batch_size,
-        update_size=eb,
-        author_balance_power=args.author_balance_power,
-        sampler_mode=sampler_mode,
+    if replay_ds is not None:
+        sampler = MixedReplaySampler(
+            train.pairs,
+            train.weights,
+            replay_ds.records,
+            seed=args.seed,
+            mode_cycle=mode_cycle(args),
+            microbatch_size=args.batch_size,
+            update_size=eb,
+            author_balance_power=args.author_balance_power,
+            sampler_mode=sampler_mode,
+            replay_ratio=replay_ratio,
+            replay_bf_fraction=replay_bf_fraction,
+        )
+        raw.replay_ratio = sampler.effective_replay_ratio
+        raw.replay_mode_weights = sampler.replay_mode_weights
+    else:
+        sampler = ModeSampler(
+            train.pairs,
+            train.weights,
+            args.seed,
+            mode_cycle=mode_cycle(args),
+            microbatch_size=args.batch_size,
+            update_size=eb,
+            author_balance_power=args.author_balance_power,
+            sampler_mode=sampler_mode,
+        )
+        raw.replay_ratio = 0.0
+    progress = dict(
+        next_epoch=0,
+        updates=0,
+        samples=0,
+        generator_calls=0,
+        best_val=float("inf"),
+        best_gen=float("-inf"),
+        best_gen_ema=float("-inf"),
     )
-    progress = dict(next_epoch=0, updates=0, samples=0, generator_calls=0, best_val=float("inf"))
     local = empty_partial()
     if saved:
         sampler.load_state_dict(saved["sampler"])
         opt.load_state_dict(saved["optimizer"])
         scaler.load_state_dict(saved["scaler"])
+        if ema is not None and "ema" in saved:
+            ema.load_state_dict(saved["ema"])
         if disc is not None:
             disc.load_state_dict(saved["discriminator"])
             opt_d.load_state_dict(saved["disc_optimizer"])
         progress = saved["progress"]
+        progress.setdefault("best_gen", float("-inf"))
+        progress.setdefault("best_gen_ema", float("-inf"))
         shard = saved["shards"][rank]
         previous = shard["partial"]
         local.update(previous)
@@ -749,7 +932,7 @@ def fit(args, rank, world, device):
                 if rank == 0 and args.train_preview_count > 0
                 else {}
             )
-            loader = make_loader(train, sampler.shard(rank, world), args, device, args.seed + epoch)
+            loader = make_loader(train_source, sampler.shard(rank, world), args, device, args.seed + epoch)
             opt.zero_grad(set_to_none=True)
             if opt_d is not None:
                 opt_d.zero_grad(set_to_none=True)
@@ -785,7 +968,18 @@ def fit(args, rank, world, device):
                     )
                 disc_active = disc_is_active(disc, epoch, args.adv_start_epoch)
                 if disc_active:
-                    rows = [i for i, m in enumerate(batch["mode"]) if m != "BF"]
+                    is_rep_raw = batch.get("is_replay")
+                    if is_rep_raw is None:
+                        is_rep_flags = [False] * len(batch["mode"])
+                    elif torch.is_tensor(is_rep_raw):
+                        is_rep_flags = [bool(x) for x in is_rep_raw.tolist()]
+                    else:
+                        is_rep_flags = [bool(x) for x in is_rep_raw]
+                    rows = [
+                        i
+                        for i, (m, rep) in enumerate(zip(batch["mode"], is_rep_flags))
+                        if m != "BF" and not rep
+                    ]
                     if rows:
                         lower = gt.shape[2] // 2
                         sup = pixel_domain(mask, gt, raw.patch_size)[rows, :, lower:]
@@ -810,13 +1004,19 @@ def fit(args, rank, world, device):
                 for i in range(len(im)) if rank == 0 else ():
                     slot = slots.get(start + i)
                     if slot is not None:
+                        is_rep_i = bool(batch["is_replay"][i]) if "is_replay" in batch else False
                         caption = f"Epoch {epoch + 1:02d}   #{slot + 1}/{len(slots)}   |   "
-                        if batch["mode"][i] == "JT" and bf_w > 0 and bf_source == "teacher":
+                        if (
+                            not is_rep_i
+                            and batch["mode"][i] == "JT"
+                            and bf_w > 0
+                            and bf_source == "teacher"
+                        ):
                             blob = jt_training_card(
                                 batch, i, pred, raw.stroke_regions, raw.patch_size, caption
                             )
                         else:
-                            domains = regions[i] if bf_source == "teacher" else None
+                            domains = regions[i] if (bf_source == "teacher" and not is_rep_i) else None
                             blob = png(
                                 card(batch, i, pred, domains, raw.patch_size, caption=caption)
                             )
@@ -828,6 +1028,8 @@ def fit(args, rank, world, device):
                 local["samples"] += len(im)
                 local["generator_calls"] += 1
                 if update:
+                    if ema is not None:
+                        ema.update(raw)
                     opt.zero_grad(set_to_none=True)
                     if disc_active:
                         d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
@@ -850,6 +1052,7 @@ def fit(args, rank, world, device):
                             device,
                             rank,
                             world,
+                            ema=ema,
                         )
 
             epoch_totals = torch.tensor(
@@ -870,15 +1073,48 @@ def fit(args, rank, world, device):
             epoch_updates = size // eb
             train_loss = loss_sum / epoch_updates
             val_loader = make_loader(val, range(rank, len(val), world), args, device, args.seed)
+            use_gen_metric = val_metric == "gen_score"
             val_stats, frames = validate(
-                raw, val_loader, device, epoch, world, render_cards=not getattr(args, "no_val_cards", False)
+                raw,
+                val_loader,
+                device,
+                epoch,
+                world,
+                render_cards=not getattr(args, "no_val_cards", False),
+                expected_counts=profile["fixed_counts"],
+                compute_gen_metrics=use_gen_metric,
+                train_chars=train_chars,
             )
+            ema_val_stats = None
+            if ema is not None:
+                with ema.applied(raw):
+                    ema_val_stats, _ = validate(
+                        raw,
+                        val_loader,
+                        device,
+                        epoch,
+                        world,
+                        render_cards=False,
+                        expected_counts=profile["fixed_counts"],
+                        compute_gen_metrics=use_gen_metric,
+                        train_chars=train_chars,
+                    )
             progress["next_epoch"] = epoch + 1
             progress["samples"] += int(samples)
             progress["generator_calls"] += int(calls)
             progress["updates"] += local["updates"]
             best = val_stats["loss"] < progress["best_val"]
             progress["best_val"] = min(progress["best_val"], val_stats["loss"])
+            best_gen = False
+            best_gen_ema = False
+            if use_gen_metric:
+                best_gen = val_stats["G_score"] > progress["best_gen"]
+                progress["best_gen"] = max(progress["best_gen"], val_stats["G_score"])
+                if ema_val_stats is not None:
+                    best_gen_ema = ema_val_stats["G_score"] > progress["best_gen_ema"]
+                    progress["best_gen_ema"] = max(
+                        progress["best_gen_ema"], ema_val_stats["G_score"]
+                    )
             if rank == 0:
                 train_parts = (
                     parts_dict(x / epoch_updates for x in component_sums)
@@ -895,6 +1131,7 @@ def fit(args, rank, world, device):
                     train_components=train_parts,
                     train_image_count=len(local["train_previews"]),
                     validation=val_stats,
+                    ema_validation=ema_val_stats,
                     optimizer_updates=local["updates"],
                     train_samples=int(samples),
                     train_generator_batch_calls=int(calls),
@@ -916,11 +1153,16 @@ def fit(args, rank, world, device):
                 (out / "epochs" / f"epoch-{epoch:03d}.json").write_text(
                     json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
                 )
+                gen_msg = ""
+                if use_gen_metric:
+                    gen_msg = f", G_score {val_stats['G_score']:.4f}"
+                    if ema_val_stats is not None:
+                        gen_msg += f" (EMA {ema_val_stats['G_score']:.4f})"
                 print(
                     f"Epoch {epoch}: train {train_loss:.6f}, val {val_stats['loss']:.6f} "
                     f"(IoU {val_stats['IoU']:.4f}, FG {val_stats['FG_L1']:.4f}, "
                     f"BG {val_stats['BG_L1']:.4f}, BF {val_stats['BF_match_rate']:.3f}, "
-                    f"inkR {val_stats['ink_ratio']:.3f}, midG {100 * val_stats['mid_gray']:.2f}%), "
+                    f"inkR {val_stats['ink_ratio']:.3f}, midG {100 * val_stats['mid_gray']:.2f}%{gen_msg}), "
                     f"samples {size}",
                     flush=True,
                 )
@@ -937,13 +1179,23 @@ def fit(args, rank, world, device):
                 )
                 if best:
                     atomic_save(snapshot, out / "checkpoint-best-val-l1.pth")
+                if best_gen:
+                    atomic_save(snapshot, out / "checkpoint-best-gen.pth")
+                if best_gen_ema and ema is not None:
+                    with ema.applied(raw):
+                        ema_snapshot = {**snapshot, "model": raw.state_dict(), "is_ema": True}
+                        atomic_save(ema_snapshot, out / "checkpoint-best-gen-ema.pth")
                 if args.snapshot_every > 0 and (epoch + 1) % args.snapshot_every == 0:
                     atomic_save(snapshot, out / f"checkpoint-epoch-{epoch:03d}.pth")
+                    if ema is not None:
+                        with ema.applied(raw):
+                            ema_snapshot = {**snapshot, "model": raw.state_dict(), "is_ema": True}
+                            atomic_save(ema_snapshot, out / f"checkpoint-epoch-{epoch:03d}-ema.pth")
             local = empty_partial()
             gan_stats = [0.0, 0.0, 0.0, 0]
             if not getattr(args, "no_save_last", False):
                 checkpoint(
-                    out, raw, opt, scaler, sampler, signature, progress, local, device, rank, world
+                    out, raw, opt, scaler, sampler, signature, progress, local, device, rank, world, ema=ema
                 )
     finally:
         if writer:
@@ -1031,6 +1283,18 @@ def parser():
     p.add_argument("--no-bf-augment", action="store_true")
     p.add_argument("--bf-color-jitter", action="store_true")
     p.add_argument("--pixel-masking", action="store_true")
+    p.add_argument("--data-profile", choices=sorted(DATA_PROFILES), default="reviewed_229")
+    p.add_argument("--augment-all-modes", action="store_true")
+    p.add_argument("--augment-shift", type=float, default=0.05)
+    p.add_argument("--augment-scale", type=float, default=0.10)
+    p.add_argument("--independent-row-augment", action="store_true")
+    p.add_argument("--no-self-pair", action="store_true")
+    p.add_argument("--drop-path", type=float, default=0.1)
+    p.add_argument("--ema-decay", type=float, default=0.0)
+    p.add_argument("--replay-path", type=Path, default=None)
+    p.add_argument("--replay-ratio", type=float, default=0.0)
+    p.add_argument("--replay-bf-fraction", type=float, default=0.5)
+    p.add_argument("--val-metric", choices=("val_l1", "gen_score"), default="val_l1")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     return p
 

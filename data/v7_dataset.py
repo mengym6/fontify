@@ -46,6 +46,20 @@ def _normalize(image):
     return TF.normalize(TF.to_tensor(image), MEAN, STD)
 
 
+def _affine_mask_2d(mask_u8, translate, scale):
+    return np.asarray(
+        TF.affine(
+            Image.fromarray(mask_u8),
+            angle=0,
+            translate=translate,
+            scale=scale,
+            shear=0,
+            interpolation=InterpolationMode.NEAREST,
+            fill=0,
+        )
+    )
+
+
 class V7TrainDataset(DualDataset):
     def __init__(
         self,
@@ -54,6 +68,11 @@ class V7TrainDataset(DualDataset):
         color_jitter=False,
         pixel_masking=False,
         num_mask_annotations_bf=BF_MASK_REGIONS,
+        augment_all_modes=False,
+        augment_shift=0.05,
+        augment_scale=0.10,
+        independent_row_augment=False,
+        no_self_pair=False,
         **kwargs,
     ):
         if num_mask_annotations_bf != BF_MASK_REGIONS:
@@ -68,15 +87,45 @@ class V7TrainDataset(DualDataset):
             **kwargs,
         )
         self.augment_bf, self.color_jitter = augment_bf, color_jitter
+        self.augment_all_modes = bool(augment_all_modes)
+        self.augment_shift = float(augment_shift)
+        self.augment_scale = float(augment_scale)
+        self.independent_row_augment = bool(independent_row_augment)
+        self.no_self_pair = bool(no_self_pair)
 
-    def jt_component(self, row, *, pixel=None):
+    def _sample_affine(self):
+        shift = int(self.image_size * self.augment_shift)
+        translate = [random.randint(-shift, shift) for _ in range(2)]
+        scale = random.uniform(1.0 - self.augment_scale, 1.0 + self.augment_scale)
+        return translate, scale
+
+    def _pick_reference_index(self, bottom_idx, pool):
+        if not self.no_self_pair or len(pool) < 2:
+            return random.choice(pool)
+        bottom_char = self.pairs[bottom_idx].get("character")
+        diff_char = [
+            i for i in pool if i != bottom_idx and self.pairs[i].get("character") != bottom_char
+        ]
+        if diff_char:
+            return random.choice(diff_char)
+        return random.choice([i for i in pool if i != bottom_idx])
+
+    def jt_component(self, row, *, pixel=None, affine=None):
         if pixel is None:
             pixel = self.pixel_masking
         raw = load_cached_targets(
             self.target_cache_dir, row, index=self._cache_index, metadata=self._cache_metadata
         )
         regions = raw["regions"].astype(bool)
-        valid = ((regions & raw["text"].astype(bool)).sum((1, 2)) >= self.jieti_valid_ink) & (
+        text = raw["text"].astype(bool)
+        if affine is not None:
+            translate, scale = affine
+            regions = np.stack(
+                [_affine_mask_2d(reg.astype(np.uint8), translate, scale) > 0 for reg in regions],
+                axis=0,
+            )
+            text = _affine_mask_2d(text.astype(np.uint8), translate, scale) > 0
+        valid = ((regions & text).sum((1, 2)) >= self.jieti_valid_ink) & (
             raw["classes"] >= 0
         )
         grid = self.image_size // self.patch_size
@@ -85,6 +134,9 @@ class V7TrainDataset(DualDataset):
         )
         patches = coverage > self.mask_coverage_threshold
         choices = np.flatnonzero(valid & patches.any((1, 2))).tolist()
+        if not choices and affine is not None:
+            # Fallback to unwarped component if extreme shift clipped valid ink below threshold.
+            return self.jt_component(row, pixel=pixel, affine=None)
         if not choices:
             raise ValueError(f"No usable JT component: {row['record_id']}")
         slot = random.choice(choices)
@@ -107,7 +159,7 @@ class V7TrainDataset(DualDataset):
             ):
                 raise ValueError(f"Ineligible {mode} record: {bottom['record_id']}")
             key = bottom["calligrapher"], bottom["pool_type"]
-            top = self.pairs[random.choice(self.pair_type_dict[key])]
+            top = self.pairs[self._pick_reference_index(index, self.pair_type_dict[key])]
             rows = [top, bottom]
             images = [self._load_image(r["image_path"]) for r in rows]
             targets = [self._load_image(r["target_path"], is_target=True) for r in rows]
@@ -115,6 +167,7 @@ class V7TrainDataset(DualDataset):
             component_id, component = -1, ""
             bf_ids = torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long)
             bf_available = torch.zeros(2, dtype=torch.long)
+            bottom_affine = None
             if mode == "BF":
                 draws = [self._bf_mask(r, with_selection=True) for r in rows]
                 layers = []
@@ -123,15 +176,18 @@ class V7TrainDataset(DualDataset):
                     bf_ids[j, : len(ids)] = torch.tensor(ids)
                     bf_available[j] = available
                 if self.augment_bf:
-                    shift = int(self.image_size * 0.05)
-                    translate = [random.randint(-shift, shift) for _ in range(2)]
-                    scale = random.uniform(0.9, 1.1)
+                    if self.independent_row_augment:
+                        affines = [self._sample_affine(), self._sample_affine()]
+                    else:
+                        a0 = self._sample_affine()
+                        affines = [a0, a0]
+                    bottom_affine = affines[1]
                     images, targets, layers = map(
                         list,
                         zip(
                             *(
-                                affine_row(im, gt, sem, translate, scale)
-                                for im, gt, sem in zip(images, targets, layers)
+                                affine_row(im, gt, sem, tr, sc)
+                                for im, gt, sem, (tr, sc) in zip(images, targets, layers, affines)
                             )
                         ),
                     )
@@ -150,21 +206,48 @@ class V7TrainDataset(DualDataset):
                     mask = np.concatenate(merged, axis=0).astype(bool)
                 else:
                     mask = self._semantic_mask(*layers).astype(bool)
-            elif self.pixel_masking:
-                mask = np.zeros((2 * self.image_size, self.image_size), dtype=bool)
-                if mode == "FULL":
-                    mask[self.image_size :] = True
-                else:
-                    comp_pixels, component_id, component = self.jt_component(bottom, pixel=True)
-                    mask[self.image_size :] = comp_pixels | background_pixel_mask(targets[1])
             else:
-                mask = np.zeros((2 * grid, grid), dtype=bool)
-                if mode == "FULL":
-                    mask[grid:] = True
+                if self.augment_all_modes:
+                    if self.independent_row_augment:
+                        affines = [self._sample_affine(), self._sample_affine()]
+                    else:
+                        a0 = self._sample_affine()
+                        affines = [a0, a0]
+                    bottom_affine = affines[1]
+                    dummy = np.zeros((self.image_size, self.image_size), dtype=np.uint8)
+                    images, targets, _ = map(
+                        list,
+                        zip(
+                            *(
+                                affine_row(im, gt, dummy, tr, sc)
+                                for im, gt, (tr, sc) in zip(images, targets, affines)
+                            )
+                        ),
+                    )
+                if self.pixel_masking:
+                    mask = np.zeros((2 * self.image_size, self.image_size), dtype=bool)
+                    if mode == "FULL":
+                        mask[self.image_size :] = True
+                    else:
+                        comp_pixels, component_id, component = self.jt_component(
+                            bottom, pixel=True, affine=bottom_affine
+                        )
+                        mask[self.image_size :] = comp_pixels | background_pixel_mask(targets[1])
                 else:
-                    mask[grid:], component_id, component = self.jt_component(bottom, pixel=False)
+                    mask = np.zeros((2 * grid, grid), dtype=bool)
+                    if mode == "FULL":
+                        mask[grid:] = True
+                    else:
+                        mask[grid:], component_id, component = self.jt_component(
+                            bottom, pixel=False, affine=bottom_affine
+                        )
             target = torch.cat([_normalize(im) for im in targets], 1)
             crop = torch.tensor((0, 0, self.image_size, self.image_size))
+            stroke_ref = self.stroke_reference(bottom, crop)
+            if self.augment_all_modes:
+                tx, ty = (0.0, 0.0) if bottom_affine is None else (float(bottom_affine[0][0]), float(bottom_affine[0][1]))
+                sc = 1.0 if bottom_affine is None else float(bottom_affine[1])
+                stroke_ref["affine"] = torch.tensor((tx, ty, sc), dtype=torch.float32)
             return dict(
                 image=torch.cat([_normalize(im) for im in images], 1),
                 target=target,
@@ -182,5 +265,5 @@ class V7TrainDataset(DualDataset):
                 bf_available=bf_available,
                 component_id=component_id,
                 component=component,
-                stroke_reference=self.stroke_reference(bottom, crop),
+                stroke_reference=stroke_ref,
             )
