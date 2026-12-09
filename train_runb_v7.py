@@ -678,6 +678,11 @@ def fit(args, rank, world, device):
             independent_row_augment=independent_row_augment,
             pixel_masking=args.pixel_masking,
         )
+        if profile_name == "no_leak_116":
+            val_chars = {Path(p["image_path"]).stem for p in val.pairs}
+            if val._fixed_pairs:
+                val_chars |= {Path(p["image_path"]).stem for p in val._fixed_pairs.values()}
+            replay_ds.validate_no_char_overlap(val_chars)
         train_source = MixedReplayDataset(train, replay_ds)
     else:
         train_source = train

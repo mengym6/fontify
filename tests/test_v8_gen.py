@@ -179,9 +179,18 @@ class TestRouteBRHSEDBReplay(unittest.TestCase):
             independent_row_augment=True,
         )
         self.assertEqual(len(replay.by_writer), 17)
-        self.assertEqual(len(replay), 25272)
+        self.assertEqual(len(replay), 24618)
 
-        # Sample both BF (whole-stroke masking) and FULL from RHSEDB
+        # Verify strict zero-leakage against no_leak_116 validation characters.
+        val_chars = set()
+        for p in validation_files(NO_LEAK_ROOT):
+            for row in json.loads(p.read_text(encoding="utf-8")):
+                val_chars.add(Path(row["image_path"]).stem)
+        replay.validate_no_char_overlap(val_chars)
+        with self.assertRaises(ValueError):
+            replay.validate_no_char_overlap({replay.records[0]["character"]})
+
+        # Sample both BF (patch-area-matched whole-stroke masking) and FULL from RHSEDB
         for mode in ("BF", "FULL"):
             item = replay[(0, mode, 42, 8, 0)]
             self.assertTrue(item["is_replay"])
@@ -190,6 +199,17 @@ class TestRouteBRHSEDBReplay(unittest.TestCase):
             self.assertEqual(tuple(item["target"].shape), (3, 896, 448))
             self.assertEqual(tuple(item["mask"].shape), (56, 28))
             self.assertGreater(int(item["mask"].sum()), 0)
+
+        # Verify RHSEDB BF patch-level masked area matches CalliPhase BF (~0.21) after affine aug.
+        bf_ratios = []
+        for idx in range(0, 600, 10):
+            item = replay[(idx, "BF", 1000 + idx, 8, 0)]
+            bf_ratios.append(float(item["mask"][28:].float().mean()))
+        mean_pr = float(np.mean(bf_ratios))
+        self.assertTrue(
+            0.175 <= mean_pr <= 0.245,
+            f"RHSEDB BF post-affine patch ratio mean {mean_pr:.3f} drifted outside [0.175, 0.245]",
+        )
 
         mixed_ds = MixedReplayDataset(primary, replay)
         sampler = MixedReplaySampler(

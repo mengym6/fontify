@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import zipfile
 
+import cv2
 import numpy as np
 from PIL import Image
 import torch
@@ -21,6 +22,14 @@ from data.v7_dataset import (
     background_pixel_mask,
 )
 from data.v7_sampler import Draw, ModeSampler, quotas
+
+# Calibrated to CalliPhase BF (11-region) patch-level masked area on no_leak_116:
+# CalliPhase BF empirical patch ratio: mean=0.214, median=0.209, IQR=[0.163, 0.258],
+# patch_ink_ratio=0.649, COCO poly_area/ink_area=1.59. Mask-only dilation (target untouched)
+# matches CalliPhase polygon margin so RHSEDB whole-stroke BF hits mean~0.21, med~0.21.
+BF_TARGET_PATCH_RATIO_RANGE = (0.163, 0.258)
+BF_MASK_DILATE_PX = 8
+BF_MAX_STROKE_FRACTION = 0.75
 
 
 def _safe_crop_box(mask, default_box):
@@ -56,19 +65,77 @@ def _mask_to_rgb_pil(mask_2d, box, size=448):
     )
 
 
-def _strokes_to_mask(strokes_3d, box, size=448, max_regions=BF_MASK_REGIONS):
-    """Select ~half (at least 1, up to max_regions) whole strokes and resize to native size."""
+def _dilate_binary(mask_u8, radius):
+    if radius <= 0:
+        return mask_u8
+    ksize = 2 * int(radius) + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    return cv2.dilate(mask_u8, kernel)
+
+
+def _patch_ratio(mask_u8, patch_size, threshold):
+    grid = mask_u8.shape[0] // patch_size
+    cov = mask_u8.reshape(grid, patch_size, grid, patch_size).mean((1, 3))
+    return float((cov > threshold).mean())
+
+
+def _strokes_to_mask(
+    strokes_3d,
+    box,
+    size=448,
+    *,
+    patch_size=16,
+    coverage_threshold=0.1,
+    target_patch_range=BF_TARGET_PATCH_RATIO_RANGE,
+    dilate_px=BF_MASK_DILATE_PX,
+    max_stroke_fraction=BF_MAX_STROKE_FRACTION,
+):
+    """Select random whole strokes whose dilated 28x28 patch mask matches CalliPhase BF area."""
     n = int(strokes_3d.shape[0])
     if n < 1:
-        return np.zeros((size, size), dtype=np.uint8), 0
-    k = min(max_regions, max(1, (n + 1) // 2))
-    chosen = random.sample(range(n), k)
+        return np.zeros((size, size), dtype=np.uint8), [], 0
     y0, x0, y1, x1 = box
-    merged = strokes_3d[chosen, y0:y1, x0:x1].any(axis=0).astype(np.uint8)
-    resized = np.asarray(
-        Image.fromarray(merged * 255, mode="L").resize((size, size), Image.Resampling.NEAREST)
-    )
-    return (resized > 127).astype(np.uint8), n
+    if n == 1:
+        m = cv2.resize(
+            strokes_3d[0, y0:y1, x0:x1].astype(np.uint8), (size, size), interpolation=cv2.INTER_NEAREST
+        )
+        return _dilate_binary(m, dilate_px), [0], 1
+
+    target_lo, target_hi = target_patch_range
+    target_pr = random.uniform(target_lo, target_hi)
+    max_k = max(1, min(n - 1, int(np.floor(n * max_stroke_fraction))))
+    order = list(range(n))
+    random.shuffle(order)
+
+    chosen = []
+    cur_mask = np.zeros((size, size), dtype=np.uint8)
+    cur_pr = 0.0
+    for idx in order:
+        if len(chosen) >= max_k:
+            break
+        s_u8 = cv2.resize(
+            strokes_3d[idx, y0:y1, x0:x1].astype(np.uint8),
+            (size, size),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        s_dil = _dilate_binary(s_u8, dilate_px)
+        cand = np.maximum(cur_mask, s_dil)
+        cand_pr = _patch_ratio(cand, patch_size, coverage_threshold)
+        if not chosen:
+            chosen.append(idx)
+            cur_mask = cand
+            cur_pr = cand_pr
+            if cur_pr >= target_pr:
+                break
+        elif cur_pr < target_lo or abs(cand_pr - target_pr) <= abs(cur_pr - target_pr):
+            chosen.append(idx)
+            cur_mask = cand
+            cur_pr = cand_pr
+            if cur_pr >= target_pr:
+                break
+        else:
+            break
+    return cur_mask, chosen, n
 
 
 class RHSEDBReplayDataset(Dataset):
@@ -112,6 +179,14 @@ class RHSEDBReplayDataset(Dataset):
                 raise ValueError(f"RHSEDB writer {writer} needs >=2 records for non-self pairing")
         self._zf = None
         self._zf_pid = None
+
+    def validate_no_char_overlap(self, val_chars):
+        overlap = sorted({r["character"] for r in self.records} & set(val_chars))
+        if overlap:
+            raise ValueError(
+                f"RHSEDB replay leaks {len(overlap)} validation characters "
+                f"(e.g. {overlap[:5]}); rebuild index with --exclude-val-dir"
+            )
 
     def _zip(self):
         import os
@@ -185,14 +260,24 @@ class RHSEDBReplayDataset(Dataset):
             images = [self._load_ttf(r["character"]) for r in rows]
             targets = []
             layers = []
+            bf_selected_ids = torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long)
             bf_available = torch.zeros(2, dtype=torch.long)
             for j, r in enumerate(rows):
                 t_mask, strokes = self._load_npz(r["zip_member"], need_strokes=need_strokes)
                 box = _safe_crop_box(t_mask, self.crop_box)
                 targets.append(_mask_to_rgb_pil(t_mask, box, self.image_size))
                 if need_strokes:
-                    layer, n_strokes = _strokes_to_mask(strokes, box, self.image_size)
+                    layer, chosen_ids, n_strokes = _strokes_to_mask(
+                        strokes,
+                        box,
+                        self.image_size,
+                        patch_size=self.patch_size,
+                        coverage_threshold=self.mask_coverage_threshold,
+                    )
                     layers.append(layer)
+                    capped = chosen_ids[:BF_MASK_REGIONS]
+                    if capped:
+                        bf_selected_ids[j, : len(capped)] = torch.tensor(capped, dtype=torch.long)
                     bf_available[j] = n_strokes
                 else:
                     layers.append(np.zeros((self.image_size, self.image_size), dtype=np.uint8))
@@ -239,12 +324,12 @@ class RHSEDBReplayDataset(Dataset):
                 win_mode_count=win_mode_count,
                 win_bf_active_count=win_bf_active_count,
                 sample_key=bottom["record_id"],
-                target_path=f"rhsedb/{bottom['zip_member']}",
-                reference_path=f"rhsedb/{top['zip_member']}",
+                target_path=f"rhsedb/{bottom['writer']}/train/{bottom['character']}.npz",
+                reference_path=f"rhsedb/{top['writer']}/train/{top['character']}.npz",
                 has_bf=mode == "BF",
                 has_jt=False,
                 is_replay=True,
-                bf_selected_ids=torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long),
+                bf_selected_ids=bf_selected_ids,
                 bf_available=bf_available,
                 component_id=-1,
                 component="",
