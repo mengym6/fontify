@@ -1,11 +1,15 @@
 """v7.7 loss routing: uniform RGB, YingXu124 style, asymmetric full-area Local BF, smooth MS Edge,
 plus optional Skeleton Recall and native-resolution VGG content on the JT/FULL lower glyph."""
 
+from types import SimpleNamespace
+
 import torch
 
 from util.pen_loss import (
     blur_pyramid_loss,
+    linear_gray01,
     local_bf_loss,
+    masked_mean,
     pixel_domain,
     skeleton_recall_loss,
     smooth_multiscale_edge_loss,
@@ -52,12 +56,14 @@ def configure_v7(model, teacher):
     model.edge_warmup_epochs = EDGE_WARMUP_EPOCHS
     model.loss_warmup_duration = EDGE_WARMUP_DURATION
     model.edge_weight_final = EDGE_WEIGHT_FINAL
+    model.edge_mode = "smooth_ms"
     model.edge_beta = EDGE_BETA
     model.edge_scales = EDGE_SCALES
     model.edge_scale_weights = EDGE_SCALE_WEIGHTS
     model.bf_warmup_epochs = BF_WARMUP_EPOCHS
     model.bf_warmup_duration = BF_WARMUP_DURATION
     model.bf_weight_final = BF_WEIGHT_FINAL
+    model.bf_source = "teacher"
     model.bf_extra_defect_weight = BF_EXTRA_DEFECT_WEIGHT
     model.bf_missing_defect_weight = BF_MISSING_DEFECT_WEIGHT
     model.bf_min_support_pixels = BF_MIN_SUPPORT_PIXELS
@@ -114,6 +120,36 @@ def detached_parts(parts):
     return torch.stack([v.detach() for v in parts]).double()
 
 
+def _edge_loss(model, pred, target, support, *, beta=EDGE_BETA, scales=EDGE_SCALES,
+               scale_weights=EDGE_SCALE_WEIGHTS):
+    if getattr(model, "edge_mode", "smooth_ms") == "legacy_sigmoid":
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            gt = target.detach().float()
+            composite = torch.where(support.bool(), pred.float(), gt)
+            difference = model.improved_edge_detection(composite) - model.improved_edge_detection(gt)
+            return masked_mean(difference.abs(), support)
+    return smooth_multiscale_edge_loss(
+        pred, target, support, beta=beta, scales=scales, scale_weights=scale_weights
+    )
+
+
+@torch.no_grad()
+def _static_bf_domains(model, pg, gt_l, stroke_reference):
+    from stroke_extraction.pair import polygon_mask
+
+    side = gt_l.shape[-1]
+    refs = model.stroke_regions._references(stroke_reference, 0, side)
+    polygons = [r["polygon"] for r in refs if r["level"] == "BF"]
+    mask = polygon_mask(polygons, (side, side), (side, side))
+    bf_gt = torch.from_numpy(mask).to(device=pg.device, dtype=torch.bool)[None, None]
+    pred_ink = linear_gray01(pg.detach(), clamp=True) < 0.5
+    gt_ink = linear_gray01(gt_l.detach(), clamp=True) < 0.5
+    return SimpleNamespace(
+        bf=bf_gt, bf_gt=bf_gt, bf_extra=bf_gt & ~gt_ink & pred_ink,
+        bf_missing=bf_gt & gt_ink & ~pred_ink, bf_matched=bf_gt & gt_ink & pred_ink,
+    )
+
+
 def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=None):
     """Compute unweighted per-sample (rgb, style, edge, bf_local) and teacher domains.
 
@@ -143,6 +179,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     overlap_policy = getattr(model, "bf_overlap_policy", "independent")
     min_support = int(getattr(model, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
     bf_norm_mode = getattr(model, "bf_norm_mode", BF_NORM_MODE)
+    bf_active = float(getattr(model, "bf_weight_final", BF_WEIGHT_FINAL)) > 0
 
     # Original YingXu124 VGG Style on raw full 896x448 canvas for ALL three modes.
     style_ps = vgg_style_per_sample(model, pred, target)
@@ -178,7 +215,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
         rgb_valid = area[bf_rows] & valid[bf_rows].bool()
         rgb_bf = uniform_rgb_loss(pred[bf_rows], target[bf_rows], rgb_valid, beta=beta)
         edge_sup = area[bf_rows] & valid[bf_rows].bool().all(dim=1, keepdim=True)
-        edge_bf = smooth_multiscale_edge_loss(
+        edge_bf = _edge_loss(
+            model,
             pred[bf_rows],
             target[bf_rows],
             edge_sup,
@@ -206,7 +244,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
             p_teacher = p_raw
         pg, gt_l, v_l = p_raw[:, :, lower:], gt[:, :, lower:], v_eff[:, :, lower:]
         rgb_i = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
-        edge_i = smooth_multiscale_edge_loss(
+        edge_i = _edge_loss(
+            model,
             pg,
             gt_l,
             v_l.all(dim=1, keepdim=True),
@@ -243,10 +282,14 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
             adv_list[i] = generator_adv_per_sample(disc, image[sl, :, lower:], glyph)[0]
 
         has_bf = batch["has_bf"][sl].to(p_raw.device).bool()
-        if has_bf.item():
+        if bf_active and has_bf.item():
             bf_eligible[i] = True
+            labels = teacher_row(batch, i)
             with torch.no_grad():
-                d = model.stroke_regions(p_teacher.detach(), gt.detach(), teacher_row(batch, i))
+                if getattr(model, "bf_source", "teacher") == "gt_static":
+                    d = _static_bf_domains(model, pg, gt_l, labels["stroke_reference"])
+                else:
+                    d = model.stroke_regions(p_teacher.detach(), gt.detach(), labels)
             domains[i] = d
             bf_i, _ = local_bf_loss(
                 pg,

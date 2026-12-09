@@ -26,8 +26,8 @@ SAMPLER_VERSION = 2
 
 def _validate_mode_cycle(cycle):
     cycle = tuple(cycle)
-    if not cycle or set(cycle) != set(MODES):
-        raise ValueError("mode cycle must contain only and all of BF, JT, FULL")
+    if not cycle or not set(cycle).issubset(MODES):
+        raise ValueError("mode cycle must contain at least one mode and only BF, JT, FULL")
     return cycle
 
 
@@ -69,6 +69,7 @@ class ModeSampler:
         microbatch_size=2,
         update_size=64,
         author_balance_power=0.0,
+        sampler_mode="v2",
     ):
         self.rows = records
         self.ids = [r["record_id"] for r in records]
@@ -87,13 +88,16 @@ class ModeSampler:
         self.microbatch_size = int(microbatch_size)
         self.update_size = int(update_size)
         self.mode_cycle = _validate_mode_cycle(mode_cycle)
+        if sampler_mode not in ("v2", "naive_random"):
+            raise ValueError(f"unknown sampler mode: {sampler_mode}")
+        self.sampler_mode = sampler_mode
         self.mode_ratios = tuple(self.mode_cycle.count(m) / len(self.mode_cycle) for m in MODES)
         self.pools = {
             m: [i for i, r in enumerate(records) if r["has_jt" if m == "JT" else "has_bf"]]
             for m in MODES
         }
-        if not all(self.pools.values()):
-            raise ValueError("all three mode pools must be non-empty")
+        if not all(self.pools[m] for m in self.mode_cycle):
+            raise ValueError("every mode in the cycle needs a non-empty pool")
         self.subpools = {
             "BF": list(self.pools["BF"]),
             "FULL": list(self.pools["FULL"]),
@@ -122,6 +126,8 @@ class ModeSampler:
         )
         if self.author_balance_power > 0.0:
             signature["author_balance_power"] = self.author_balance_power
+        if self.sampler_mode != "v2":
+            signature["sampler_mode"] = self.sampler_mode
         self.identity = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
         self.rng = random.Random(seed)
         self.queues = {sp: [] for sp in SUBPOOLS}
@@ -183,6 +189,24 @@ class ModeSampler:
         self.counts[i] += 1
         return i
 
+    def _random_plan(self, size):
+        plan = []
+        for _ in range(size // self.microbatch_size):
+            mode = self.rng.choice(self.mode_cycle)
+            for _ in range(self.microbatch_size):
+                index = self.rng.choice(self.pools[mode])
+                subpool = mode
+                if mode == "JT":
+                    dual = self.rows[index]["has_bf"]
+                    subpool = "JT_DUAL" if dual else "JT_ONLY"
+                    self.jt_drawn += 1
+                    self.jt_dual_drawn += int(dual)
+                self.counts[index] += 1
+                self.subpool_counts[subpool][index] += 1
+                plan.append(Draw(index, mode, self.rng.getrandbits(63)))
+        self.mb_cursor += size // self.microbatch_size
+        return plan
+
     def begin(self, epoch, size):
         if epoch == self.epoch:
             if size != len(self.plan):
@@ -193,6 +217,10 @@ class ModeSampler:
         mb = self.microbatch_size
         if size % mb:
             raise ValueError("epoch draw count must be divisible by microbatch_size")
+        if self.sampler_mode == "naive_random":
+            self.plan = self._random_plan(size)
+            self.epoch, self.cursor = epoch, 0
+            return
         seen_sp = {sp: Counter() for sp in SUBPOOLS}
         self.plan = []
         remaining = size
@@ -209,8 +237,10 @@ class ModeSampler:
             n_full = mb_counts["FULL"] * mb
 
             total_jt_after = self.jt_drawn + n_jt
-            want_dual_after = round(total_jt_after * jt_dual_pool_n / jt_total_pool_n)
-            n_jt_dual = max(0, min(n_jt, want_dual_after - self.jt_dual_drawn))
+            n_jt_dual = 0
+            if n_jt:
+                want_dual_after = round(total_jt_after * jt_dual_pool_n / jt_total_pool_n)
+                n_jt_dual = max(0, min(n_jt, want_dual_after - self.jt_dual_drawn))
             n_jt_only = n_jt - n_jt_dual
             self.jt_drawn = total_jt_after
             self.jt_dual_drawn += n_jt_dual
@@ -332,9 +362,9 @@ class ModeSampler:
                 unique=sum(i in hits for i in indices),
                 cumulative_uses=total,
                 cumulative_unique=sum(self.counts[i] > 0 for i in indices),
-                min=min(self.counts[i] for i in indices),
-                max=max(self.counts[i] for i in indices),
-                mean=total / len(indices),
+                min=min((self.counts[i] for i in indices), default=0),
+                max=max((self.counts[i] for i in indices), default=0),
+                mean=total / max(len(indices), 1),
             )
 
         def groups(key):

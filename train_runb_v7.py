@@ -36,7 +36,6 @@ from util.pen_loss import (
     pixel_domain,
     skeleton_recall_loss,
     terminal_detail_loss,
-    smooth_multiscale_edge_loss,
     ink_spread_loss,
     uniform_rgb_loss,
     vgg_content_per_sample,
@@ -52,6 +51,8 @@ from util.v7_gan import (
     get_discriminator,
 )
 from util.v7_loss import (
+    _edge_loss,
+    _static_bf_domains,
     adv_schedule,
     BF_EXTRA_DEFECT_WEIGHT,
     BF_MIN_SUPPORT_PIXELS,
@@ -86,6 +87,8 @@ ARCH = "vit_base_patch16_input896x448_win_dec64_8glb_sl1"
 # Named mode cycles. bf70 is the v7.4-v7.6 default; full40 moves budget from saturated BF to FULL.
 MODE_CYCLES = {
     "bf70": DEFAULT_MODE_CYCLE,
+    "full100": ("FULL",),
+    "bf50_full50": ("BF", "FULL"),
     "full40": ("BF", "FULL", "JT", "BF", "FULL", "BF", "FULL", "JT", "BF", "FULL"),
     "full50": ("BF", "FULL", "JT", "FULL", "BF", "FULL", "BF", "JT", "FULL", "FULL"),
     "full60": ("FULL", "BF", "FULL", "JT", "FULL", "FULL", "BF", "FULL", "JT", "FULL"),
@@ -177,6 +180,10 @@ def generator(args, state=None):
     model.style_weight = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
     model.edge_weight_final = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
     model.bf_weight_final = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
+    model.bf_extra_defect_weight = float(getattr(args, "bf_extra_k", BF_EXTRA_DEFECT_WEIGHT))
+    model.bf_missing_defect_weight = float(getattr(args, "bf_missing_k", BF_MISSING_DEFECT_WEIGHT))
+    model.bf_source = getattr(args, "bf_source", "teacher")
+    model.edge_mode = getattr(args, "edge_mode", "smooth_ms")
     model.mode_weights = mode_ratios(mode_cycle(args))
     model.skeleton_weight = float(getattr(args, "skeleton_weight", 0.0))
     model.skeleton_tube_radius = int(getattr(args, "skeleton_tube_radius", 1))
@@ -352,7 +359,8 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
         pg, gt_l, v_l = pred[:, :, lower:], gt[:, :, lower:], valid[:, :, lower:].bool()
         rgb_ps = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)
         style_ps = vgg_style_per_sample(raw, pred, gt)
-        edge_ps = smooth_multiscale_edge_loss(
+        edge_ps = _edge_loss(
+            raw,
             pg,
             gt_l,
             v_l.all(dim=1, keepdim=True),
@@ -417,15 +425,20 @@ def validate(raw, loader, device, epoch, world, *, render_cards=True):
             capture = [] if shown else None
             flags = batch["has_bf"][sl].to(device).bool()
             if flags.item():
-                d = raw.stroke_regions(pred[sl], gt[sl], teacher_row(batch, i), capture=capture)
+                row = teacher_row(batch, i)
+                d = raw.stroke_regions(pred[sl], gt[sl], row, capture=capture)
+                loss_domains = (
+                    _static_bf_domains(raw, pg[sl], gt_l[sl], row["stroke_reference"])
+                    if getattr(raw, "bf_source", "teacher") == "gt_static" else d
+                )
                 bf_i, _ = local_bf_loss(
                     pg[sl],
                     gt_l[sl],
                     v_l[sl],
-                    d.bf,
+                    loss_domains.bf,
                     flags,
-                    bf_extra_domain=d.bf_extra,
-                    bf_missing_domain=d.bf_missing,
+                    bf_extra_domain=loss_domains.bf_extra,
+                    bf_missing_domain=loss_domains.bf_missing,
                     defect_k=defect_k,
                     extra_defect_k=extra_k,
                     missing_defect_k=missing_k,
@@ -514,6 +527,11 @@ def fit(args, rank, world, device):
     style_w = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
     edge_w = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
     bf_w = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
+    extra_k = float(getattr(args, "bf_extra_k", BF_EXTRA_DEFECT_WEIGHT))
+    missing_k = float(getattr(args, "bf_missing_k", BF_MISSING_DEFECT_WEIGHT))
+    bf_source = getattr(args, "bf_source", "teacher")
+    edge_mode = getattr(args, "edge_mode", "smooth_ms")
+    sampler_mode = getattr(args, "sampler_mode", "v2")
     if (
         min(args.batch_size, args.epochs, eb) < 1
         or args.save_every_updates < 0
@@ -523,6 +541,7 @@ def fit(args, rank, world, device):
         or not (0.0 < ld <= 1.0)
         or clip_grad < 0
         or min(style_w, edge_w, bf_w) < 0
+        or not all(math.isfinite(k) and k >= 0 for k in (extra_k, missing_k))
         or not (0 <= args.train_preview_count <= TRAIN_SLOTS)
         or eb % (world * args.batch_size)
     ):
@@ -555,8 +574,8 @@ def fit(args, rank, world, device):
         bf_warmup_epochs=BF_WARMUP_EPOCHS,
         bf_warmup_duration=BF_WARMUP_DURATION,
         bf_weight_final=bf_w,
-        bf_extra_defect_weight=BF_EXTRA_DEFECT_WEIGHT,
-        bf_missing_defect_weight=BF_MISSING_DEFECT_WEIGHT,
+        bf_extra_defect_weight=extra_k,
+        bf_missing_defect_weight=missing_k,
         bf_min_support_pixels=BF_MIN_SUPPORT_PIXELS,
         pixel_masking=bool(args.pixel_masking),
         background_gray_threshold=BACKGROUND_GRAY_THRESHOLD if args.pixel_masking else None,
@@ -591,6 +610,12 @@ def fit(args, rank, world, device):
         warmup_epochs=args.warmup_epochs,
         min_lr=args.min_lr,
     )
+    if bf_source != "teacher":
+        signature["bf_source"] = bf_source
+    if edge_mode != "smooth_ms":
+        signature["edge_mode"] = edge_mode
+    if sampler_mode != "v2":
+        signature["sampler_mode"] = sampler_mode
     if wd != 0.1:
         signature["weight_decay"] = wd
     if ld != 0.8:
@@ -689,6 +714,7 @@ def fit(args, rank, world, device):
         microbatch_size=args.batch_size,
         update_size=eb,
         author_balance_power=args.author_balance_power,
+        sampler_mode=sampler_mode,
     )
     progress = dict(next_epoch=0, updates=0, samples=0, generator_calls=0, best_val=float("inf"))
     local = empty_partial()
@@ -743,11 +769,13 @@ def fit(args, rank, world, device):
                         loss, pred, regions, part_sums = model(
                             im, gt, mask, valid, epoch=epoch, no_gan=True, v7_batch=batch
                         )
+                        if sampler_mode == "naive_random":
+                            loss = loss / accum
+                            part_sums = part_sums / accum
                     value = loss.detach().item()
                     if not math.isfinite(value):
                         raise FloatingPointError("nonfinite v7 training loss")
                     previous_calls = optimizer_calls[0]
-                    # Window-equivalent loss already includes exact per-window normalization and world_size.
                     scaler(
                         loss,
                         opt,
@@ -783,13 +811,14 @@ def fit(args, rank, world, device):
                     slot = slots.get(start + i)
                     if slot is not None:
                         caption = f"Epoch {epoch + 1:02d}   #{slot + 1}/{len(slots)}   |   "
-                        if batch["mode"][i] == "JT":
+                        if batch["mode"][i] == "JT" and bf_w > 0 and bf_source == "teacher":
                             blob = jt_training_card(
                                 batch, i, pred, raw.stroke_regions, raw.patch_size, caption
                             )
                         else:
+                            domains = regions[i] if bf_source == "teacher" else None
                             blob = png(
-                                card(batch, i, pred, regions[i], raw.patch_size, caption=caption)
+                                card(batch, i, pred, domains, raw.patch_size, caption=caption)
                             )
                         local["train_previews"][slot] = blob
                 local["component_sums"] = [
@@ -936,9 +965,14 @@ def parser():
         "Local BF and Edge warmups disabled)",
     )
     p.add_argument("--mode-cycle", choices=sorted(MODE_CYCLES), default="bf70")
+    p.add_argument("--sampler-mode", choices=("v2", "naive_random"), default="v2")
     p.add_argument("--style-weight", type=float, default=STYLE_WEIGHT_FINAL)
     p.add_argument("--edge-weight", type=float, default=EDGE_WEIGHT_FINAL)
+    p.add_argument("--edge-mode", choices=("smooth_ms", "legacy_sigmoid"), default="smooth_ms")
     p.add_argument("--bf-weight", type=float, default=BF_WEIGHT_FINAL)
+    p.add_argument("--bf-source", choices=("teacher", "gt_static"), default="teacher")
+    p.add_argument("--bf-extra-k", type=float, default=BF_EXTRA_DEFECT_WEIGHT)
+    p.add_argument("--bf-missing-k", type=float, default=BF_MISSING_DEFECT_WEIGHT)
     p.add_argument("--skeleton-weight", type=float, default=0.0)
     p.add_argument("--skeleton-tube-radius", type=int, default=1)
     p.add_argument("--author-balance-power", type=float, default=0.0)
