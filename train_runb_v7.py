@@ -253,7 +253,19 @@ def atomic_save(value, path):
 
 
 def checkpoint(
-    output, raw, opt, scaler, sampler, signature, progress, local, device, rank, world, ema=None
+    output,
+    raw,
+    opt,
+    scaler,
+    sampler,
+    signature,
+    progress,
+    local,
+    device,
+    rank,
+    world,
+    ema=None,
+    polish_sampler=None,
 ):
     shard = dict(
         partial=local,
@@ -265,6 +277,8 @@ def checkpoint(
         extra = gan_state(raw)
         if ema is not None:
             extra["ema"] = ema.state_dict()
+        if polish_sampler is not None:
+            extra["polish_sampler"] = polish_sampler.state_dict()
         atomic_save(
             dict(
                 version=VERSION,
@@ -778,6 +792,9 @@ def fit(args, rank, world, device):
         signature["skeleton_match_gt"] = True
     if float(getattr(args, "dice_weight", 0.0)) > 0.0:
         signature.update(dice_weight=float(args.dice_weight), dice_formulation="ms_l1_dice_1_5_11")
+    polish_start = int(getattr(args, "polish_start_epoch", -1))
+    if polish_start >= 0:
+        signature["polish_start_epoch"] = polish_start
     if profile_name != "reviewed_229":
         signature["data_profile"] = profile_name
     if augment_all_modes:
@@ -878,6 +895,7 @@ def fit(args, rank, world, device):
     opt.register_step_post_hook(count_update)
     # Disable redundant FP16 GradScaler under bfloat16/CPU while keeping grad clipping & norm count.
     scaler = NativeScalerWithGradNormCount(enabled=False)
+    polish_sampler = None
     if replay_ds is not None:
         sampler = MixedReplaySampler(
             train.pairs,
@@ -894,6 +912,17 @@ def fit(args, rank, world, device):
         )
         raw.replay_ratio = sampler.effective_replay_ratio
         raw.replay_mode_weights = sampler.replay_mode_weights
+        if polish_start >= 0:
+            polish_sampler = ModeSampler(
+                train.pairs,
+                train.weights,
+                args.seed,
+                mode_cycle=mode_cycle(args),
+                microbatch_size=args.batch_size,
+                update_size=eb,
+                author_balance_power=args.author_balance_power,
+                sampler_mode=sampler_mode,
+            )
     else:
         sampler = ModeSampler(
             train.pairs,
@@ -918,6 +947,8 @@ def fit(args, rank, world, device):
     local = empty_partial()
     if saved:
         sampler.load_state_dict(saved["sampler"])
+        if polish_sampler is not None and "polish_sampler" in saved:
+            polish_sampler.load_state_dict(saved["polish_sampler"])
         opt.load_state_dict(saved["optimizer"])
         scaler.load_state_dict(saved["scaler"])
         if ema is not None and "ema" in saved:
@@ -944,23 +975,36 @@ def fit(args, rank, world, device):
     try:
         for epoch in range(progress["next_epoch"], args.epochs):
             raw.train()
+            in_polish = polish_start >= 0 and epoch >= polish_start
+            if in_polish:
+                train.augment_all_modes = False
+                train.augment_bf = False
+                active_sampler = polish_sampler if polish_sampler is not None else sampler
+                active_source = train
+                raw.replay_ratio = 0.0
+            else:
+                train.augment_all_modes = augment_all_modes
+                train.augment_bf = not args.no_bf_augment
+                active_sampler = sampler
+                active_source = train_source
+                raw.replay_ratio = sampler.effective_replay_ratio if replay_ds is not None else 0.0
             size = epoch_draw_count(epoch, len(train), eb)
-            sampler.begin(epoch, size)
+            active_sampler.begin(epoch, size)
             slots = (
                 train_slots(
-                    sampler.plan, world, args.train_preview_count, microbatch_size=args.batch_size
+                    active_sampler.plan, world, args.train_preview_count, microbatch_size=args.batch_size
                 )
                 if rank == 0 and args.train_preview_count > 0
                 else {}
             )
-            loader = make_loader(train_source, sampler.shard(rank, world), args, device, args.seed + epoch)
+            loader = make_loader(active_source, active_sampler.shard(rank, world), args, device, args.seed + epoch)
             opt.zero_grad(set_to_none=True)
             if opt_d is not None:
                 opt_d.zero_grad(set_to_none=True)
             d_mb_count = 0
             for step, batch in enumerate(loader):
                 if step % accum == 0:
-                    adjust_learning_rate(opt, epoch + (sampler.cursor + 0.5 * eb) / size, args)
+                    adjust_learning_rate(opt, epoch + (active_sampler.cursor + 0.5 * eb) / size, args)
                 update = (step + 1) % accum == 0
                 sync = model.no_sync() if world > 1 and not update else nullcontext()
                 im, gt, mask, valid = samples_to(batch, device)
@@ -1021,7 +1065,7 @@ def fit(args, rank, world, device):
                             d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
                     elif args.disc_accum > 0 and (step + 1) % args.disc_accum == 0 and not update:
                         d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
-                start = sampler.cursor + (step % accum) * args.batch_size * world
+                start = active_sampler.cursor + (step % accum) * args.batch_size * world
                 for i in range(len(im)) if rank == 0 else ():
                     slot = slots.get(start + i)
                     if slot is not None:
@@ -1054,11 +1098,11 @@ def fit(args, rank, world, device):
                     opt.zero_grad(set_to_none=True)
                     if disc_active:
                         d_mb_count = _step_disc(disc, opt_d, d_mb_count, device, world)
-                    sampler.advance(eb)
+                    active_sampler.advance(eb)
                     local["updates"] += optimizer_calls[0] - previous_calls
                     if (
                         args.save_every_updates
-                        and sampler.cursor < size
+                        and active_sampler.cursor < size
                         and (progress["updates"] + local["updates"]) % args.save_every_updates == 0
                     ):
                         checkpoint(
@@ -1074,6 +1118,7 @@ def fit(args, rank, world, device):
                             rank,
                             world,
                             ema=ema,
+                            polish_sampler=polish_sampler,
                         )
 
             epoch_totals = torch.tensor(
@@ -1089,7 +1134,7 @@ def fit(args, rank, world, device):
                     dist.all_reduce(gs)
                     gan_stats = [float(gs[0]), float(gs[1]), float(gs[2]), int(gs[3].item())]
             loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
-            if samples != size or sampler.cursor != size:
+            if samples != size or active_sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
             epoch_updates = size // eb
             train_loss = loss_sum / epoch_updates
@@ -1157,7 +1202,7 @@ def fit(args, rank, world, device):
                     train_samples=int(samples),
                     train_generator_batch_calls=int(calls),
                     cumulative=dict(progress),
-                    sampling=sampler.statistics(),
+                    sampling=active_sampler.statistics(),
                     gan=(
                         dict(
                             d_loss=gan_stats[0] / max(gan_stats[3], 1),
@@ -1216,7 +1261,19 @@ def fit(args, rank, world, device):
             gan_stats = [0.0, 0.0, 0.0, 0]
             if not getattr(args, "no_save_last", False):
                 checkpoint(
-                    out, raw, opt, scaler, sampler, signature, progress, local, device, rank, world, ema=ema
+                    out,
+                    raw,
+                    opt,
+                    scaler,
+                    sampler,
+                    signature,
+                    progress,
+                    local,
+                    device,
+                    rank,
+                    world,
+                    ema=ema,
+                    polish_sampler=polish_sampler,
                 )
     finally:
         if writer:
@@ -1317,6 +1374,12 @@ def parser():
     p.add_argument("--replay-path", type=Path, default=None)
     p.add_argument("--replay-ratio", type=float, default=0.0)
     p.add_argument("--replay-bf-fraction", type=float, default=0.5)
+    p.add_argument(
+        "--polish-start-epoch",
+        type=int,
+        default=-1,
+        help="epoch (>=0) to disable affine jitter and RHSEDB replay for pure CalliPhase tip polish",
+    )
     p.add_argument("--val-metric", choices=("val_l1", "gen_score"), default="val_l1")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     return p

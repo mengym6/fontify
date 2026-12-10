@@ -604,6 +604,29 @@ class TestRouteEMetrics(unittest.TestCase):
         sk_faded.sum().backward()
         self.assertGreater(float(pred_faded.grad[0, :, 32, 32].sum()), 0.0)
 
+    def test_polish_start_epoch_cli_and_defaults(self):
+        import types
+        import train_runb_v7 as tv7
+
+        args = tv7.parser().parse_args(
+            [
+                "--data-profile",
+                "no_leak_116",
+                "--dice-weight",
+                "0.30",
+                "--skeleton-match-gt",
+                "--polish-start-epoch",
+                "50",
+            ]
+        )
+        self.assertEqual(args.polish_start_epoch, 50)
+        self.assertAlmostEqual(args.dice_weight, 0.30)
+        self.assertTrue(args.skeleton_match_gt)
+        default_args = tv7.parser().parse_args([])
+        self.assertEqual(default_args.polish_start_epoch, -1)
+        self.assertEqual(default_args.dice_weight, 0.0)
+        self.assertFalse(default_args.skeleton_match_gt)
+
 
 if __name__ == "__main__":
     unittest.main()
