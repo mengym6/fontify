@@ -144,8 +144,8 @@ def build_scratch_train_argv(cfg: dict[str, Any], space_cfg: dict[str, Any]) -> 
         "--teacher", str(cfg.get("teacher", data["teacher"])),
         "--output", str(cfg["model_dir"]),
         "--decoder", str(fixed["decoder"]),
-        "--batch-size", str(int(fixed["batch_size"])),
-        "--workers", str(int(fixed["workers"])),
+        "--batch-size", str(int(cfg.get("batch_size", fixed["batch_size"]))),
+        "--workers", str(int(cfg.get("workers", fixed["workers"]))),
         "--effective-batch", str(int(fixed["effective_batch"])),
         "--mode-cycle", str(fixed["mode_cycle"]),
         "--epochs", str(epochs),
@@ -174,7 +174,7 @@ def build_scratch_train_argv(cfg: dict[str, Any], space_cfg: dict[str, Any]) -> 
         "--adv-ramp-epochs", str(int(fixed["adv_ramp_epochs"])),
         "--disc-start-epoch", str(int(fixed["disc_start_epoch"])),
         "--disc-lr", f"{float(cli_p['disc_lr']):.8g}",
-        "--disc-accum", str(int(fixed["disc_accum"])),
+        "--disc-accum", str(int(cfg.get("disc_accum", fixed["disc_accum"]))),
         "--snapshot-every", str(snapshot_every),
         "--seed", str(int(cfg.get("seed", 0))),
         "--train-preview-count", str(int(cfg.get("train_preview_count", 0))),
@@ -264,7 +264,7 @@ def _write_manifest(
     manifest = {
         "project": f"fontify_v8_scratch_{wave_name}",
         "wave": wave_name,
-        "gpus": [0, 1],
+        "gpus": [0] if all(c.get("exec_mode") == "single_gpu" for c in trial_cfgs) else [0, 1],
         "max_parallel": 1,
         "oom_retry": {"delay": 120, "max_attempts": 2},
         "jobs": jobs,
@@ -721,6 +721,10 @@ def main() -> None:
         p.add_argument("--work-dir", type=Path, required=True)
         p.add_argument("--work-rel", type=str, default=None)
         p.add_argument("--space", type=Path, default=DEFAULT_SPACE)
+        p.add_argument("--exec-mode", choices=("ddp2", "single_gpu"), default=None)
+        p.add_argument("--batch-size", type=int, default=None)
+        p.add_argument("--disc-accum", type=int, default=None)
+        p.add_argument("--workers", type=int, default=None)
         if name in ("plan-wave1", "plan-wave2"):
             p.add_argument("--scales", type=Path, required=True, help="grad_scales.json from grad_probe.py")
 
@@ -735,6 +739,15 @@ def main() -> None:
         return
 
     space_cfg = json.loads(args.space.read_text(encoding="utf-8"))
+    wave_key = args.cmd.replace("plan-", "")
+    if args.exec_mode is not None:
+        space_cfg["waves"][wave_key]["exec_mode"] = args.exec_mode
+    if args.batch_size is not None:
+        space_cfg["fixed_args"]["batch_size"] = int(args.batch_size)
+    if args.disc_accum is not None:
+        space_cfg["fixed_args"]["disc_accum"] = int(args.disc_accum)
+    if args.workers is not None:
+        space_cfg["fixed_args"]["workers"] = int(args.workers)
     for d in ("configs", "results", "logs"):
         (args.work_dir / d).mkdir(parents=True, exist_ok=True)
     work_rel = args.work_rel or str(args.work_dir.relative_to(ROOT) if args.work_dir.is_relative_to(ROOT) else args.work_dir)
@@ -749,6 +762,17 @@ def main() -> None:
         out = plan_wave2(args.work_dir, space_cfg, args.space, scales, work_rel=work_rel)
     else:
         out = plan_wave3(args.work_dir, space_cfg, args.space, work_rel=work_rel)
+    if any(x is not None for x in (args.batch_size, args.disc_accum, args.workers)):
+        for tid in out["trial_ids"]:
+            cp = args.work_dir / "configs" / f"{tid}.json"
+            c = json.loads(cp.read_text(encoding="utf-8"))
+            if args.batch_size is not None:
+                c["batch_size"] = int(args.batch_size)
+            if args.disc_accum is not None:
+                c["disc_accum"] = int(args.disc_accum)
+            if args.workers is not None:
+                c["workers"] = int(args.workers)
+            atomic_write_json(cp, c)
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
