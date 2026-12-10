@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "project": "fontify_runb_v8_scratch_hpo",
+  "method": "option_a_grad_normalized_unbiased_unit_box",
+  "description": "From-scratch ep14 loss-weight HPO: RGB=1.0 fixed, 7 global weights normalized by Stage 0 gradient scale s_i and searched unbiasedly in [0, 1], plus Local BF bf_extra_k/bf_missing_k and disc_lr.",
+  "data": {
+    "data_path": "fontdata_runb_reviewed",
+    "data_commit": "8ac368d4363c3f8127a5171d0d55d65b1a01246f",
+    "parent": "models/vit_base_font/checkpoint-14.pth",
+    "teacher": "stroke_extraction/weights_v3_ep30",
+    "val_split_file": "tools/hpo_v8/val_split_148_81.json"
+  },
+  "fixed_args": {
+    "decoder": "progressive",
+    "batch_size": 2,
+    "workers": 4,
+    "effective_batch": 64,
+    "lr": 0.001,
+    "min_lr": 1e-05,
+    "warmup_epochs": 10,
+    "weight_decay": 0.1,
+    "layer_decay": 0.8,
+    "clip_grad": 3.0,
+    "mode_cycle": "full40",
+    "bf_start_epoch": 5,
+    "bf_ramp_epochs": 5,
+    "edge_start_epoch": 6,
+    "edge_ramp_epochs": 8,
+    "adv_start_epoch": 8,
+    "adv_ramp_epochs": 8,
+    "disc_start_epoch": 0,
+    "disc_accum": 4,
+    "skeleton_tube_radius": 1,
+    "author_balance_power": 0.0
+  },
+  "anchor_defaults": {
+    "style_weight": 14.73,
+    "edge_weight": 0.5,
+    "bf_weight": 0.32,
+    "bf_extra_k": 1.0,
+    "bf_missing_k": 4.0,
+    "skeleton_weight": 0.3,
+    "content_weight": 0.6,
+    "tolerance_weight": 0.8,
+    "adv_weight": 0.1,
+    "disc_lr": 0.0002
+  },
+  "alpha_to_cli_map": {
+    "alpha_style": ["style_weight", "style"],
+    "alpha_edge": ["edge_weight", "edge"],
+    "alpha_bf": ["bf_weight", "bf"],
+    "alpha_skeleton": ["skeleton_weight", "skeleton"],
+    "alpha_content": ["content_weight", "content"],
+    "alpha_tolerance": ["tolerance_weight", "tolerance"],
+    "alpha_adv": ["adv_weight", "adv"]
+  },
+  "search_space": {
+    "alpha_style": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "alpha_edge": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "alpha_bf": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "bf_extra_k": {"type": "pow2", "low": 0.0, "high": 4.0},
+    "bf_missing_k": {"type": "pow2", "low": 0.0, "high": 8.0},
+    "alpha_skeleton": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "alpha_content": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "alpha_tolerance": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "alpha_adv": {"type": "pow2", "low": 0.0, "high": 1.0},
+    "disc_lr": {"type": "choice", "values": [5e-05, 0.0001, 0.0002]}
+  },
+  "objective": {
+    "weights": {
+      "iou@0.5": 0.4,
+      "macro9_iou": 0.25,
+      "bF@2": 0.2,
+      "skRecall_w0-8": 0.15
+    },
+    "ink_deadzone": 0.02,
+    "ink_penalty": 0.5
+  },
+  "constraints": {
+    "inkR_min": 0.95,
+    "inkR_max": 1.03,
+    "mid_gray_max": 0.013,
+    "mid_gray_max_short": 0.022,
+    "short_horizon_epoch_cutoff": 35,
+    "perim_ratio_max": 1.05,
+    "bf_match_rate_min": 0.91,
+    "d_loss_min": 0.4,
+    "d_loss_max": 2.2,
+    "require_d_real_gt_fake": true,
+    "max_author_drop": 0.015
+  },
+  "kill_switches": [
+    {
+      "name": "ep12_early_guard",
+      "check_epoch": 12,
+      "iou_min": 0.2,
+      "mid_gray_max": 0.08,
+      "d_loss_min": 0.15,
+      "d_loss_max": 2.5
+    },
+    {
+      "name": "ep16_full_weight_guard",
+      "check_epoch": 16,
+      "mid_gray_max": 0.045,
+      "inkR_min": 0.85,
+      "inkR_max": 1.15,
+      "d_loss_min": 0.2,
+      "d_loss_max": 2.4,
+      "val_l1_margin_over_anchor": 0.08
+    }
+  ],
+  "kill_switch_poll_seconds": 15,
+  "waves": {
+    "stage0": {
+      "description": "From-scratch 30ep new-schedule baseline anchor (D@ep0, LR warmup=10, BF 5+5, Edge 6+8, Adv 8+8) for gradient scale calibration.",
+      "exec_mode": "ddp2",
+      "epochs": 30,
+      "snapshot_every": 10,
+      "keep_last": true,
+      "n_train_eval": 0,
+      "reveal_lockbox": false,
+      "seed": 0
+    },
+    "wave1": {
+      "description": "Unbiased global Sobol/LHS sweep over [0, 1]^7 (gradient-normalized) x bf_extra_k/bf_missing_k x disc_lr.",
+      "exec_mode": "ddp2",
+      "epochs": 30,
+      "snapshot_every": 30,
+      "n_trials": 16,
+      "n_train_eval": 0,
+      "reveal_lockbox": false,
+      "seed": 20261210
+    },
+    "wave2": {
+      "description": "Adaptive TPE refinement + automatic boundary expansion (1.5x when Top-3 hits upper 10%).",
+      "exec_mode": "ddp2",
+      "epochs": 30,
+      "snapshot_every": 30,
+      "n_tpe": 7,
+      "n_boundary": 3,
+      "boundary_margin": 0.1,
+      "expand_factor": 1.5,
+      "n_train_eval": 0,
+      "reveal_lockbox": false,
+      "seed": 20261211
+    },
+    "wave3": {
+      "description": "Full 80ep from-scratch promotion of diverse Top-3 + S0_80ep control with lockbox(81) reveal.",
+      "exec_mode": "ddp2",
+      "epochs": 80,
+      "snapshot_every": 40,
+      "top_k": 3,
+      "include_anchor_80ep": true,
+      "n_train_eval": 229,
+      "reveal_lockbox": true,
+      "seed": 0
+    }
+  }
+}

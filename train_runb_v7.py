@@ -179,7 +179,11 @@ def generator(args, state=None):
     model = configure_v7(model, teacher)
     model.style_weight = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
     model.edge_weight_final = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
+    model.edge_warmup_epochs = int(getattr(args, "edge_start_epoch", EDGE_WARMUP_EPOCHS))
+    model.loss_warmup_duration = int(getattr(args, "edge_ramp_epochs", EDGE_WARMUP_DURATION))
     model.bf_weight_final = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
+    model.bf_warmup_epochs = int(getattr(args, "bf_start_epoch", BF_WARMUP_EPOCHS))
+    model.bf_warmup_duration = int(getattr(args, "bf_ramp_epochs", BF_WARMUP_DURATION))
     model.bf_extra_defect_weight = float(getattr(args, "bf_extra_k", BF_EXTRA_DEFECT_WEIGHT))
     model.bf_missing_defect_weight = float(getattr(args, "bf_missing_k", BF_MISSING_DEFECT_WEIGHT))
     model.bf_source = getattr(args, "bf_source", "teacher")
@@ -255,9 +259,12 @@ def gan_state(raw):
     return dict(discriminator=disc.state_dict(), disc_optimizer=raw._v7_disc_opt.state_dict())
 
 
-def disc_is_active(disc, epoch, adv_start_epoch):
-    """Warm up D only 1 epoch before adv_start_epoch so delayed GAN runs never overtrain D early."""
-    return disc is not None and epoch >= max(0, int(adv_start_epoch) - 1)
+def disc_is_active(disc, epoch, adv_start_epoch, disc_start_epoch=None):
+    """Warm up D 1 epoch before adv_start_epoch by default, or from disc_start_epoch when set."""
+    if disc is None:
+        return False
+    start = max(0, int(adv_start_epoch) - 1) if disc_start_epoch is None else int(disc_start_epoch)
+    return epoch >= start
 
 
 def _step_disc(disc, opt_d, d_mb_count, device, world):
@@ -526,7 +533,14 @@ def fit(args, rank, world, device):
     clip_grad = float(getattr(args, "clip_grad", 3.0))
     style_w = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
     edge_w = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
+    edge_start = int(getattr(args, "edge_start_epoch", EDGE_WARMUP_EPOCHS))
+    edge_ramp = int(getattr(args, "edge_ramp_epochs", EDGE_WARMUP_DURATION))
     bf_w = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
+    bf_start = int(getattr(args, "bf_start_epoch", BF_WARMUP_EPOCHS))
+    bf_ramp = int(getattr(args, "bf_ramp_epochs", BF_WARMUP_DURATION))
+    disc_start = getattr(args, "disc_start_epoch", None)
+    if disc_start is not None:
+        disc_start = int(disc_start)
     extra_k = float(getattr(args, "bf_extra_k", BF_EXTRA_DEFECT_WEIGHT))
     missing_k = float(getattr(args, "bf_missing_k", BF_MISSING_DEFECT_WEIGHT))
     bf_source = getattr(args, "bf_source", "teacher")
@@ -541,6 +555,8 @@ def fit(args, rank, world, device):
         or not (0.0 < ld <= 1.0)
         or clip_grad < 0
         or min(style_w, edge_w, bf_w) < 0
+        or min(edge_start, edge_ramp, bf_start, bf_ramp) < 0
+        or (disc_start is not None and disc_start < 0)
         or not all(math.isfinite(k) and k >= 0 for k in (extra_k, missing_k))
         or not (0 <= args.train_preview_count <= TRAIN_SLOTS)
         or eb % (world * args.batch_size)
@@ -566,13 +582,13 @@ def fit(args, rank, world, device):
         edge_beta=EDGE_BETA,
         edge_scales=list(EDGE_SCALES),
         edge_scale_weights=list(EDGE_SCALE_WEIGHTS),
-        edge_warmup_epochs=EDGE_WARMUP_EPOCHS,
-        edge_warmup_duration=EDGE_WARMUP_DURATION,
+        edge_warmup_epochs=edge_start,
+        edge_warmup_duration=edge_ramp,
         edge_weight_final=edge_w,
         bf_local_reduction="window_conditional_active_full_area_asym_norm",
         bf_norm_mode=BF_NORM_MODE,
-        bf_warmup_epochs=BF_WARMUP_EPOCHS,
-        bf_warmup_duration=BF_WARMUP_DURATION,
+        bf_warmup_epochs=bf_start,
+        bf_warmup_duration=bf_ramp,
         bf_weight_final=bf_w,
         bf_extra_defect_weight=extra_k,
         bf_missing_defect_weight=missing_k,
@@ -616,6 +632,8 @@ def fit(args, rank, world, device):
         signature["edge_mode"] = edge_mode
     if sampler_mode != "v2":
         signature["sampler_mode"] = sampler_mode
+    if disc_start is not None:
+        signature["disc_start_epoch"] = disc_start
     if wd != 0.1:
         signature["weight_decay"] = wd
     if ld != 0.8:
@@ -783,7 +801,7 @@ def fit(args, rank, world, device):
                         parameters=raw.parameters(),
                         update_grad=update,
                     )
-                disc_active = disc_is_active(disc, epoch, args.adv_start_epoch)
+                disc_active = disc_is_active(disc, epoch, args.adv_start_epoch, disc_start)
                 if disc_active:
                     rows = [i for i, m in enumerate(batch["mode"]) if m != "BF"]
                     if rows:
@@ -968,8 +986,12 @@ def parser():
     p.add_argument("--sampler-mode", choices=("v2", "naive_random"), default="v2")
     p.add_argument("--style-weight", type=float, default=STYLE_WEIGHT_FINAL)
     p.add_argument("--edge-weight", type=float, default=EDGE_WEIGHT_FINAL)
+    p.add_argument("--edge-start-epoch", type=int, default=EDGE_WARMUP_EPOCHS)
+    p.add_argument("--edge-ramp-epochs", type=int, default=EDGE_WARMUP_DURATION)
     p.add_argument("--edge-mode", choices=("smooth_ms", "legacy_sigmoid"), default="smooth_ms")
     p.add_argument("--bf-weight", type=float, default=BF_WEIGHT_FINAL)
+    p.add_argument("--bf-start-epoch", type=int, default=BF_WARMUP_EPOCHS)
+    p.add_argument("--bf-ramp-epochs", type=int, default=BF_WARMUP_DURATION)
     p.add_argument("--bf-source", choices=("teacher", "gt_static"), default="teacher")
     p.add_argument("--bf-extra-k", type=float, default=BF_EXTRA_DEFECT_WEIGHT)
     p.add_argument("--bf-missing-k", type=float, default=BF_MISSING_DEFECT_WEIGHT)
@@ -986,6 +1008,7 @@ def parser():
     p.add_argument("--adv-weight", type=float, default=0.0)
     p.add_argument("--adv-start-epoch", type=int, default=1)
     p.add_argument("--adv-ramp-epochs", type=int, default=2)
+    p.add_argument("--disc-start-epoch", type=int, default=None)
     p.add_argument("--disc-lr", type=float, default=2e-4)
     p.add_argument("--disc-accum", type=int, default=0)
     p.add_argument("--decoder", choices=("linear", "progressive"), default="linear")
