@@ -293,7 +293,7 @@ class TestRouteBRHSEDBReplay(unittest.TestCase):
                 "win_mode_count": torch.tensor([8, 8]),
                 "win_bf_active_count": torch.tensor([0, 0]),
             }
-            _, _, _, bf_ps, bf_elig, _, _, _, _, adv_ps, _, _ = per_sample_losses(
+            _, _, _, bf_ps, bf_elig, _, _, _, _, adv_ps, _, _, _ = per_sample_losses(
                 m, pred, target, mask, valid, batch, adv_active=True
             )
             self.assertEqual(teacher.calls, 0)
@@ -530,6 +530,79 @@ class TestRouteEMetrics(unittest.TestCase):
         ics = _probe_prompt_sensitivity(_PromptAwareDummy(), ds, panel[:4], torch.device("cpu"))
         self.assertEqual(ics["n_probes"], 4)
         self.assertGreater(ics["ics_mean_l1_change"], 0.0)
+
+    def test_multiscale_soft_dice_blocks_evasion_and_skeleton_match_gt_preserves_soft_gray(self):
+        from util.pen_loss import multiscale_soft_dice_loss, skeleton_recall_loss
+
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+
+        def to_norm(gray01):
+            return (gray01.expand(-1, 3, -1, -1) - mean) / std
+
+        h = w = 64
+        gt_gray = torch.ones(1, 1, h, w)
+        # Draw a soft-gray calligraphic stroke (gray=0.25 -> ink=0.75) inside [16:48, 28:36]
+        gt_gray[:, :, 16:48, 28:36] = 0.25
+        gt = to_norm(gt_gray)
+        sup = torch.zeros(1, 1, h, w, dtype=torch.bool)
+        sup[:, :, 8:56, 8:56] = True
+
+        # 1) Exact match -> 0 loss
+        l_exact = multiscale_soft_dice_loss(gt, gt, sup)
+        self.assertAlmostEqual(float(l_exact.item()), 0.0, places=5)
+
+        # 2) All-white erase evasion -> high loss (~1.0)
+        white = to_norm(torch.ones_like(gt_gray))
+        l_erase = multiscale_soft_dice_loss(white, gt, sup)
+        self.assertGreater(float(l_erase.item()), 0.90)
+
+        # 3) Bloating / over-thickening evasion -> strictly positive loss & pushes extra ink back to white
+        bloat_gray = gt_gray.clone()
+        bloat_gray[:, :, 16:48, 22:42] = 0.25
+        bloat = to_norm(bloat_gray).requires_grad_(True)
+        l_bloat = multiscale_soft_dice_loss(bloat, gt, sup)
+        self.assertGreater(float(l_bloat.item()), 0.20)
+        l_bloat.sum().backward()
+        # Extra ink outside GT stroke ([20, 24]) has negative grad wrt pred RGB (wants gray UP toward white)
+        self.assertLess(float(bloat.grad[0, :, 20, 24].sum()), 0.0)
+        # Strictly zero grad outside support
+        self.assertEqual(float(bloat.grad[:, :, :8, :].abs().sum()), 0.0)
+
+        # 4) Over-blackening soft gray (0.25 -> 0.00 or -0.20) -> penalized & pushes gray back UP toward 0.25
+        overblack_gray = gt_gray.clone()
+        overblack_gray[:, :, 16:48, 28:36] = -0.10
+        overblack = to_norm(overblack_gray).requires_grad_(True)
+        l_overblack = multiscale_soft_dice_loss(overblack, gt, sup)
+        self.assertGreater(float(l_overblack.item()), 0.05)
+        l_overblack.sum().backward()
+        self.assertLess(float(overblack.grad[0, :, 32, 32].sum()), 0.0)
+
+        # 5) Gray-ghost evasion (0.51 everywhere on stroke) -> penalized with smooth gradient
+        ghost_gray = gt_gray.clone()
+        ghost_gray[:, :, 16:48, 28:36] = 0.51
+        l_ghost = multiscale_soft_dice_loss(to_norm(ghost_gray), gt, sup)
+        self.assertGreater(float(l_ghost.item()), 0.15)
+
+        # 6) skeleton_recall_loss(..., match_gt_gray=True) does NOT crush soft gray (0.25) to 0.0
+        pred_exact = to_norm(gt_gray).requires_grad_(True)
+        sk_exact = skeleton_recall_loss(pred_exact, gt, sup, match_gt_gray=True)
+        self.assertAlmostEqual(float(sk_exact.item()), 0.0, places=5)
+        sk_exact.sum().backward()
+        self.assertEqual(float(pred_exact.grad.abs().sum()), 0.0)
+
+        # Legacy match_gt_gray=False still gives ~0.25 on soft gray
+        sk_legacy = skeleton_recall_loss(to_norm(gt_gray), gt, sup, match_gt_gray=False)
+        self.assertGreater(float(sk_legacy.item()), 0.20)
+
+        # When stroke is faded (0.60 > 0.25), match_gt_gray=True pulls it back down toward 0.25
+        faded_gray = gt_gray.clone()
+        faded_gray[:, :, 16:48, 28:36] = 0.60
+        pred_faded = to_norm(faded_gray).requires_grad_(True)
+        sk_faded = skeleton_recall_loss(pred_faded, gt, sup, match_gt_gray=True)
+        self.assertGreater(float(sk_faded.item()), 0.30)
+        sk_faded.sum().backward()
+        self.assertGreater(float(pred_faded.grad[0, :, 32, 32].sum()), 0.0)
 
 
 if __name__ == "__main__":

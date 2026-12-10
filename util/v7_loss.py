@@ -10,6 +10,7 @@ from util.pen_loss import (
     linear_gray01,
     local_bf_loss,
     masked_mean,
+    multiscale_soft_dice_loss,
     pixel_domain,
     skeleton_recall_loss,
     smooth_multiscale_edge_loss,
@@ -186,10 +187,12 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     style_pred = torch.where(area, pred, target.detach())
     style_ps = vgg_style_per_sample(model, style_pred, target)
     skel_w = float(getattr(model, "skeleton_weight", 0.0))
+    skel_match_gt = bool(getattr(model, "skeleton_match_gt", False))
     content_w = float(getattr(model, "content_weight", 0.0))
     tol_w = float(getattr(model, "tolerance_weight", 0.0))
     term_w = float(getattr(model, "terminal_weight", 0.0))
     spread_w = float(getattr(model, "spread_weight", 0.0))
+    dice_w = float(getattr(model, "dice_weight", 0.0))
     disc = get_discriminator(model)
     adv_on = disc is not None and (
         bool(adv_active) if adv_active is not None else float(getattr(model, "adv_weight", 0.0)) > 0
@@ -213,6 +216,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     tol_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     term_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     spread_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
+    dice_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     adv_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
     bf_eligible = [False] * n
     domains = [None] * n
@@ -269,6 +273,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
             skel_list[i] = skeleton_recall_loss(
                 pg, gt_l, aux_sup, tube_radius=tube_radius,
                 min_pixels=int(getattr(model, "skeleton_min_pixels", 16)),
+                match_gt_gray=skel_match_gt,
             )[0]
         if content_w > 0:
             content_list[i] = vgg_content_per_sample(
@@ -284,6 +289,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
             )[0]
         if spread_w > 0:
             spread_list[i] = ink_spread_loss(pg, gt_l, aux_sup)[0]
+        if dice_w > 0:
+            dice_list[i] = multiscale_soft_dice_loss(pg, gt_l, aux_sup)[0]
         if adv_on and not is_replay[i]:
             if image is None:
                 raise ValueError("adversarial term needs batch['_image']")
@@ -331,6 +338,7 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
         torch.stack(adv_list),
         torch.stack(term_list),
         torch.stack(spread_list),
+        torch.stack(dice_list),
     )
 
 
@@ -368,12 +376,13 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
     """
     adv_weight = adv_schedule(model, epoch)
     (rgb_ps, style_ps, edge_ps, bf_ps, bf_eligible, domains, skel_ps, content_ps, tol_ps,
-     adv_ps, term_ps, spread_ps) = per_sample_losses(model, pred, target, mask, valid, batch, adv_active=adv_weight > 0)
+     adv_ps, term_ps, spread_ps, dice_ps) = per_sample_losses(model, pred, target, mask, valid, batch, adv_active=adv_weight > 0)
     skel_weight = float(getattr(model, "skeleton_weight", 0.0))
     content_weight = float(getattr(model, "content_weight", 0.0))
     tol_weight = float(getattr(model, "tolerance_weight", 0.0))
     term_weight = float(getattr(model, "terminal_weight", 0.0))
     spread_weight = float(getattr(model, "spread_weight", 0.0))
+    dice_weight = float(getattr(model, "dice_weight", 0.0))
     modes = batch["mode"]
     n = len(pred)
     _, edge_weight = model.get_dynamic_loss_weights(epoch)
@@ -457,6 +466,7 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         (base_w * (adv_weight * adv_ps)).sum(),
         (base_w * (term_weight * term_ps)).sum(),
         (base_w * (spread_weight * spread_ps)).sum(),
+        (base_w * (dice_weight * dice_ps)).sum(),
     )
     loss = sum(parts)
     if part_sums is not None:

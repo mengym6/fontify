@@ -33,6 +33,7 @@ from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import (
     blur_pyramid_loss,
     local_bf_loss,
+    multiscale_soft_dice_loss,
     pixel_domain,
     skeleton_recall_loss,
     terminal_detail_loss,
@@ -218,6 +219,7 @@ def generator(args, state=None):
     model.mode_weights = mode_ratios(mode_cycle(args))
     model.skeleton_weight = float(getattr(args, "skeleton_weight", 0.0))
     model.skeleton_tube_radius = int(getattr(args, "skeleton_tube_radius", 1))
+    model.skeleton_match_gt = bool(getattr(args, "skeleton_match_gt", False))
     model.content_weight = float(getattr(args, "content_weight", 0.0))
     model.tolerance_weight = float(getattr(args, "tolerance_weight", 0.0))
     model.adv_weight = float(getattr(args, "adv_weight", 0.0))
@@ -228,6 +230,7 @@ def generator(args, state=None):
     model.terminal_missing_k = float(getattr(args, "terminal_missing_k", 2.0))
     model.hard_gamma = float(getattr(args, "hard_gamma", 0.0))
     model.spread_weight = float(getattr(args, "spread_weight", 0.0))
+    model.dice_weight = float(getattr(args, "dice_weight", 0.0))
     if getattr(args, "init_from", None) is not None:
         # Warm-started continuation: the parent run already finished its Local BF / Edge warmups.
         model.bf_warmup_epochs = model.bf_warmup_duration = 0
@@ -380,13 +383,15 @@ def validate(
     _, edge_weight = raw.get_dynamic_loss_weights(epoch)
     bf_weight = bf_local_weight(raw, epoch)
     skel_weight = float(getattr(raw, "skeleton_weight", 0.0))
+    skel_match_gt = bool(getattr(raw, "skeleton_match_gt", False))
     content_weight = float(getattr(raw, "content_weight", 0.0))
     tol_weight = float(getattr(raw, "tolerance_weight", 0.0))
     adv_weight = adv_schedule(raw, epoch)
     term_weight = float(getattr(raw, "terminal_weight", 0.0))
     spread_weight = float(getattr(raw, "spread_weight", 0.0))
-    # [skeleton_sum, content_sum, tolerance_sum, adversarial_sum, terminal_sum, spread_sum]
-    aux_acc = torch.zeros(6, device=device, dtype=torch.float64)
+    dice_weight = float(getattr(raw, "dice_weight", 0.0))
+    # [skeleton_sum, content_sum, tolerance_sum, adversarial_sum, terminal_sum, spread_sum, dice_sum]
+    aux_acc = torch.zeros(7, device=device, dtype=torch.float64)
 
     for batch in loader:
         im, gt, mask, valid = samples_to(batch, device)
@@ -424,7 +429,8 @@ def validate(
         full_sup = v_l.all(dim=1, keepdim=True)
         if skel_weight > 0:
             skel_ps = skeleton_recall_loss(
-                pg, gt_l, full_sup, tube_radius=int(getattr(raw, "skeleton_tube_radius", 1))
+                pg, gt_l, full_sup, tube_radius=int(getattr(raw, "skeleton_tube_radius", 1)),
+                match_gt_gray=skel_match_gt,
             )
             aux_acc[0] += (skel_weight * skel_ps).double().sum()
         if content_weight > 0:
@@ -445,6 +451,8 @@ def validate(
             aux_acc[4] += (term_weight * term_ps).double().sum()
         if spread_weight > 0:
             aux_acc[5] += (spread_weight * ink_spread_loss(pg, gt_l, full_sup)).double().sum()
+        if dice_weight > 0:
+            aux_acc[6] += (dice_weight * multiscale_soft_dice_loss(pg, gt_l, full_sup)).double().sum()
 
         # Diagnostic [0,1] FG/BG L1, corpus IoU, ink_ratio and mid_gray fraction.
         pr01, gt01 = rgb01(pg), rgb01(gt_l)
@@ -565,6 +573,7 @@ def validate(
         aux_acc[3].item() / total_n,
         aux_acc[4].item() / total_n,
         aux_acc[5].item() / total_n,
+        aux_acc[6].item() / total_n,
     ]
     objective = math.fsum(val_parts)
     stats = dict(
@@ -651,7 +660,7 @@ def fit(args, rank, world, device):
         or not (0.0 <= ema_decay < 1.0)
         or not (0.0 <= replay_ratio < 1.0)
         or not (0.0 <= replay_bf_fraction <= 1.0)
-        or min(style_w, edge_w, bf_w) < 0
+        or min(style_w, edge_w, bf_w, float(getattr(args, "dice_weight", 0.0))) < 0
         or not all(math.isfinite(k) and k >= 0 for k in (extra_k, missing_k))
         or not (0 <= args.train_preview_count <= TRAIN_SLOTS)
         or eb % (world * args.batch_size)
@@ -765,6 +774,10 @@ def fit(args, rank, world, device):
         signature.update(hard_gamma=args.hard_gamma, hard_clamp=[0.5, 2.0], hard_ema=0.3)
     if args.spread_weight > 0:
         signature.update(spread_weight=args.spread_weight, spread_light=0.8)
+    if getattr(args, "skeleton_match_gt", False):
+        signature["skeleton_match_gt"] = True
+    if float(getattr(args, "dice_weight", 0.0)) > 0.0:
+        signature.update(dice_weight=float(args.dice_weight), dice_formulation="ms_l1_dice_1_5_11")
     if profile_name != "reviewed_229":
         signature["data_profile"] = profile_name
     if augment_all_modes:
@@ -1235,6 +1248,7 @@ def parser():
     p.add_argument("--bf-missing-k", type=float, default=BF_MISSING_DEFECT_WEIGHT)
     p.add_argument("--skeleton-weight", type=float, default=0.0)
     p.add_argument("--skeleton-tube-radius", type=int, default=1)
+    p.add_argument("--skeleton-match-gt", action="store_true")
     p.add_argument("--author-balance-power", type=float, default=0.0)
     p.add_argument("--content-weight", type=float, default=0.0)
     p.add_argument("--tolerance-weight", type=float, default=0.0)
@@ -1243,6 +1257,7 @@ def parser():
     p.add_argument("--terminal-missing-k", type=float, default=2.0)
     p.add_argument("--hard-gamma", type=float, default=0.0)
     p.add_argument("--spread-weight", type=float, default=0.0)
+    p.add_argument("--dice-weight", type=float, default=0.0)
     p.add_argument("--adv-weight", type=float, default=0.0)
     p.add_argument("--adv-start-epoch", type=int, default=1)
     p.add_argument("--adv-ramp-epochs", type=int, default=2)

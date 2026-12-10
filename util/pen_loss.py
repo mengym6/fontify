@@ -104,14 +104,16 @@ def skeleton_recall_loss(
     ink_threshold=0.5,
     min_pixels=16,
     iters=48,
+    match_gt_gray=False,
 ):
     """Per-sample Skeleton Recall loss (Kirchhoff et al., ECCV 2024) on the GT ink skeleton.
 
     The tubed skeleton of the *full* GT glyph is restricted to the supervised `support`; the
-    loss is the mean predicted gray (clamped at 0 from below only, so whiter-than-white pixels
-    still receive gradient) along it. Every unit of stroke length counts equally regardless of
-    stroke width, so thin strokes are no longer outvoted by thick ones. The target is anchored
-    on fixed GT strokes (no teacher threshold cliff). support: bool [B,1,H,W]. Returns [B].
+    loss is the mean predicted gray (or `relu(gray - gt_gray)` when `match_gt_gray=True` so
+    soft-gray strokes are never crushed to pitch-black) along it. Every unit of stroke length
+    counts equally regardless of stroke width, so thin strokes are no longer outvoted by thick
+    ones. The target is anchored on fixed GT strokes (no teacher threshold cliff).
+    support: bool [B,1,H,W]. Returns [B].
     """
     with torch.autocast(device_type=pred.device.type, enabled=False):
         sup = support.bool()
@@ -123,9 +125,58 @@ def skeleton_recall_loss(
             tube = F.max_pool2d(tube, k, 1, int(tube_radius))
         tube = tube * ink * sup.float()
         n = tube.sum(dim=(1, 2, 3))
-        gray = linear_gray01(pred, clamp=False).clamp_min(0.0)
-        value = (gray * tube).sum(dim=(1, 2, 3)) / (n + EPS)
+        gray = linear_gray01(pred, clamp=False)
+        deficit = F.relu(gray - gt_gray) if match_gt_gray else gray.clamp_min(0.0)
+        value = (deficit * tube).sum(dim=(1, 2, 3)) / (n + EPS)
         return torch.where(n >= float(min_pixels), value, gray.new_zeros(()))
+
+
+def multiscale_soft_dice_loss(
+    pred,
+    target,
+    support,
+    *,
+    kernels=(1, 5, 11),
+    weights=(0.5, 0.25, 0.25),
+    beta=0.01,
+    eps=1e-4,
+    min_ink_mass=16.0,
+):
+    """Per-sample translation-invariant multi-scale continuous L1-Dice loss on ink density.
+
+    For binary masks this equals classical Dice loss `1 - 2|P∩G|/(|P|+|G|)`; for continuous
+    gray ink and multi-scale pooled maps `smooth_l1(p, g) / (clamp(p, 0, 1) + g)` has its
+    strict unique minimum at `p == g` (blocking all-white erasure, stroke bloating, over-
+    blackening below gray=0, and hard-threshold gray-ghost evasion). support: bool [B,1,H,W].
+    Returns [B].
+    """
+    if len(kernels) != len(weights) or not kernels:
+        raise ValueError("kernels and weights must be non-empty and match in length")
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        sup = support.bool()
+        gt_ink = (1.0 - linear_gray01(target.detach(), clamp=True)).clamp(0.0, 1.0)
+        pred_ink_raw = 1.0 - linear_gray01(pred, clamp=False)
+        comp_raw = torch.where(sup, pred_ink_raw, gt_ink)
+        comp_pos = torch.where(sup, pred_ink_raw.clamp(0.0, 1.0), gt_ink)
+        sup_f = sup.float()
+        gt_mass = (gt_ink * sup_f).sum(dim=(1, 2, 3))
+        w_norm = float(sum(weights))
+        total = pred_ink_raw.new_zeros((pred_ink_raw.shape[0],), dtype=torch.float32)
+        h, w = pred_ink_raw.shape[-2], pred_ink_raw.shape[-1]
+        for k, sw in zip(kernels, weights):
+            k_int = int(k)
+            if k_int > 1 and h >= k_int and w >= k_int:
+                pad = k_int // 2
+                ps_raw = F.avg_pool2d(comp_raw, k_int, 1, pad, count_include_pad=False)
+                ps_pos = F.avg_pool2d(comp_pos, k_int, 1, pad, count_include_pad=False)
+                gs = F.avg_pool2d(gt_ink, k_int, 1, pad, count_include_pad=False)
+                area = F.max_pool2d(sup_f, k_int, 1, pad)
+            else:
+                ps_raw, ps_pos, gs, area = comp_raw, comp_pos, gt_ink, sup_f
+            num = (F.smooth_l1_loss(ps_raw, gs, reduction="none", beta=beta) * area).sum(dim=(1, 2, 3))
+            denom = ((ps_pos + gs) * area).sum(dim=(1, 2, 3))
+            total = total + (float(sw) / w_norm) * (num / (denom + eps))
+        return torch.where(gt_mass >= float(min_ink_mass), total, pred_ink_raw.new_zeros(()))
 
 
 def terminal_region(ink, *, radius=6, spur_len=8, cc_frac=0.03, cc_min=10, cc_pad=3):
