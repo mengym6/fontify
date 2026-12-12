@@ -205,6 +205,11 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
         is_replay = [bool(x) for x in is_replay_raw.tolist()]
     else:
         is_replay = [bool(x) for x in is_replay_raw]
+    mask_kinds_raw = batch.get("mask_kind")
+    if mask_kinds_raw is None:
+        mask_kinds = [None] * n
+    else:
+        mask_kinds = [str(x).lower() if x is not None else None for x in mask_kinds_raw]
     tube_radius = int(getattr(model, "skeleton_tube_radius", SKELETON_TUBE_RADIUS))
     content_layers = int(getattr(model, "content_layers", CONTENT_LAYERS))
 
@@ -221,9 +226,16 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     bf_eligible = [False] * n
     domains = [None] * n
 
-    bf_rows = [i for i, mode in enumerate(modes) if mode == "BF"]
+    def _is_external_local(i):
+        return is_replay[i] and (
+            mask_kinds[i] in ("patch", "stroke", "region")
+            or modes[i] in ("PATCH", "STROKE", "REGION")
+        )
+
+    bf_rows = [i for i, mode in enumerate(modes) if mode == "BF" and not _is_external_local(i)]
     if bf_rows:
-        if not batch["has_bf"][bf_rows].all():
+        cp_bf_rows = [i for i in bf_rows if not is_replay[i]]
+        if cp_bf_rows and not batch["has_bf"][cp_bf_rows].all():
             raise ValueError("BF mask requires a BF label")
         rgb_valid = area[bf_rows] & valid[bf_rows].bool()
         rgb_bf = uniform_rgb_loss(pred[bf_rows], target[bf_rows], rgb_valid, beta=beta)
@@ -243,12 +255,32 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
 
     lower = target.shape[2] // 2
     for i, mode in enumerate(modes):
-        if mode == "BF":
+        if mode == "BF" and not _is_external_local(i):
             continue
-        if mode not in ("JT", "FULL"):
-            raise ValueError(f"unknown mode {mode}")
         sl = slice(i, i + 1)
         p_raw, gt, m, v = pred[sl], target[sl], area[sl], valid[sl].bool()
+
+        # External local completion (FONT PATCH, BCSS STROKE/REGION, MMH STROKE):
+        # Reuse existing RGB, masked-composite VGG Style (above), and Edge on the masked
+        # lower region only; never require has_bf, never invoke teacher/discriminator or
+        # full-glyph auxiliary losses.
+        if _is_external_local(i):
+            v_eff = v & m
+            pg, gt_l, v_l = p_raw[:, :, lower:], gt[:, :, lower:], v_eff[:, :, lower:]
+            rgb_list[i] = uniform_rgb_loss(pg, gt_l, v_l, beta=beta)[0]
+            edge_list[i] = _edge_loss(
+                model,
+                pg,
+                gt_l,
+                v_l.all(dim=1, keepdim=True),
+                beta=edge_beta,
+                scales=edge_scales,
+                scale_weights=edge_scale_weights,
+            )[0]
+            continue
+
+        if mode not in ("JT", "FULL"):
+            raise ValueError(f"unknown mode {mode}")
         if mode == "JT":
             v_eff = v & m
             p_teacher = torch.where(m, p_raw, gt)
@@ -412,7 +444,44 @@ def mixed_objective(model, pred, target, mask, valid, epoch, batch, *, part_sums
         is_replay = [bool(x) for x in is_replay_raw.tolist()]
     else:
         is_replay = [bool(x) for x in is_replay_raw]
-    if use_window:
+
+    win_src_mode = batch.get("win_source_mode_count", None)
+    src_weight_raw = batch.get("source_weight", None)
+    src_share_raw = batch.get("source_share", None)
+    use_v9_window = False
+    if win_src_mode is not None and src_weight_raw is not None:
+        win_src_vals = [
+            int(x) for x in (win_src_mode.tolist() if torch.is_tensor(win_src_mode) else win_src_mode)
+        ]
+        src_w_vals = [
+            float(x) for x in (src_weight_raw.tolist() if torch.is_tensor(src_weight_raw) else src_weight_raw)
+        ]
+        if src_share_raw is not None:
+            src_share_vals = [
+                float(x) for x in (src_share_raw.tolist() if torch.is_tensor(src_share_raw) else src_share_raw)
+            ]
+        else:
+            src_share_vals = [
+                (1.0 - replay_ratio) if (replay_ratio > 0.0 and not r) else 1.0
+                for r in is_replay
+            ]
+        use_v9_window = all(c > 0 for c in win_src_vals)
+
+    if use_v9_window:
+        base_w = pred.new_tensor(
+            [world_size * sw / c for sw, c in zip(src_w_vals, win_src_vals)],
+            dtype=torch.float32,
+        )
+        bf_w = pred.new_tensor(
+            [
+                (world_size * ss * bf_weight / bc)
+                if (elig and not r_flag and bc > 0)
+                else 0.0
+                for elig, bc, r_flag, ss in zip(bf_eligible, win_bf_vals, is_replay, src_share_vals)
+            ],
+            dtype=torch.float32,
+        )
+    elif use_window:
         if replay_ratio > 0.0:
             calli_scale = 1.0 - replay_ratio
             base_w = pred.new_tensor(

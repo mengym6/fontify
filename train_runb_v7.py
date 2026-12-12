@@ -8,7 +8,9 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
@@ -22,11 +24,19 @@ from data.v7_sampler import (
     SAMPLER_VERSION,
     epoch_draw_count,
 )
+from data.v9_dataset import V9Dataset
+from data.v9_sampler import V9MultiSourceSampler, parse_source_ratios
 from stroke_extraction import RGB_PARENT_SHA256, V3_TEACHER_SHA256, weight_files
 from stroke_extraction.regions import FrozenStrokeRegions
 from tools.dual_view_protocol import cache_hash, hash_files, sha256_file
 from util.checkpoint import read_rgb_checkpoint
-from util.lr_decay import param_groups_lrd
+from util.lr_decay import (
+    FREEZE_MODES,
+    apply_freeze_mode,
+    inspect_param_groups,
+    param_groups_lrd,
+    parameter_sha256,
+)
 from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
@@ -84,7 +94,63 @@ from util.v7_loss import (
 )
 from util.v7_preview import card, png
 from util.v7_stroke_card import jt_training_card, validation_card
-from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
+try:
+    from util.v7_dashboard import DASHBOARD, PARTS, TRAIN_SLOTS, Dashboard, parts_dict, train_slots
+except ModuleNotFoundError as _tb_exc:
+    if _tb_exc.name not in ("tensorboard", "torch.utils.tensorboard"):
+        raise
+    DASHBOARD = "tensorboard-v2"
+    PARTS = (
+        "RGB",
+        "VGG Style",
+        "Edge",
+        "Local BF",
+        "Skeleton",
+        "Content",
+        "Tolerance",
+        "Adversarial",
+        "Terminal",
+        "Spread",
+        "Dice",
+    )
+    TRAIN_SLOTS = 128
+
+    def parts_dict(values):
+        return {k: float(x) for k, x in zip(PARTS, values, strict=True)}
+
+    def train_slots(plan, world, limit=TRAIN_SLOTS, microbatch_size=1):
+        if not 1 <= limit <= TRAIN_SLOTS:
+            raise ValueError(f"train preview count must be between 1 and {TRAIN_SLOTS}")
+        mb = max(1, int(microbatch_size))
+        block = mb * world
+        pools = {}
+        for start in range(0, len(plan), block):
+            for offset in range(min(mb, len(plan) - start)):
+                index = start + offset
+                pools.setdefault(plan[index].mode, []).append(index)
+        n = sum(map(len, pools.values()))
+        limit = min(limit, n)
+        counts = {m: limit * len(p) // n for m, p in pools.items()}
+        for m in sorted(pools, key=lambda k: -(limit * len(pools[k]) % n))[
+            : limit - sum(counts.values())
+        ]:
+            counts[m] += 1
+        if limit >= len(pools):
+            for m in pools:
+                if not counts[m]:
+                    donor = max(counts, key=counts.get)
+                    counts[donor] -= 1
+                    counts[m] += 1
+        indices = sorted(
+            pool[(2 * j + 1) * len(pool) // (2 * counts[m])]
+            for m, pool in pools.items()
+            for j in range(counts[m])
+        )
+        return {idx: slot for slot, idx in enumerate(indices)}
+
+    class Dashboard:
+        def __init__(self, directory):
+            raise ModuleNotFoundError("tensorboard is required for Dashboard logging") from _tb_exc
 
 VERSION = "runb-v7.7-full-budget-9"
 TRAIN_SHA = "1e50d03d4b47023c2671a0acba3329230a0d7319c0d586c6c2fb1810d839c43b"
@@ -170,8 +236,10 @@ def datasets(args, train_file, val_files, fixed):
         augment_all_modes=bool(getattr(args, "augment_all_modes", False)),
         augment_shift=float(getattr(args, "augment_shift", 0.05)),
         augment_scale=float(getattr(args, "augment_scale", 0.10)),
+        bf_aug_scale_mult=float(getattr(args, "bf_aug_scale_mult", 1.0)),
         independent_row_augment=bool(getattr(args, "independent_row_augment", False)),
         no_self_pair=bool(getattr(args, "no_self_pair", False)),
+        allow_jt_only_full=bool(getattr(args, "allow_jt_only_full", False)),
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
@@ -252,6 +320,50 @@ def atomic_save(value, path):
     tmp.replace(path)
 
 
+def _parse_epoch_set(spec):
+    if not spec:
+        return set()
+    if isinstance(spec, (set, list, tuple)):
+        out = {int(x) for x in spec}
+    else:
+        out = {int(part.strip()) for part in str(spec).split(",") if part.strip()}
+    if any(ep < 0 for ep in out):
+        raise ValueError(f"Epoch indices must be non-negative, got {sorted(out)}")
+    return out
+
+
+def _serialize_np_rng(state):
+    return (
+        str(state[0]),
+        [int(x) for x in state[1].tolist()],
+        int(state[2]),
+        int(state[3]),
+        float(state[4]),
+    )
+
+
+def _deserialize_np_rng(state):
+    return (
+        state[0],
+        np.asarray(state[1], dtype=np.uint32),
+        int(state[2]),
+        int(state[3]),
+        float(state[4]),
+    )
+
+
+_STAGE2_FORK_IGNORED_KEYS = frozenset(
+    (
+        "stage2_start_epoch",
+        "stage2_source_ratios",
+        "stage2_bf_scale_mult",
+        "stage2_lr_mult",
+        "stage2_keep_augment",
+        "parent_state_sha256",
+    )
+)
+
+
 def checkpoint(
     output,
     raw,
@@ -266,11 +378,15 @@ def checkpoint(
     world,
     ema=None,
     polish_sampler=None,
+    filename="checkpoint-last.pth",
+    extra_meta=None,
 ):
     shard = dict(
         partial=local,
         cpu_rng=torch.get_rng_state(),
         cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        py_rng=random.getstate(),
+        np_rng=_serialize_np_rng(np.random.get_state()),
     )
     shards = gather(shard, world)
     if rank == 0:
@@ -279,26 +395,30 @@ def checkpoint(
             extra["ema"] = ema.state_dict()
         if polish_sampler is not None:
             extra["polish_sampler"] = polish_sampler.state_dict()
-        atomic_save(
-            dict(
-                version=VERSION,
-                model=raw.state_dict(),
-                optimizer=opt.state_dict(),
-                args={
-                    "model": ARCH,
-                    "dual_view": False,
-                    "decoder_type": getattr(raw, "decoder_type", "linear"),
-                },
-                signature=signature,
-                epoch=sampler.epoch,
-                sampler=sampler.state_dict(),
-                scaler=scaler.state_dict(),
-                progress=progress,
-                shards=shards,
-                **extra,
-            ),
-            output / "checkpoint-last.pth",
+        if extra_meta:
+            extra.update(extra_meta)
+        payload = dict(
+            version=VERSION,
+            model=raw.state_dict(),
+            optimizer=opt.state_dict(),
+            args={
+                "model": ARCH,
+                "dual_view": False,
+                "decoder_type": getattr(raw, "decoder_type", "linear"),
+            },
+            signature=signature,
+            epoch=sampler.epoch,
+            sampler=sampler.state_dict(),
+            scaler=scaler.state_dict(),
+            progress=progress,
+            shards=shards,
+            cpu_rng=shards[0]["cpu_rng"],
+            cuda_rng=shards[0]["cuda_rng"],
+            py_rng=shards[0]["py_rng"],
+            np_rng=shards[0]["np_rng"],
+            **extra,
         )
+        atomic_save(payload, output / filename)
 
 
 def gan_state(raw):
@@ -660,8 +780,33 @@ def fit(args, rank, world, device):
     augment_all_modes = bool(getattr(args, "augment_all_modes", False))
     augment_shift = float(getattr(args, "augment_shift", 0.05))
     augment_scale = float(getattr(args, "augment_scale", 0.10))
+    bf_aug_scale_mult = float(getattr(args, "bf_aug_scale_mult", 1.0))
     independent_row_augment = bool(getattr(args, "independent_row_augment", False))
     no_self_pair = bool(getattr(args, "no_self_pair", False))
+    allow_jt_only_full = bool(getattr(args, "allow_jt_only_full", False))
+    pair_mode = getattr(args, "pair_mode", "standard")
+    b2_group_fraction = float(getattr(args, "b2_group_fraction", 0.25))
+    v9_dataset_dir = getattr(args, "v9_dataset", None)
+    v9_roots = getattr(args, "v9_roots", None)
+    source_ratios_raw = getattr(args, "source_ratios", None)
+    source_ratios = parse_source_ratios(source_ratios_raw) if source_ratios_raw is not None else None
+    font_patch_fraction = float(getattr(args, "font_patch_fraction", 0.5))
+    epoch_target_draws = int(getattr(args, "epoch_target_draws", 0))
+    freeze_mode = getattr(args, "freeze_mode", "none")
+    late_blocks_lr_mult = float(getattr(args, "late_blocks_lr_mult", 1.0))
+    stage2_start = int(getattr(args, "stage2_start_epoch", -1))
+    stage2_ratios_raw = getattr(args, "stage2_source_ratios", None)
+    stage2_source_ratios = (
+        parse_source_ratios(stage2_ratios_raw) if stage2_ratios_raw is not None else None
+    )
+    stage2_bf_scale_mult = getattr(args, "stage2_bf_scale_mult", None)
+    stage2_lr_mult = float(getattr(args, "stage2_lr_mult", 1.0))
+    stage2_keep_augment = bool(getattr(args, "stage2_keep_augment", True))
+    snapshot_epochs = _parse_epoch_set(getattr(args, "snapshot_epochs", ""))
+    save_state_epochs = _parse_epoch_set(getattr(args, "save_state_epochs", ""))
+    stop_after_epoch = int(getattr(args, "stop_after_epoch", -1))
+    resume_from = getattr(args, "resume_from", None)
+    polish_start = int(getattr(args, "polish_start_epoch", -1))
     if (
         min(args.batch_size, args.epochs, eb) < 1
         or args.save_every_updates < 0
@@ -674,6 +819,15 @@ def fit(args, rank, world, device):
         or not (0.0 <= ema_decay < 1.0)
         or not (0.0 <= replay_ratio < 1.0)
         or not (0.0 <= replay_bf_fraction <= 1.0)
+        or not (0.0 <= b2_group_fraction <= 1.0)
+        or not (0.0 <= font_patch_fraction <= 1.0)
+        or bf_aug_scale_mult < 0.0
+        or (stage2_bf_scale_mult is not None and float(stage2_bf_scale_mult) < 0.0)
+        or not (late_blocks_lr_mult > 0.0 and math.isfinite(late_blocks_lr_mult))
+        or not (stage2_lr_mult > 0.0 and math.isfinite(stage2_lr_mult))
+        or freeze_mode not in FREEZE_MODES
+        or pair_mode not in ("standard", "b2", "b2c")
+        or epoch_target_draws < 0
         or min(style_w, edge_w, bf_w, float(getattr(args, "dice_weight", 0.0))) < 0
         or not all(math.isfinite(k) and k >= 0 for k in (extra_k, missing_k))
         or not (0 <= args.train_preview_count <= TRAIN_SLOTS)
@@ -684,14 +838,43 @@ def fit(args, rank, world, device):
         )
     if (replay_ratio > 0.0) != (replay_path is not None):
         raise ValueError("--replay-path and --replay-ratio (> 0) must be specified together")
+    if args.resume and resume_from is not None:
+        raise ValueError("--resume and --resume-from cannot be used together")
+    if resume_from is not None and args.init_from is not None:
+        raise ValueError("--resume-from and --init-from cannot be used together")
+    if stage2_start >= 0 and polish_start >= 0:
+        raise ValueError("--stage2-start-epoch and --polish-start-epoch cannot be used together")
     if getattr(args, "no_save_last", False) and (args.resume or args.save_every_updates > 0):
         raise ValueError("--no-save-last cannot be combined with --resume or --save-every-updates")
+    use_v9_sampler = (
+        v9_dataset_dir is not None
+        or source_ratios is not None
+        or stage2_source_ratios is not None
+        or pair_mode != "standard"
+    )
+    if use_v9_sampler and replay_path is not None:
+        raise ValueError("Cannot combine legacy --replay-path with v9 multi-source / B2 / stage2 options")
     accum = eb // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
     train_chars = {r["character"] for r in train.pairs} if train is not None else set()
     replay_ds = None
-    if replay_path is not None:
+    v9_ds = None
+    if v9_dataset_dir is not None and train is not None:
+        v9_ds = V9Dataset(
+            train,
+            pkg_dir=v9_dataset_dir,
+            roots=v9_roots,
+            image_size=getattr(train, "image_size", 448),
+            patch_size=getattr(train, "patch_size", 16),
+            mask_coverage_threshold=getattr(train, "mask_coverage_threshold", 0.1),
+            pixel_masking=args.pixel_masking,
+        )
+        train_source = v9_ds
+    elif use_v9_sampler and train is not None:
+        v9_ds = V9Dataset.from_cp_only(train)
+        train_source = v9_ds
+    elif replay_path is not None:
         from data.rhsedb_dataset import MixedReplayDataset, MixedReplaySampler, RHSEDBReplayDataset
 
         replay_ds = RHSEDBReplayDataset(
@@ -792,7 +975,6 @@ def fit(args, rank, world, device):
         signature["skeleton_match_gt"] = True
     if float(getattr(args, "dice_weight", 0.0)) > 0.0:
         signature.update(dice_weight=float(args.dice_weight), dice_formulation="ms_l1_dice_1_5_11")
-    polish_start = int(getattr(args, "polish_start_epoch", -1))
     if polish_start >= 0:
         signature["polish_start_epoch"] = polish_start
     if profile_name != "reviewed_229":
@@ -803,10 +985,16 @@ def fit(args, rank, world, device):
             augment_shift=augment_shift,
             augment_scale=augment_scale,
         )
+    if bf_aug_scale_mult != 1.0:
+        signature["bf_aug_scale_mult"] = bf_aug_scale_mult
     if independent_row_augment:
         signature["independent_row_augment"] = True
     if no_self_pair:
         signature["no_self_pair"] = True
+    if allow_jt_only_full:
+        signature["allow_jt_only_full"] = True
+    if pair_mode != "standard":
+        signature.update(pair_mode=pair_mode, b2_group_fraction=b2_group_fraction)
     if drop_path != 0.1:
         signature["drop_path"] = drop_path
     if ema_decay > 0.0:
@@ -817,44 +1005,71 @@ def fit(args, rank, world, device):
             replay_bf_fraction=replay_bf_fraction,
             replay_records=len(replay_ds),
         )
+    if v9_dataset_dir is not None:
+        signature["v9_dataset"] = str(v9_dataset_dir)
+        if v9_ds is not None and v9_ds.dataset_meta.get("version"):
+            signature["v9_dataset_version"] = str(v9_ds.dataset_meta["version"])
+    if source_ratios is not None:
+        signature["source_ratios"] = [round(x, 8) for x in source_ratios]
+    if font_patch_fraction != 0.5:
+        signature["font_patch_fraction"] = font_patch_fraction
+    if epoch_target_draws > 0:
+        signature["epoch_target_draws"] = epoch_target_draws
+    if freeze_mode != "none":
+        signature["freeze_mode"] = freeze_mode
+    if late_blocks_lr_mult != 1.0:
+        signature["late_blocks_lr_mult"] = late_blocks_lr_mult
+    if stage2_start >= 0:
+        signature.update(
+            stage2_start_epoch=stage2_start,
+            stage2_source_ratios=(
+                [round(x, 8) for x in stage2_source_ratios]
+                if stage2_source_ratios is not None
+                else None
+            ),
+            stage2_bf_scale_mult=(
+                float(stage2_bf_scale_mult) if stage2_bf_scale_mult is not None else None
+            ),
+            stage2_lr_mult=stage2_lr_mult,
+            stage2_keep_augment=stage2_keep_augment,
+        )
     if val_metric != "val_l1":
         signature["val_metric"] = val_metric
+    parent_state_sha256 = None
+    forked_from_epoch = None
     out = args.output
     if not args.resume and rank == 0:
         out.mkdir(parents=True, exist_ok=False)
         (out / "epochs").mkdir()
-        (out / "hparams.json").write_text(
-            json.dumps(
-                {
-                    **signature,
-                    "optimizer": "AdamW",
-                    "bf_mask_regions_per_glyph": BF_MASK_REGIONS,
-                    "bf_short_glyph_policy": "use_all_available",
-                    "jt_training_preview": (
-                        "bf_only_inside_actual_pixel_mask"
-                        if args.pixel_masking
-                        else "bf_only_inside_actual_patch_mask"
-                    ),
-                    "mode_cycle": list(mode_cycle(args)),
-                    "init_from": str(args.init_from) if args.init_from else None,
-                    "betas": [0.9, 0.999],
-                    "weight_decay": wd,
-                    "layer_decay": ld,
-                    "clip_grad": clip_grad,
-                    "bf_extra_ink_weight": 1.0,
-                    "bf_defect_ink_weight": 1.5,
-                    "bf_overlap_policy": "independent",
-                    "data_commit": "8ac368d4363c3f8127a5171d0d55d65b1a01246f",
-                },
-                indent=2,
-            )
-            + "\n"
-        )
     if world > 1:
         dist.barrier()
-    saved = read_rgb_checkpoint(out / "checkpoint-last.pth") if args.resume else None
-    if saved and (saved.get("version") != VERSION or saved.get("signature") != signature):
-        raise ValueError("not a compatible v7 checkpoint for this run")
+    saved = None
+    if args.resume:
+        saved = read_rgb_checkpoint(out / "checkpoint-last.pth")
+        if saved.get("version") != VERSION or saved.get("signature") != signature:
+            raise ValueError("not a compatible v7 checkpoint for this run")
+    elif resume_from is not None:
+        parent_state_sha256 = sha256_file(resume_from)
+        saved = read_rgb_checkpoint(resume_from)
+        required_state = ("model", "optimizer", "sampler", "scaler", "progress", "shards")
+        missing_keys = [k for k in required_state if k not in saved]
+        if missing_keys:
+            raise ValueError(
+                f"Cannot resume from model-only snapshot {resume_from}; missing state keys: {missing_keys}"
+            )
+        if saved.get("version") != VERSION:
+            raise ValueError("not a compatible v7 state checkpoint version for --resume-from")
+        saved_base = {
+            k: v for k, v in saved.get("signature", {}).items() if k not in _STAGE2_FORK_IGNORED_KEYS
+        }
+        curr_base = {
+            k: v for k, v in signature.items() if k not in _STAGE2_FORK_IGNORED_KEYS
+        }
+        if saved_base != curr_base:
+            raise ValueError(
+                f"--resume-from base signature mismatch (saved={saved_base}, current={curr_base})"
+            )
+        forked_from_epoch = int(saved.get("epoch", -1))
     torch.manual_seed(args.seed + rank)
     init_state = None
     if not saved and args.init_from is not None:
@@ -864,6 +1079,11 @@ def fit(args, rank, world, device):
         init_state = init["model"]
         del init
     raw = generator(args, saved["model"] if saved else init_state).to(device)
+    freeze_audit = apply_freeze_mode(raw, freeze_mode)
+    frozen_param_names = list(freeze_audit["frozen_param_names"])
+    frozen_params_init_sha256 = parameter_sha256(raw, frozen_param_names)
+    prog_names = [n for n, _ in raw.named_parameters() if n.startswith("progressive_decoder.")]
+    progressive_decoder_init_sha256 = parameter_sha256(raw, prog_names) if prog_names else None
     ema = ModelEMA(raw, ema_decay) if ema_decay > 0.0 else None
     disc = opt_d = None
     if args.adv_weight > 0:
@@ -885,8 +1105,65 @@ def fit(args, rank, world, device):
         else raw
     )
     opt = torch.optim.AdamW(
-        param_groups_lrd(raw, wd, raw.no_weight_decay(), ld), lr=args.lr, betas=(0.9, 0.999)
+        param_groups_lrd(
+            raw,
+            wd,
+            raw.no_weight_decay(),
+            ld,
+            late_blocks_lr_mult=late_blocks_lr_mult,
+        ),
+        lr=args.lr,
+        betas=(0.9, 0.999),
     )
+    param_groups_summary = inspect_param_groups(raw, opt, args.lr)
+    if not args.resume and rank == 0:
+        hparams_payload = {
+            **signature,
+            "optimizer": "AdamW",
+            "bf_mask_regions_per_glyph": BF_MASK_REGIONS,
+            "bf_short_glyph_policy": "use_all_available",
+            "jt_training_preview": (
+                "bf_only_inside_actual_pixel_mask"
+                if args.pixel_masking
+                else "bf_only_inside_actual_patch_mask"
+            ),
+            "mode_cycle": list(mode_cycle(args)),
+            "init_from": str(args.init_from) if args.init_from else None,
+            "betas": [0.9, 0.999],
+            "weight_decay": wd,
+            "layer_decay": ld,
+            "clip_grad": clip_grad,
+            "bf_extra_ink_weight": 1.0,
+            "bf_defect_ink_weight": 1.5,
+            "bf_overlap_policy": "independent",
+            "data_commit": "8ac368d4363c3f8127a5171d0d55d65b1a01246f",
+            "freeze_audit": freeze_audit,
+            "param_groups_summary": param_groups_summary,
+            "progressive_decoder_init_sha256": progressive_decoder_init_sha256,
+            "frozen_params_init_sha256": frozen_params_init_sha256,
+        }
+        if resume_from is not None:
+            hparams_payload.update(
+                parent_state_path=str(resume_from),
+                parent_state_sha256=parent_state_sha256,
+                forked_from_epoch=forked_from_epoch,
+            )
+        (out / "hparams.json").write_text(json.dumps(hparams_payload, indent=2) + "\n")
+    if rank == 0:
+        print(
+            f"[v9-init] freeze={freeze_mode}, late_blocks_lr_mult={late_blocks_lr_mult}, "
+            f"params total={freeze_audit['total_params']:,} "
+            f"trainable={freeze_audit['trainable_params']:,} "
+            f"frozen={freeze_audit['frozen_params']:,}, "
+            f"prog_dec_sha={progressive_decoder_init_sha256}, "
+            f"frozen_sha={frozen_params_init_sha256}"
+            + (
+                f", forked_from={resume_from} (ep={forked_from_epoch}, sha={parent_state_sha256})"
+                if resume_from is not None
+                else ""
+            ),
+            flush=True,
+        )
     optimizer_calls = [0]
 
     def count_update(*unused):
@@ -896,7 +1173,29 @@ def fit(args, rank, world, device):
     # Disable redundant FP16 GradScaler under bfloat16/CPU while keeping grad clipping & norm count.
     scaler = NativeScalerWithGradNormCount(enabled=False)
     polish_sampler = None
-    if replay_ds is not None:
+    if use_v9_sampler:
+        sampler = V9MultiSourceSampler(
+            train.pairs,
+            train.weights,
+            font_records=v9_ds.font_records if v9_ds is not None else None,
+            bcss_records=v9_ds.bcss_records if v9_ds is not None else None,
+            mmh_records=v9_ds.mmh_records if v9_ds is not None else None,
+            seed=args.seed,
+            mode_cycle=mode_cycle(args),
+            microbatch_size=args.batch_size,
+            update_size=eb,
+            author_balance_power=args.author_balance_power,
+            allow_jt_only_full=allow_jt_only_full,
+            pair_mode=pair_mode,
+            b2_group_fraction=b2_group_fraction,
+            source_ratios=source_ratios if source_ratios is not None else (1.0, 0.0, 0.0, 0.0),
+            font_patch_fraction=font_patch_fraction,
+            stage2_start_epoch=stage2_start,
+            stage2_source_ratios=stage2_source_ratios,
+            no_self_pair=no_self_pair,
+        )
+        raw.replay_ratio = 0.0
+    elif replay_ds is not None:
         sampler = MixedReplaySampler(
             train.pairs,
             train.weights,
@@ -922,6 +1221,7 @@ def fit(args, rank, world, device):
                 update_size=eb,
                 author_balance_power=args.author_balance_power,
                 sampler_mode=sampler_mode,
+                allow_jt_only_full=allow_jt_only_full,
             )
     else:
         sampler = ModeSampler(
@@ -933,6 +1233,7 @@ def fit(args, rank, world, device):
             update_size=eb,
             author_balance_power=args.author_balance_power,
             sampler_mode=sampler_mode,
+            allow_jt_only_full=allow_jt_only_full,
         )
         raw.replay_ratio = 0.0
     progress = dict(
@@ -946,7 +1247,10 @@ def fit(args, rank, world, device):
     )
     local = empty_partial()
     if saved:
-        sampler.load_state_dict(saved["sampler"])
+        if isinstance(sampler, V9MultiSourceSampler):
+            sampler.load_state_dict(saved["sampler"], allow_stage2_fork=(resume_from is not None))
+        else:
+            sampler.load_state_dict(saved["sampler"])
         if polish_sampler is not None and "polish_sampler" in saved:
             polish_sampler.load_state_dict(saved["polish_sampler"])
         opt.load_state_dict(saved["optimizer"])
@@ -968,27 +1272,55 @@ def fit(args, rank, world, device):
             local["parts_complete"] = False
         local.pop("train_png", None)
         torch.set_rng_state(shard["cpu_rng"])
-        if device.type == "cuda":
+        if device.type == "cuda" and shard.get("cuda_rng") is not None:
             torch.cuda.set_rng_state(shard["cuda_rng"], device)
+        if "py_rng" in shard and shard["py_rng"] is not None:
+            random.setstate(shard["py_rng"])
+        if "np_rng" in shard and shard["np_rng"] is not None:
+            np.random.set_state(_deserialize_np_rng(shard["np_rng"]))
         del saved, shard
+    ckpt_extra_meta = (
+        dict(parent_state_sha256=parent_state_sha256, forked_from_epoch=forked_from_epoch)
+        if parent_state_sha256 is not None
+        else None
+    )
+    trainable_params = [p for p in raw.parameters() if p.requires_grad]
     writer = Dashboard(out / DASHBOARD) if rank == 0 else None
     try:
         for epoch in range(progress["next_epoch"], args.epochs):
             raw.train()
+            in_stage2 = stage2_start >= 0 and epoch >= stage2_start
             in_polish = polish_start >= 0 and epoch >= polish_start
-            if in_polish:
+            if in_stage2:
+                train.augment_bf = (not args.no_bf_augment) and stage2_keep_augment
+                train.augment_all_modes = augment_all_modes and stage2_keep_augment
+                if hasattr(train, "bf_aug_scale_mult"):
+                    train.bf_aug_scale_mult = (
+                        float(stage2_bf_scale_mult)
+                        if stage2_bf_scale_mult is not None
+                        else float(bf_aug_scale_mult)
+                    )
+                active_sampler = sampler
+                active_source = train_source
+                raw.replay_ratio = 0.0
+            elif in_polish:
                 train.augment_all_modes = False
                 train.augment_bf = False
+                if hasattr(train, "bf_aug_scale_mult"):
+                    train.bf_aug_scale_mult = float(bf_aug_scale_mult)
                 active_sampler = polish_sampler if polish_sampler is not None else sampler
                 active_source = train
                 raw.replay_ratio = 0.0
             else:
                 train.augment_all_modes = augment_all_modes
                 train.augment_bf = not args.no_bf_augment
+                if hasattr(train, "bf_aug_scale_mult"):
+                    train.bf_aug_scale_mult = float(bf_aug_scale_mult)
                 active_sampler = sampler
                 active_source = train_source
                 raw.replay_ratio = sampler.effective_replay_ratio if replay_ds is not None else 0.0
-            size = epoch_draw_count(epoch, len(train), eb)
+            target_draws = epoch_target_draws if epoch_target_draws > 0 else len(train)
+            size = epoch_draw_count(epoch, target_draws, eb)
             active_sampler.begin(epoch, size)
             slots = (
                 train_slots(
@@ -1004,7 +1336,13 @@ def fit(args, rank, world, device):
             d_mb_count = 0
             for step, batch in enumerate(loader):
                 if step % accum == 0:
-                    adjust_learning_rate(opt, epoch + (active_sampler.cursor + 0.5 * eb) / size, args)
+                    base_lr = adjust_learning_rate(
+                        opt, epoch + (active_sampler.cursor + 0.5 * eb) / size, args
+                    )
+                    if in_stage2 and stage2_lr_mult != 1.0:
+                        eff_lr = max(float(args.min_lr), base_lr * stage2_lr_mult)
+                        for pg in opt.param_groups:
+                            pg["lr"] = eff_lr * pg.get("lr_scale", 1.0)
                 update = (step + 1) % accum == 0
                 sync = model.no_sync() if world > 1 and not update else nullcontext()
                 im, gt, mask, valid = samples_to(batch, device)
@@ -1028,7 +1366,7 @@ def fit(args, rank, world, device):
                         loss,
                         opt,
                         clip_grad=clip_grad if clip_grad > 0 else None,
-                        parameters=raw.parameters(),
+                        parameters=trainable_params,
                         update_grad=update,
                     )
                 disc_active = disc_is_active(disc, epoch, args.adv_start_epoch)
@@ -1136,6 +1474,13 @@ def fit(args, rank, world, device):
             loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
             if samples != size or active_sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
+            # Hard verification: frozen parameters MUST remain bit-exact after every epoch.
+            cur_frozen_sha = parameter_sha256(raw, frozen_param_names)
+            if cur_frozen_sha != frozen_params_init_sha256:
+                raise RuntimeError(
+                    f"Frozen parameter hash drifted during epoch {epoch}: "
+                    f"init={frozen_params_init_sha256}, current={cur_frozen_sha}"
+                )
             epoch_updates = size // eb
             train_loss = loss_sum / epoch_updates
             val_loader = make_loader(val, range(rank, len(val), world), args, device, args.seed)
@@ -1191,6 +1536,7 @@ def fit(args, rank, world, device):
                     math.fsum(train_parts.values()), train_loss, rel_tol=2e-6, abs_tol=1e-7
                 ):
                     raise ValueError("training components do not reproduce actual mixed loss")
+                sampling_stats = active_sampler.statistics()
                 report = dict(
                     epoch=epoch,
                     train_loss=train_loss,
@@ -1202,7 +1548,9 @@ def fit(args, rank, world, device):
                     train_samples=int(samples),
                     train_generator_batch_calls=int(calls),
                     cumulative=dict(progress),
-                    sampling=active_sampler.statistics(),
+                    sampling=sampling_stats,
+                    freeze_verified_sha256=cur_frozen_sha,
+                    stage=(2 if in_stage2 else 1),
                     gan=(
                         dict(
                             d_loss=gan_stats[0] / max(gan_stats[3], 1),
@@ -1219,6 +1567,24 @@ def fit(args, rank, world, device):
                 (out / "epochs" / f"epoch-{epoch:03d}.json").write_text(
                     json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
                 )
+                exposure_entry = dict(
+                    epoch=epoch,
+                    stage=(2 if in_stage2 else 1),
+                    train_samples=int(samples),
+                    optimizer_updates=local["updates"],
+                    modes=sampling_stats.get("modes"),
+                    by_source=sampling_stats.get("by_source"),
+                    by_source_task=sampling_stats.get("by_source_task"),
+                    by_author_uses={
+                        k: v.get("uses", 0) for k, v in (sampling_stats.get("by_author") or {}).items()
+                    },
+                    by_character_summary=sampling_stats.get("by_character_summary"),
+                    b2_group_stats=sampling_stats.get("b2_group_stats"),
+                    win_bf_active_summary=sampling_stats.get("win_bf_active_summary"),
+                    freeze_verified_sha256=cur_frozen_sha,
+                )
+                with (out / "v9_exposure_log.jsonl").open("a", encoding="utf-8") as ef:
+                    ef.write(json.dumps(exposure_entry, ensure_ascii=False, allow_nan=False) + "\n")
                 gen_msg = ""
                 if use_gen_metric:
                     gen_msg = f", G_score {val_stats['G_score']:.4f}"
@@ -1251,7 +1617,11 @@ def fit(args, rank, world, device):
                     with ema.applied(raw):
                         ema_snapshot = {**snapshot, "model": raw.state_dict(), "is_ema": True}
                         atomic_save(ema_snapshot, out / "checkpoint-best-gen-ema.pth")
-                if args.snapshot_every > 0 and (epoch + 1) % args.snapshot_every == 0:
+                save_snap = (
+                    (args.snapshot_every > 0 and (epoch + 1) % args.snapshot_every == 0)
+                    or (epoch in snapshot_epochs)
+                )
+                if save_snap:
                     atomic_save(snapshot, out / f"checkpoint-epoch-{epoch:03d}.pth")
                     if ema is not None:
                         with ema.applied(raw):
@@ -1274,7 +1644,34 @@ def fit(args, rank, world, device):
                     world,
                     ema=ema,
                     polish_sampler=polish_sampler,
+                    extra_meta=ckpt_extra_meta,
                 )
+            if epoch in save_state_epochs or (stop_after_epoch >= 0 and epoch == stop_after_epoch):
+                checkpoint(
+                    out,
+                    raw,
+                    opt,
+                    scaler,
+                    sampler,
+                    signature,
+                    progress,
+                    local,
+                    device,
+                    rank,
+                    world,
+                    ema=ema,
+                    polish_sampler=polish_sampler,
+                    filename=f"checkpoint-state-epoch-{epoch:03d}.pth",
+                    extra_meta=ckpt_extra_meta,
+                )
+            if stop_after_epoch >= 0 and epoch >= stop_after_epoch:
+                if rank == 0:
+                    print(
+                        f"Safely stopped after epoch {epoch} "
+                        f"(full state saved to {out / f'checkpoint-state-epoch-{epoch:03d}.pth'})",
+                        flush=True,
+                    )
+                break
     finally:
         if writer:
             writer.close()
@@ -1379,6 +1776,126 @@ def parser():
         type=int,
         default=-1,
         help="epoch (>=0) to disable affine jitter and RHSEDB replay for pure CalliPhase tip polish",
+    )
+    # v9 generalization experiments: B0/B1/B2/B2c, F1/F2/F2-low/F3, R1/R2, M0/M1 & milestones.
+    p.add_argument(
+        "--allow-jt-only-full",
+        action="store_true",
+        help="expand CP FULL pool from 846 (has_bf) to all 1,040 records including jt_only (B1+)",
+    )
+    p.add_argument(
+        "--pair-mode",
+        choices=("standard", "b2", "b2c"),
+        default="standard",
+        help="CP FULL pairing strategy: standard, b2 (same-char cross-author groups), b2c (decoupled)",
+    )
+    p.add_argument(
+        "--b2-group-fraction",
+        type=float,
+        default=0.25,
+        help="fraction of CP FULL draws formed into cross-author pairs under b2/b2c",
+    )
+    p.add_argument(
+        "--bf-aug-scale-mult",
+        type=float,
+        default=1.0,
+        help="multiplier on BF affine random scale amplitude (translation unchanged; 0.5 for M1-scale)",
+    )
+    p.add_argument(
+        "--v9-dataset",
+        type=Path,
+        default=None,
+        help="path to published/staged fontdata_v9/<ver>/ package directory",
+    )
+    p.add_argument(
+        "--v9-roots",
+        type=str,
+        default=None,
+        help="JSON file path or inline JSON mapping logical roots (cp_root/font_root/src_root/bcss_root/mmh_root/pkg_root)",
+    )
+    p.add_argument(
+        "--source-ratios",
+        type=str,
+        default=None,
+        help="comma-separated 4-source ratios cp,font,bcss,mmh (e.g. '0.50,0.35,0.05,0.10')",
+    )
+    p.add_argument(
+        "--font-patch-fraction",
+        type=float,
+        default=0.5,
+        help="fraction of FONT draws using PATCH vs FULL (default 0.5)",
+    )
+    p.add_argument(
+        "--epoch-target-draws",
+        type=int,
+        default=0,
+        help="target draws per epoch before rounding to effective_batch (0 = len(CP train), i.e. 1040)",
+    )
+    p.add_argument(
+        "--freeze-mode",
+        choices=FREEZE_MODES,
+        default="none",
+        help="encoder freeze strategy: none (F0), f1 (patch+blocks 0..5), f2 (patch+blocks 0..7), f3 (full encoder)",
+    )
+    p.add_argument(
+        "--late-blocks-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for blocks.8..11 (layers 9-12; set 0.1 for F2-low)",
+    )
+    p.add_argument(
+        "--stage2-start-epoch",
+        type=int,
+        default=-1,
+        help="zero-based epoch index to switch to stage-2 ratios/scale/lr while keeping global 80-ep cosine schedule",
+    )
+    p.add_argument(
+        "--stage2-source-ratios",
+        type=str,
+        default=None,
+        help="stage-2 comma-separated ratios cp,font,bcss,mmh (e.g. '0.85,0.10,0.05,0.0')",
+    )
+    p.add_argument(
+        "--stage2-bf-scale-mult",
+        type=float,
+        default=None,
+        help="optional override of bf_aug_scale_mult in stage 2 (e.g. 0.5 for M1-scale)",
+    )
+    p.add_argument(
+        "--stage2-lr-mult",
+        type=float,
+        default=1.0,
+        help="multiplier on generator LR in stage 2 preserving min_lr floor and optimizer state (0.5 for M1-lr)",
+    )
+    p.add_argument(
+        "--stage2-keep-augment",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="whether to preserve BF/all-mode augmentation in stage 2 (default True; use --no-stage2-keep-augment to disable)",
+    )
+    p.add_argument(
+        "--snapshot-epochs",
+        type=str,
+        default="",
+        help="comma-separated zero-based epochs for lightweight model-only snapshots (e.g. '11,15,25,29,34,49,79')",
+    )
+    p.add_argument(
+        "--save-state-epochs",
+        type=str,
+        default="",
+        help="comma-separated zero-based epochs to save full resumable checkpoint-state-epoch-NNN.pth (e.g. '29,49')",
+    )
+    p.add_argument(
+        "--stop-after-epoch",
+        type=int,
+        default=-1,
+        help="safely save full state and exit cleanly after finishing this zero-based epoch (e.g. 29)",
+    )
+    p.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help="resume/fork full training state from an explicit state checkpoint into a new --output dir",
     )
     p.add_argument("--val-metric", choices=("val_l1", "gen_score"), default="val_l1")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")

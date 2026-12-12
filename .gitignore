@@ -75,3 +75,8 @@ fontdata_example/train_json_clean_v2/
 /task_md
 /codex_help
 /outputs
+
+# v9 local path mapping and generated staging/release data packages
+/configs/v9_data_local.json
+/fontdata_v9/
+

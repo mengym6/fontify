@@ -7,6 +7,7 @@ from PIL import Image
 from torchvision.transforms import InterpolationMode, functional as TF
 
 from data.dual_dataset import DualDataset, MEAN, STD, fixed_augmentation_seed
+from data.v7_sampler import is_mode_eligible
 from util.calli_labels import JT_CLASSES
 from util.dual_targets import load_cached_targets
 
@@ -71,8 +72,10 @@ class V7TrainDataset(DualDataset):
         augment_all_modes=False,
         augment_shift=0.05,
         augment_scale=0.10,
+        bf_aug_scale_mult=1.0,
         independent_row_augment=False,
         no_self_pair=False,
+        allow_jt_only_full=False,
         **kwargs,
     ):
         if num_mask_annotations_bf != BF_MASK_REGIONS:
@@ -90,25 +93,78 @@ class V7TrainDataset(DualDataset):
         self.augment_all_modes = bool(augment_all_modes)
         self.augment_shift = float(augment_shift)
         self.augment_scale = float(augment_scale)
+        self.bf_aug_scale_mult = float(bf_aug_scale_mult)
+        if self.bf_aug_scale_mult < 0.0:
+            raise ValueError("bf_aug_scale_mult must be non-negative")
         self.independent_row_augment = bool(independent_row_augment)
         self.no_self_pair = bool(no_self_pair)
+        self.allow_jt_only_full = bool(allow_jt_only_full)
+        self._id_to_index = {
+            r["record_id"]: i for i, r in enumerate(self.pairs) if "record_id" in r
+        }
 
-    def _sample_affine(self):
+    def _sample_affine(self, *, scale_mult=1.0):
         shift = int(self.image_size * self.augment_shift)
         translate = [random.randint(-shift, shift) for _ in range(2)]
-        scale = random.uniform(1.0 - self.augment_scale, 1.0 + self.augment_scale)
+        eff_scale = self.augment_scale * float(scale_mult)
+        scale = random.uniform(1.0 - eff_scale, 1.0 + eff_scale)
         return translate, scale
 
+    def _is_distinct_reference(self, bottom_idx, ref_idx):
+        if ref_idx == bottom_idx:
+            return False
+        bottom = self.pairs[bottom_idx]
+        ref = self.pairs[ref_idx]
+        bottom_char = bottom.get("character")
+        ref_char = ref.get("character")
+        if bottom_char is not None and ref_char == bottom_char:
+            return False
+        bottom_orig = bottom.get("original_path")
+        if bottom_orig is not None and ref.get("original_path") == bottom_orig:
+            return False
+        bottom_md5 = bottom.get("original_md5")
+        if bottom_md5 is not None and ref.get("original_md5") == bottom_md5:
+            return False
+        return True
+
     def _pick_reference_index(self, bottom_idx, pool):
-        if not self.no_self_pair or len(pool) < 2:
+        if not self.no_self_pair:
             return random.choice(pool)
-        bottom_char = self.pairs[bottom_idx].get("character")
-        diff_char = [
-            i for i in pool if i != bottom_idx and self.pairs[i].get("character") != bottom_char
-        ]
-        if diff_char:
-            return random.choice(diff_char)
-        return random.choice([i for i in pool if i != bottom_idx])
+        candidates = [i for i in pool if self._is_distinct_reference(bottom_idx, i)]
+        if not candidates:
+            bottom = self.pairs[bottom_idx]
+            rec_id = bottom.get("record_id", bottom.get("target_path", str(bottom_idx)))
+            raise RuntimeError(
+                f"No eligible non-self/distinct-character reference for record_id={rec_id} "
+                f"(calligrapher={bottom.get('calligrapher')}, pool_type={bottom.get('pool_type')}, "
+                f"character={bottom.get('character')}, pool_size={len(pool)})"
+            )
+        return random.choice(candidates)
+
+    def _resolve_explicit_reference(self, bottom_idx, ref_index, ref_id):
+        if ref_id is not None:
+            if ref_id not in self._id_to_index:
+                raise ValueError(f"Unknown explicit ref_id: {ref_id}")
+            resolved = self._id_to_index[ref_id]
+            if ref_index is not None and int(ref_index) != resolved:
+                raise ValueError(
+                    f"Conflicting explicit ref_index={ref_index} and ref_id={ref_id} (index {resolved})"
+                )
+            ref_index = resolved
+        ref_index = int(ref_index)
+        if not (0 <= ref_index < len(self.pairs)):
+            raise IndexError(f"Explicit ref_index out of range: {ref_index}")
+        bottom = self.pairs[bottom_idx]
+        top = self.pairs[ref_index]
+        if (top["calligrapher"], top["pool_type"]) != (bottom["calligrapher"], bottom["pool_type"]):
+            raise ValueError(
+                f"Explicit reference {top.get('record_id')} crosses author/pool for {bottom.get('record_id')}"
+            )
+        if self.no_self_pair and not self._is_distinct_reference(bottom_idx, ref_index):
+            raise RuntimeError(
+                f"Explicit reference {top.get('record_id')} violates no_self_pair for {bottom.get('record_id')}"
+            )
+        return ref_index
 
     def jt_component(self, row, *, pixel=None, affine=None):
         if pixel is None:
@@ -148,18 +204,30 @@ class V7TrainDataset(DualDataset):
         )
 
     def __getitem__(self, draw):
-        index, mode, seed = draw[:3]
-        win_mode_count = int(draw[3]) if len(draw) >= 4 else 0
-        win_bf_active_count = int(draw[4]) if len(draw) >= 5 else 0
+        if hasattr(draw, "source"):
+            index = int(draw.index)
+            mode = draw.mode
+            seed = int(draw.seed)
+            win_mode_count = int(draw.win_mode_count)
+            win_bf_active_count = int(draw.win_bf_active_count)
+            ref_index = draw.ref_index
+            ref_id = draw.ref_id
+        else:
+            index, mode, seed = draw[:3]
+            win_mode_count = int(draw[3]) if len(draw) >= 4 else 0
+            win_bf_active_count = int(draw[4]) if len(draw) >= 5 else 0
+            ref_index = draw.ref_index if hasattr(draw, "ref_index") else (draw[5] if len(draw) >= 6 else None)
+            ref_id = draw.ref_id if hasattr(draw, "ref_id") else (draw[6] if len(draw) >= 7 else None)
         with fixed_augmentation_seed(seed):
             bottom = self.pairs[index]
-            if (
-                mode not in ("BF", "JT", "FULL")
-                or not bottom["has_jt" if mode == "JT" else "has_bf"]
-            ):
+            if not is_mode_eligible(bottom, mode, allow_jt_only_full=self.allow_jt_only_full):
                 raise ValueError(f"Ineligible {mode} record: {bottom['record_id']}")
             key = bottom["calligrapher"], bottom["pool_type"]
-            top = self.pairs[self._pick_reference_index(index, self.pair_type_dict[key])]
+            if ref_index is not None or ref_id is not None:
+                top_idx = self._resolve_explicit_reference(index, ref_index, ref_id)
+            else:
+                top_idx = self._pick_reference_index(index, self.pair_type_dict[key])
+            top = self.pairs[top_idx]
             rows = [top, bottom]
             images = [self._load_image(r["image_path"]) for r in rows]
             targets = [self._load_image(r["target_path"], is_target=True) for r in rows]
@@ -177,9 +245,12 @@ class V7TrainDataset(DualDataset):
                     bf_available[j] = available
                 if self.augment_bf:
                     if self.independent_row_augment:
-                        affines = [self._sample_affine(), self._sample_affine()]
+                        affines = [
+                            self._sample_affine(scale_mult=self.bf_aug_scale_mult),
+                            self._sample_affine(scale_mult=self.bf_aug_scale_mult),
+                        ]
                     else:
-                        a0 = self._sample_affine()
+                        a0 = self._sample_affine(scale_mult=self.bf_aug_scale_mult)
                         affines = [a0, a0]
                     bottom_affine = affines[1]
                     images, targets, layers = map(
@@ -257,6 +328,7 @@ class V7TrainDataset(DualDataset):
                 win_mode_count=win_mode_count,
                 win_bf_active_count=win_bf_active_count,
                 sample_key=bottom["record_id"],
+                reference_id=top.get("record_id", ""),
                 target_path=bottom["target_path"],
                 reference_path=top["target_path"],
                 has_bf=bottom["has_bf"],
