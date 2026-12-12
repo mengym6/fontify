@@ -40,6 +40,7 @@ from data.v7_sampler import (
 from data.v9_dataset import (
     V9Dataset,
     load_rgb_white_bg_pad_bicubic,
+    make_font_patch_mask,
     project_mask_to_patches_a5,
     resolve_v9_path,
 )
@@ -57,6 +58,7 @@ from util.lr_decay import (
     inspect_param_groups,
     param_groups_lrd,
     parameter_sha256,
+    set_frozen_modules_eval,
 )
 from util.masking_generator import MaskingGenerator
 from util.runb_data import NO_LEAK_ROOT
@@ -1542,6 +1544,399 @@ class TestV9FreezeModesAndTrainerLifecycle(unittest.TestCase):
         ):
             tv7.fit(args, 0, 1, torch.device("cpu"))
         gen_mock.assert_called_once_with(args, ckpt["model"])
+
+
+class TestV9AuditFixes(unittest.TestCase):
+    def test_set_frozen_modules_eval_disables_droppath_in_frozen_blocks_only(self):
+        class _DropPathBlock(nn.Module):
+            def __init__(self, dim=16):
+                super().__init__()
+                self.norm1 = nn.LayerNorm(dim)
+                self.lin = nn.Linear(dim, dim)
+                self.drop_path = nn.Dropout(p=0.5)
+
+            def forward(self, x):
+                return x + self.drop_path(self.lin(self.norm1(x)))
+
+        class _DropViT(nn.Module):
+            def __init__(self, dim=16, depth=12):
+                super().__init__()
+                self.patch_embed = nn.Conv2d(3, dim, 4, stride=4)
+                self.blocks = nn.ModuleList([_DropPathBlock(dim) for _ in range(depth)])
+                self.norm = nn.LayerNorm(dim)
+                self.progressive_decoder = nn.Sequential(nn.Linear(dim, dim), nn.Dropout(p=0.5))
+
+        for mode, expected_frozen_blocks in (
+            ("none", set()),
+            ("f1", set(range(6))),
+            ("f2", set(range(8))),
+            ("f3", set(range(12))),
+        ):
+            m = _DropViT()
+            m.train()
+            set_frozen_modules_eval(m, mode)
+            for idx, blk in enumerate(m.blocks):
+                want_train = idx not in expected_frozen_blocks
+                self.assertEqual(blk.training, want_train, f"mode={mode} block={idx}")
+                self.assertEqual(blk.drop_path.training, want_train, f"mode={mode} drop_path={idx}")
+            self.assertEqual(m.patch_embed.training, mode == "none")
+            self.assertEqual(m.norm.training, mode != "f3")
+            self.assertTrue(m.progressive_decoder.training)
+
+        # Deterministic forward on frozen block vs stochastic on unfrozen block under f2.
+        m = _DropViT()
+        m.train()
+        set_frozen_modules_eval(m, "f2")
+        x = torch.randn(4, 16)
+        torch.manual_seed(1)
+        y_frz_1 = m.blocks[3](x)
+        torch.manual_seed(2)
+        y_frz_2 = m.blocks[3](x)
+        torch.testing.assert_close(y_frz_1, y_frz_2, rtol=0.0, atol=0.0)
+
+        torch.manual_seed(1)
+        y_unfrz_1 = m.blocks[9](x)
+        torch.manual_seed(2)
+        y_unfrz_2 = m.blocks[9](x)
+        self.assertGreater(float((y_unfrz_1 - y_unfrz_2).abs().max().item()), 1e-4)
+
+    def test_b1_balanced_full_author_quota_from_b0_preserves_yanzq_share_and_covers_jt_only(self):
+        if not NO_LEAK_ROOT.exists():
+            self.skipTest("no_leak_116 dataset not present")
+        rows = _load_no_leak_cp_records()
+        weights = pool_weights(rows)
+
+        # Invalid combinations must raise ValueError.
+        with self.assertRaises(ValueError):
+            V9MultiSourceSampler(rows, weights, allow_jt_only_full=False, full_author_quota_from_b0=True)
+        with self.assertRaises(ValueError):
+            V9MultiSourceSampler(
+                rows, weights, allow_jt_only_full=True, author_balance_power=1.0, full_author_quota_from_b0=True
+            )
+
+        b0_counts = Counter(r["calligrapher"] for r in rows if r["has_bf"])
+        b0_total = sum(b0_counts.values())
+        self.assertEqual(b0_total, 846)
+        self.assertEqual(b0_counts["Yanzq"], 105)
+        yanzq_jt_only_chars = {
+            r["character"] for r in rows if r["calligrapher"] == "Yanzq" and not r["has_bf"]
+        }
+        self.assertGreater(len(yanzq_jt_only_chars), 100)
+
+        s_bal = V9MultiSourceSampler(
+            rows,
+            weights,
+            seed=0,
+            mode_cycle=tv7.MODE_CYCLES["full40"],
+            microbatch_size=2,
+            update_size=64,
+            allow_jt_only_full=True,
+            full_author_quota_from_b0=True,
+            author_balance_power=0.0,
+        )
+        s_b1 = V9MultiSourceSampler(
+            rows,
+            weights,
+            seed=0,
+            mode_cycle=tv7.MODE_CYCLES["full40"],
+            microbatch_size=2,
+            update_size=64,
+            allow_jt_only_full=True,
+            full_author_quota_from_b0=False,
+            author_balance_power=0.0,
+        )
+        # BF & JT subpools must be 100% identical to B0/B1.
+        self.assertEqual(s_bal.cp_subpools["BF"], s_b1.cp_subpools["BF"])
+        self.assertEqual(s_bal.cp_subpools["JT_DUAL"], s_b1.cp_subpools["JT_DUAL"])
+        self.assertEqual(s_bal.cp_subpools["JT_ONLY"], s_b1.cp_subpools["JT_ONLY"])
+
+        bal_full_authors = Counter()
+        b1_full_authors = Counter()
+        bal_yanzq_full_chars = set()
+        saved_ep9 = None
+        ep10_cont = None
+
+        for ep in range(25):
+            sz = epoch_draw_count(ep, len(rows), 64)
+            s_bal.begin(ep, sz)
+            s_b1.begin(ep, sz)
+            for d in s_bal.plan:
+                if d.mode == "FULL":
+                    r = rows[d.index]
+                    bal_full_authors[r["calligrapher"]] += 1
+                    if r["calligrapher"] == "Yanzq":
+                        bal_yanzq_full_chars.add(r["character"])
+            for d in s_b1.plan:
+                if d.mode == "FULL":
+                    b1_full_authors[rows[d.index]["calligrapher"]] += 1
+            if ep == 10:
+                ep10_cont = list(s_bal.plan)
+            s_bal.advance(sz)
+            s_b1.advance(sz)
+            if ep == 9:
+                saved_ep9 = s_bal.state_dict()
+
+        tot_bal_full = sum(bal_full_authors.values())
+        tot_b1_full = sum(b1_full_authors.values())
+        yanzq_bal_share = bal_full_authors["Yanzq"] / tot_bal_full
+        yanzq_b1_share = b1_full_authors["Yanzq"] / tot_b1_full
+        # Yanzq FULL share matches B0 (105/846 ≈ 0.1241), NOT B1 (263/1040 ≈ 0.2529).
+        self.assertAlmostEqual(yanzq_bal_share, 105 / 846, delta=0.002)
+        self.assertAlmostEqual(yanzq_b1_share, 263 / 1040, delta=0.01)
+        for author, cnt in b0_counts.items():
+            self.assertAlmostEqual(bal_full_authors[author] / tot_bal_full, cnt / b0_total, delta=0.002)
+        # All Yanzq new jt_only characters MUST be covered in FULL!
+        self.assertTrue(yanzq_jt_only_chars.issubset(bal_yanzq_full_chars))
+
+        # Verify state_dict/load_state_dict bit-exact resume at ep10.
+        s_res = V9MultiSourceSampler(
+            rows,
+            weights,
+            seed=999,
+            mode_cycle=tv7.MODE_CYCLES["full40"],
+            microbatch_size=2,
+            update_size=64,
+            allow_jt_only_full=True,
+            full_author_quota_from_b0=True,
+            author_balance_power=0.0,
+        )
+        s_res.load_state_dict(saved_ep9)
+        s_res.begin(10, epoch_draw_count(10, len(rows), 64))
+        self.assertEqual(s_res.plan, ep10_cont)
+
+    def test_local_mask_safe_fallbacks_font_bcss_mmh_and_record_id_on_impossible(self):
+        # 1) FONT ultra-sparse glyph: <128 ink inside 1 patch only, <180 anti-aliased ink in 2 patches.
+        arr = np.full((448, 448, 3), 255, dtype=np.uint8)
+        arr[200:208, 200:208] = 80    # dark core in patch (12, 12)
+        arr[200:208, 216:224] = 160   # faint stroke in adjacent patch (12, 13)
+        patches, st = make_font_patch_mask(Image.fromarray(arr, mode="RGB"), record_id="font:sparse_ok")
+        self.assertEqual(st["fallback_used"], "relaxed_ink_threshold_180")
+        self.assertEqual(int(patches.sum()), 1)
+        self.assertTrue(bool(patches[12, 12]))
+        self.assertFalse(bool(patches[12, 13]))
+
+        # Totally blank FONT image raises RuntimeError naming record_id.
+        blank = Image.new("RGB", (448, 448), (255, 255, 255))
+        with self.assertRaises(RuntimeError) as ctx_f:
+            make_font_patch_mask(blank, record_id="font:blank_err")
+        self.assertIn("font:blank_err", str(ctx_f.exception))
+
+        # 2) BCSS & MMH cov=0 fallback when strokes are ultra-thin (<0.1 coverage with dilation=0).
+        dummy_cp = SimpleNamespace(
+            pairs=[], weights=[], image_size=448, patch_size=16,
+            mask_coverage_threshold=0.1, pixel_masking=False, augment_all_modes=False,
+        )
+        ds = V9Dataset(dummy_cp, dilations_px=(0,))
+        glyph_ink = np.zeros((448, 448), dtype=bool)
+        glyph_ink[100:104, 100:104] = True  # 16 px in patch (6, 6) -> 16/256 = 0.0625 < 0.1
+        glyph_ink[200:204, 200:204] = True  # 16 px in patch (12, 12) -> 16/256 = 0.0625 < 0.1
+        cands = np.zeros((2, 448, 448), dtype=bool)
+        cands[0, 100:104, 100:104] = True
+        cands[1, 200:204, 200:204] = True
+
+        b_patches, b_st = ds._select_bcss_patch_mask(cands, glyph_ink, record_id="bcss:thin_ok")
+        self.assertEqual(b_st["fallback_used"], "bcss_cov0_fallback")
+        self.assertEqual(int(b_patches.sum()), 1)
+        self.assertGreater(b_st["hidden_ink_px"], 0)
+        self.assertGreater(b_st["visible_ink_px"], 0)
+
+        m_patches, m_st = ds._select_mmh_stroke_mask(cands, glyph_ink, record_id="mmh:thin_ok")
+        self.assertEqual(m_st["fallback_used"], "mmh_cov0_fallback")
+        self.assertEqual(int(m_patches.sum()), 1)
+        self.assertGreater(m_st["hidden_ink_px"], 0)
+        self.assertGreater(m_st["visible_ink_px"], 0)
+
+        # Impossible single-patch glyph still raises RuntimeError naming record_id.
+        one_ink = np.zeros((448, 448), dtype=bool)
+        one_ink[100:104, 100:104] = True
+        with self.assertRaises(RuntimeError) as ctx_b:
+            ds._select_bcss_patch_mask(cands[:1], one_ink, record_id="bcss:one_patch_err")
+        self.assertIn("bcss:one_patch_err", str(ctx_b.exception))
+
+    def test_guardrails_naive_random_cross_path_resume_no_orphan_dir_and_missing_character(self):
+        # 1) MINOR-1: naive_random cannot combine with v9 multi-source / B2 / B1-balanced flags.
+        for extra in (
+            ["--source-ratios", "1,0,0,0"],
+            ["--pair-mode", "b2"],
+            ["--v9-dataset", "/tmp/fake_v9"],
+            ["--allow-jt-only-full", "--full-author-quota-from-b0"],
+        ):
+            args = tv7.parser().parse_args(["--device", "cpu", "--sampler-mode", "naive_random", *extra])
+            with self.assertRaises(ValueError):
+                tv7.fit(args, 0, 1, torch.device("cpu"))
+
+        # 2) MINOR-2a/b + Historical Bug (train.pairs without 'character'):
+        #    - Missing/invalid --resume-from fails BEFORE creating --output (no orphan dir!)
+        #    - Cross-path --v9-dataset with identical dataset.json build_id matches signature!
+        class _NoCharDS:
+            def __init__(self):
+                self.pairs = [
+                    dict(record_id="r0", calligrapher="A", pool_type="dual", has_bf=True, has_jt=True)
+                ]
+                self.weights = [1.0]
+                self.image_size = 448
+                self.patch_size = 16
+                self.mask_coverage_threshold = 0.1
+                self.pixel_masking = False
+                self.augment_all_modes = False
+
+            def __len__(self):
+                return len(self.pairs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            pkg_a = tmp_p / "machine_a" / "v9_0"
+            pkg_b = tmp_p / "machine_b" / "nested" / "v9_0"
+            for pkg in (pkg_a, pkg_b):
+                (pkg / "records").mkdir(parents=True)
+                (pkg / "dataset.json").write_text(
+                    json.dumps({"version": "v9_0", "build_id": "deadbeef_build_123"}),
+                    encoding="utf-8",
+                )
+
+            # Missing --resume-from must fail BEFORE out.mkdir -> no orphan directory!
+            orphan_missing = tmp_p / "orphan_missing"
+            args_missing = tv7.parser().parse_args(
+                [
+                    "--device", "cpu",
+                    "--resume-from", str(tmp_p / "does_not_exist.pth"),
+                    "--output", str(orphan_missing),
+                ]
+            )
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "g"})),
+                patch.object(tv7, "datasets", return_value=(_NoCharDS(), _NoCharDS())),
+                self.assertRaises(FileNotFoundError),
+            ):
+                tv7.fit(args_missing, 0, 1, torch.device("cpu"))
+            self.assertFalse(orphan_missing.exists())
+
+            # Model-only snapshot must fail BEFORE out.mkdir -> no orphan directory!
+            snap_only = tmp_p / "model_only.pth"
+            torch.save({"version": tv7.VERSION, "model": {}, "signature": {}}, snap_only)
+            orphan_snap = tmp_p / "orphan_snap"
+            args_snap = tv7.parser().parse_args(
+                ["--device", "cpu", "--resume-from", str(snap_only), "--output", str(orphan_snap)]
+            )
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "g"})),
+                patch.object(tv7, "datasets", return_value=(_NoCharDS(), _NoCharDS())),
+                self.assertRaises(ValueError),
+            ):
+                tv7.fit(args_snap, 0, 1, torch.device("cpu"))
+            self.assertFalse(orphan_snap.exists())
+
+            # Cross-path --v9-dataset build_id signature parity: capture signature from pkg_a, resume from pkg_b!
+            state_from_a = tmp_p / "state_a.pth"
+            args_probe = tv7.parser().parse_args(
+                [
+                    "--device", "cpu",
+                    "--v9-dataset", str(pkg_a),
+                    "--source-ratios", "1,0,0,0",
+                    "--output", str(tmp_p / "probe_a"),
+                ]
+            )
+            probe_ckpt = {
+                "version": tv7.VERSION,
+                "epoch": 0,
+                "model": {},
+                "optimizer": {},
+                "sampler": {},
+                "scaler": {},
+                "progress": {},
+                "shards": [{}],
+            }
+            class _TinyGen(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.p = nn.Parameter(torch.zeros(1))
+                    self.blocks = nn.ModuleList()
+
+                def no_weight_decay(self):
+                    return set()
+
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "g"})),
+                patch.object(tv7, "datasets", return_value=(_NoCharDS(), _NoCharDS())),
+                patch.object(tv7, "generator", return_value=_TinyGen()),
+                patch.object(tv7, "V9MultiSourceSampler", side_effect=StopIteration),
+                self.assertRaises(StopIteration),
+            ):
+                tv7.fit(args_probe, 0, 1, torch.device("cpu"))
+
+            hp_a = json.loads((tmp_p / "probe_a" / "hparams.json").read_text(encoding="utf-8"))
+            self.assertEqual(hp_a["v9_dataset"], "deadbeef_build_123")
+            self.assertNotIn(str(pkg_a), hp_a["v9_dataset"])
+
+            # Reconstruct exact signature dict from hp_a by excluding hparams-only metadata keys.
+            hp_only = {
+                "optimizer", "bf_mask_regions_per_glyph", "bf_short_glyph_policy",
+                "jt_training_preview", "mode_cycle", "init_from", "betas", "weight_decay",
+                "layer_decay", "clip_grad", "bf_extra_ink_weight", "bf_defect_ink_weight",
+                "bf_overlap_policy", "data_commit", "freeze_audit", "param_groups_summary",
+                "progressive_decoder_init_sha256", "frozen_params_init_sha256",
+            }
+            sig_a = {k: v for k, v in hp_a.items() if k not in hp_only}
+            probe_ckpt["signature"] = sig_a
+            torch.save(probe_ckpt, state_from_a)
+
+            # Now resume from state_from_a using DIFFERENT directory path pkg_b (same build_id)!
+            out_b = tmp_p / "out_b"
+            args_b = tv7.parser().parse_args(
+                [
+                    "--device", "cpu",
+                    "--v9-dataset", str(pkg_b),
+                    "--source-ratios", "1,0,0,0",
+                    "--resume-from", str(state_from_a),
+                    "--output", str(out_b),
+                ]
+            )
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "g"})),
+                patch.object(tv7, "datasets", return_value=(_NoCharDS(), _NoCharDS())),
+                patch.object(tv7, "generator", side_effect=StopIteration) as gen_b,
+                self.assertRaises(StopIteration),
+            ):
+                tv7.fit(args_b, 0, 1, torch.device("cpu"))
+            # Reached generator() -> signature validation SUCCEEDED across different paths!
+            gen_b.assert_called_once()
+            self.assertTrue(out_b.is_dir())
+
+    def test_check_v9_data_check8_fail_closed_when_forward_requested_without_timm(self):
+        from tools import check_v9_data as chk
+
+        dummy_teacher = {"passed": True, "violations": [], "details": {}}
+        with (
+            patch.object(chk, "_run_frozen_teacher_zero_grad_check", return_value=dummy_teacher),
+            patch.object(chk.importlib.util, "find_spec", return_value=None),
+        ):
+            res_req = chk.check_8_forward_and_teacher(
+                None,
+                Path("."),
+                {},
+                check_forward_model=True,
+                ckpt_path=Path("fake.pth"),
+                teacher_dir=Path("."),
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(res_req["status"], "FAIL_MISSING_TIMM")
+            self.assertFalse(res_req["passed"])
+            self.assertFalse(res_req["mandatory_local_ok"])
+            self.assertTrue(res_req["violations"])
+
+            res_no_req = chk.check_8_forward_and_teacher(
+                None,
+                Path("."),
+                {},
+                check_forward_model=False,
+                ckpt_path=None,
+                teacher_dir=Path("."),
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(res_no_req["status"], "deferred_to_gpu_env_missing_timm")
+            self.assertIsNone(res_no_req["passed"])
+            self.assertTrue(res_no_req["mandatory_local_ok"])
+            self.assertEqual(res_no_req["violations"], [])
 
 
 if __name__ == "__main__":

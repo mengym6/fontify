@@ -900,6 +900,7 @@ def check_4_geometry_and_masking(
     v9_ds: V9Dataset,
     font_to_indices: Mapping[str, List[int]],
     *,
+    font_sparse_indices: Sequence[int] = (),
     seed: int = 20261212,
 ) -> Dict[str, Any]:
     violations: List[str] = []
@@ -1110,6 +1111,184 @@ def check_4_geometry_and_masking(
             "local_vis_and_hid_ink_ok": local_vis_hid_ok,
             "bcss_upper_pure_white_255_ok": bcss_upper_white_ok if label.startswith("BCSS") else None,
         }
+
+    # Full-corpus A5 local mask projection sweep:
+    #   - ALL BCSS records (936) across all allowed_tasks (STROKE/REGION)
+    #   - ALL target-eligible MMH records (2,048)
+    #   - ALL sparse_ink_lt_1pct FONT records (179 in v9_0)
+    bcss_fb_counts: Counter[str] = Counter()
+    bcss_fb_ids: List[str] = []
+    bcss_draws_checked = 0
+    bcss_failed = 0
+    for idx, rec in enumerate(v9_ds.bcss_records):
+        rid = rec["record_id"]
+        tasks = [str(t).upper() for t in rec.get("allowed_tasks", ("REGION",)) if str(t).upper() in ("STROKE", "REGION")]
+        if not tasks:
+            tasks = ["REGION"]
+        for ti, task in enumerate(tasks):
+            bcss_draws_checked += 1
+            try:
+                item = v9_ds[
+                    V9Draw(
+                        "bcss",
+                        idx,
+                        task,
+                        seed + 100000 + idx * 4 + ti,
+                        task=task,
+                        mask_kind=task.lower(),
+                    )
+                ]
+            except Exception as exc:
+                bcss_failed += 1
+                violations.append(f"FULL_SWEEP BCSS:{task}:{rid} exception: {exc}")
+                continue
+            upper_mask = item["mask"][:28, :].cpu().numpy().astype(bool)
+            lower_mask = item["mask"][28:, :].cpu().numpy().astype(bool)
+            lower_gray = _rgb_gray_u8(_denorm_u8(item["target"][:, 448:, :]))
+            lower_ink = lower_gray < 128
+            mask_px = _upsample_patch_mask(lower_mask, 16)
+            hid_ink = int((lower_ink & mask_px).sum())
+            vis_ink = int((lower_ink & ~mask_px).sum())
+            fb = str(item.get("mask_fallback", "none"))
+            bcss_fb_counts[fb] += 1
+            if fb != "none" and len(bcss_fb_ids) < 50:
+                bcss_fb_ids.append(f"{rid}:{task}:{fb}")
+            if upper_mask.any() or not (0 < int(lower_mask.sum()) < 784) or hid_ink <= 0 or vis_ink <= 0:
+                bcss_failed += 1
+                violations.append(
+                    f"FULL_SWEEP BCSS:{task}:{rid} invalid mask "
+                    f"(upper={int(upper_mask.sum())}, lower={int(lower_mask.sum())}, hid={hid_ink}, vis={vis_ink})"
+                )
+
+    mmh_fb_counts: Counter[str] = Counter()
+    mmh_fb_ids: List[str] = []
+    mmh_failed = 0
+    n_mmh_t = len(mmh_target_idxs)
+    for k, idx in enumerate(mmh_target_idxs):
+        rid = v9_ds.mmh_records[idx]["record_id"]
+        ref_i = mmh_target_idxs[(k + 1) % n_mmh_t]
+        if v9_ds.mmh_records[ref_i]["character"] == v9_ds.mmh_records[idx]["character"]:
+            ref_i = mmh_target_idxs[(k + 2) % n_mmh_t]
+        try:
+            item = v9_ds[
+                V9Draw(
+                    "mmh",
+                    idx,
+                    "STROKE",
+                    seed + 200000 + k,
+                    ref_index=ref_i,
+                    ref_id=v9_ds.mmh_records[ref_i]["record_id"],
+                    task="STROKE",
+                    mask_kind="stroke",
+                )
+            ]
+        except Exception as exc:
+            mmh_failed += 1
+            violations.append(f"FULL_SWEEP MMH:STROKE:{rid} exception: {exc}")
+            continue
+        upper_mask = item["mask"][:28, :].cpu().numpy().astype(bool)
+        lower_mask = item["mask"][28:, :].cpu().numpy().astype(bool)
+        lower_gray = _rgb_gray_u8(_denorm_u8(item["target"][:, 448:, :]))
+        lower_ink = lower_gray < 128
+        mask_px = _upsample_patch_mask(lower_mask, 16)
+        hid_ink = int((lower_ink & mask_px).sum())
+        vis_ink = int((lower_ink & ~mask_px).sum())
+        fb = str(item.get("mask_fallback", "none"))
+        mmh_fb_counts[fb] += 1
+        if fb != "none" and len(mmh_fb_ids) < 50:
+            mmh_fb_ids.append(f"{rid}:{fb}")
+        if upper_mask.any() or not (0 < int(lower_mask.sum()) < 784) or hid_ink <= 0 or vis_ink <= 0:
+            mmh_failed += 1
+            violations.append(
+                f"FULL_SWEEP MMH:STROKE:{rid} invalid mask "
+                f"(upper={int(upper_mask.sum())}, lower={int(lower_mask.sum())}, hid={hid_ink}, vis={vis_ink})"
+            )
+
+    font_fb_counts: Counter[str] = Counter()
+    font_fb_ids: List[str] = []
+    font_failed = 0
+    for k, idx in enumerate(font_sparse_indices):
+        rec = v9_ds.font_records[idx]
+        rid = rec["record_id"]
+        fid = rec["style_id"]
+        tgt_ch = rec["character"]
+        cands = font_to_indices.get(fid, ())
+        ref_i = next((j for j in cands if j != idx and v9_ds.font_records[j]["character"] != tgt_ch), None)
+        if ref_i is None:
+            font_failed += 1
+            violations.append(f"FULL_SWEEP FONT:PATCH:{rid} missing distinct-char same-style ref")
+            continue
+        try:
+            item = v9_ds[
+                V9Draw(
+                    "font",
+                    idx,
+                    "PATCH",
+                    seed + 300000 + k,
+                    ref_index=ref_i,
+                    ref_id=v9_ds.font_records[ref_i]["record_id"],
+                    task="PATCH",
+                    mask_kind="patch",
+                )
+            ]
+        except Exception as exc:
+            font_failed += 1
+            violations.append(f"FULL_SWEEP FONT:PATCH:{rid} exception: {exc}")
+            continue
+        upper_mask = item["mask"][:28, :].cpu().numpy().astype(bool)
+        lower_mask = item["mask"][28:, :].cpu().numpy().astype(bool)
+        lower_gray = _rgb_gray_u8(_denorm_u8(item["target"][:, 448:, :]))
+        ink_128 = lower_gray < 128
+        ink_245 = lower_gray < 245
+        ink_patches_128 = int(ink_128.reshape(28, 16, 28, 16).any(axis=(1, 3)).sum())
+        mask_px = _upsample_patch_mask(lower_mask, 16)
+        hid_128 = int((ink_128 & mask_px).sum())
+        vis_128 = int((ink_128 & ~mask_px).sum())
+        hid_245 = int((ink_245 & mask_px).sum())
+        vis_245 = int((ink_245 & ~mask_px).sum())
+        fb = str(item.get("mask_fallback", "none"))
+        font_fb_counts[fb] += 1
+        if fb != "none" and len(font_fb_ids) < 50:
+            font_fb_ids.append(f"{rid}:{fb}")
+        ink_ok = (
+            (hid_128 > 0 and vis_128 > 0)
+            if ink_patches_128 >= 2
+            else (hid_245 > 0 and vis_245 > 0 and (int(ink_128.sum()) == 0 or hid_128 > 0))
+        )
+        if upper_mask.any() or not (0 < int(lower_mask.sum()) < 784) or not ink_ok:
+            font_failed += 1
+            violations.append(
+                f"FULL_SWEEP FONT:PATCH:{rid} invalid mask "
+                f"(upper={int(upper_mask.sum())}, lower={int(lower_mask.sum())}, "
+                f"ink128_patches={ink_patches_128}, hid128={hid_128}, vis128={vis_128}, "
+                f"hid245={hid_245}, vis245={vis_245}, fb={fb})"
+            )
+
+    mode_summaries["full_projection_sweep"] = {
+        "bcss": {
+            "records_checked": len(v9_ds.bcss_records),
+            "task_draws_checked": bcss_draws_checked,
+            "failed": bcss_failed,
+            "fallback_counts": dict(sorted(bcss_fb_counts.items())),
+            "fallback_triggered": sum(c for k_fb, c in bcss_fb_counts.items() if k_fb != "none"),
+            "fallback_record_ids": bcss_fb_ids,
+        },
+        "mmh": {
+            "records_checked": len(mmh_target_idxs),
+            "failed": mmh_failed,
+            "fallback_counts": dict(sorted(mmh_fb_counts.items())),
+            "fallback_triggered": sum(c for k_fb, c in mmh_fb_counts.items() if k_fb != "none"),
+            "fallback_record_ids": mmh_fb_ids,
+        },
+        "font_sparse_ink_lt_1pct": {
+            "records_checked": len(font_sparse_indices),
+            "failed": font_failed,
+            "fallback_counts": dict(sorted(font_fb_counts.items())),
+            "fallback_triggered": sum(c for k_fb, c in font_fb_counts.items() if k_fb != "none"),
+            "fallback_record_ids": font_fb_ids,
+        },
+        "total_failed": bcss_failed + mmh_failed + font_failed,
+    }
 
     return {"passed": len(violations) == 0, "violations": violations, "details": mode_summaries}
 
@@ -2102,26 +2281,25 @@ def check_8_forward_and_teacher(
 
     # 8B) Generator forward hidden-region substitution zero-leak test
     has_timm = importlib.util.find_spec("timm") is not None
-    if not has_timm:
-        return {
-            "status": "deferred_to_gpu_env_missing_timm",
-            "passed": None if teacher_res["passed"] else False,
-            "mandatory_local_ok": bool(teacher_res["passed"]),
-            "violations": list(teacher_res["violations"]),
-            "details": {
-                "teacher_zero_grad_check": teacher_res,
-                "generator_forward_zero_leak": {
-                    "status": "deferred_to_gpu_env_missing_timm",
-                    "passed": None,
-                    "reason": (
-                        "Module 'timm' is not installed in local CPU environment; cannot import models_train.py. "
-                        "Re-run on 36196 GPU server with --check-forward-model --ckpt <ckpt> --teacher <teacher_dir>."
-                    ),
-                },
-            },
-        }
-
     if not check_forward_model:
+        if not has_timm:
+            return {
+                "status": "deferred_to_gpu_env_missing_timm",
+                "passed": None if teacher_res["passed"] else False,
+                "mandatory_local_ok": bool(teacher_res["passed"]),
+                "violations": list(teacher_res["violations"]),
+                "details": {
+                    "teacher_zero_grad_check": teacher_res,
+                    "generator_forward_zero_leak": {
+                        "status": "deferred_to_gpu_env_missing_timm",
+                        "passed": None,
+                        "reason": (
+                            "Module 'timm' is not installed in local CPU environment; cannot import models_train.py. "
+                            "Re-run on 36196 GPU server with --check-forward-model --ckpt <ckpt> --teacher <teacher_dir>."
+                        ),
+                    },
+                },
+            }
         return {
             "status": "not_requested_pass_flag_to_run",
             "passed": None if teacher_res["passed"] else False,
@@ -2133,6 +2311,28 @@ def check_8_forward_and_teacher(
                     "status": "not_requested",
                     "passed": None,
                     "reason": "Pass --check-forward-model --ckpt <path> to execute forward hidden-region leak test.",
+                },
+            },
+        }
+
+    if not has_timm:
+        violations = list(teacher_res["violations"]) + [
+            "--check-forward-model was explicitly requested, but required module 'timm' is not installed in this environment (fail-closed)."
+        ]
+        return {
+            "status": "FAIL_MISSING_TIMM",
+            "passed": False,
+            "mandatory_local_ok": False,
+            "violations": violations,
+            "details": {
+                "teacher_zero_grad_check": teacher_res,
+                "generator_forward_zero_leak": {
+                    "status": "FAIL_MISSING_TIMM",
+                    "passed": False,
+                    "reason": (
+                        "--check-forward-model was explicitly requested, but 'timm' is missing; "
+                        "refusing to silently pass (fail-closed)."
+                    ),
                 },
             },
         }
@@ -2170,11 +2370,11 @@ def check_8_forward_and_teacher(
         ("CP:BF", V9Draw("cp", cp_bf_i, "BF", 101, task="BF", mask_kind="bf_stage")),
         ("CP:JT", V9Draw("cp", cp_jt_i, "JT", 102, task="JT", mask_kind="jt_comp")),
         ("CP:FULL", V9Draw("cp", cp_bf_i, "FULL", 103, task="FULL", mask_kind="full")),
-        ("FONT:FULL", V9Draw("font", ti_f, "FULL", 104, ri_f, v9_ds.font_records[ri_f]["record_id"], task="FULL", mask_kind="full")),
-        ("FONT:PATCH", V9Draw("font", ti_f, "PATCH", 105, ri_f, v9_ds.font_records[ri_f]["record_id"], task="PATCH", mask_kind="patch")),
+        ("FONT:FULL", V9Draw("font", ti_f, "FULL", 104, ref_index=ri_f, ref_id=v9_ds.font_records[ri_f]["record_id"], task="FULL", mask_kind="full")),
+        ("FONT:PATCH", V9Draw("font", ti_f, "PATCH", 105, ref_index=ri_f, ref_id=v9_ds.font_records[ri_f]["record_id"], task="PATCH", mask_kind="patch")),
         ("BCSS:STROKE", V9Draw("bcss", bcss_s_i, "STROKE", 106, task="STROKE", mask_kind="stroke")),
         ("BCSS:REGION", V9Draw("bcss", bcss_r_i, "REGION", 107, task="REGION", mask_kind="region")),
-        ("MMH:STROKE", V9Draw("mmh", mmh_t[0], "STROKE", 108, mmh_t[1], v9_ds.mmh_records[mmh_t[1]]["record_id"], task="STROKE", mask_kind="stroke")),
+        ("MMH:STROKE", V9Draw("mmh", mmh_t[0], "STROKE", 108, ref_index=mmh_t[1], ref_id=v9_ds.mmh_records[mmh_t[1]]["record_id"], task="STROKE", mask_kind="stroke")),
     ]
 
     gen_results: Dict[str, Any] = {}
@@ -2263,6 +2463,7 @@ def _scan_font_jsonl_once(font_jsonl_path: Path) -> Tuple[List[Dict[str, Any]], 
     font_to_chars: Dict[str, set[str]] = defaultdict(set)
     decode_samples: List[Tuple[str, str]] = []
     decode_per_font: Counter[str] = Counter()
+    sparse_indices: List[int] = []
 
     with font_jsonl_path.open("r", encoding="utf-8") as f:
         for idx, line in enumerate(f):
@@ -2303,6 +2504,8 @@ def _scan_font_jsonl_once(font_jsonl_path: Path) -> Tuple[List[Dict[str, Any]], 
             if decode_per_font[fid] < 2:
                 decode_per_font[fid] += 1
                 decode_samples.append((rid, tpath))
+            if "sparse_ink_lt_1pct" in (r.get("quality_flags") or ()):
+                sparse_indices.append(idx)
 
             # Keep only fields needed by V9Dataset & V9MultiSourceSampler to stay lean in RAM
             font_rows.append(
@@ -2338,6 +2541,7 @@ def _scan_font_jsonl_once(font_jsonl_path: Path) -> Tuple[List[Dict[str, Any]], 
         "single_char_fonts": single_char_fonts,
         "path_triples": path_triples,
         "decode_samples": decode_samples,
+        "sparse_indices": sparse_indices,
         "missing_target_ids": [],
         "missing_src_ids": [],
     }
@@ -2422,7 +2626,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         (
             "4_geometry_and_masking",
-            lambda: check_4_geometry_and_masking(v9_ds, font_to_indices, seed=args.seed),
+            lambda: check_4_geometry_and_masking(
+                v9_ds,
+                font_to_indices,
+                font_sparse_indices=font_stats["sparse_indices"],
+                seed=args.seed,
+            ),
         ),
         (
             "5_visual_inspection_cards",

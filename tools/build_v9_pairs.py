@@ -580,6 +580,7 @@ def _make_recipe(
     dataset_version: str,
     build_id: str,
     allow_jt_only_full: bool = True,
+    full_author_quota_from_b0: bool = False,
     pair_mode: str = "standard",
     b2_group_fraction: float = 0.0,
     author_balance_power: float = 0.0,
@@ -650,6 +651,8 @@ def _make_recipe(
     ]
     if allow_jt_only_full:
         cli_args.append("--allow-jt-only-full")
+    if full_author_quota_from_b0:
+        cli_args.append("--full-author-quota-from-b0")
     if author_balance_power > 0.0:
         cli_args.extend(["--author-balance-power", str(author_balance_power)])
     if pair_mode != "standard":
@@ -682,6 +685,27 @@ def _make_recipe(
             f"models/{fork_from_recipe}/seed0/checkpoint-state-epoch-{fork_from_state_epoch:03d}.pth",
         ])
 
+    sampling_cfg: Dict[str, Any] = {
+        "sampler_mode": "v2",
+        "mode_cycle": "full40",
+        "cp_mode_ratios": {"BF": 0.4, "JT": 0.2, "FULL": 0.4},
+        "no_self_pair": True,
+        "allow_jt_only_full": bool(allow_jt_only_full),
+        "cp_full_pool_size": 1040 if allow_jt_only_full else 846,
+        "pair_mode": pair_mode,
+        "b2_group_fraction": float(b2_group_fraction),
+        "author_balance_power": float(author_balance_power),
+        "source_ratios": ratios_dict,
+        "source_ratios_list": ratios_list,
+        "font_patch_fraction": float(font_patch_fraction),
+        "batch_size": 2,
+        "effective_batch": 64,
+        "epoch_target_draws": 1040,
+        "expected_cumulative_updates": {"ep29": 488, "ep49": 813, "ep79": 1300},
+    }
+    if full_author_quota_from_b0:
+        sampling_cfg["full_author_quota_from_b0"] = True
+
     return {
         "schema": "fontify-v9-recipe-v1",
         "recipe_id": recipe_id,
@@ -702,24 +726,7 @@ def _make_recipe(
             "init_parent": "models/vit_base_font/checkpoint-14.pth",
             "frozen_teacher": "stroke_extraction/weights_v3_ep30",
         },
-        "sampling": {
-            "sampler_mode": "v2",
-            "mode_cycle": "full40",
-            "cp_mode_ratios": {"BF": 0.4, "JT": 0.2, "FULL": 0.4},
-            "no_self_pair": True,
-            "allow_jt_only_full": bool(allow_jt_only_full),
-            "cp_full_pool_size": 1040 if allow_jt_only_full else 846,
-            "pair_mode": pair_mode,
-            "b2_group_fraction": float(b2_group_fraction),
-            "author_balance_power": float(author_balance_power),
-            "source_ratios": ratios_dict,
-            "source_ratios_list": ratios_list,
-            "font_patch_fraction": float(font_patch_fraction),
-            "batch_size": 2,
-            "effective_batch": 64,
-            "epoch_target_draws": 1040,
-            "expected_cumulative_updates": {"ep29": 488, "ep49": 813, "ep79": 1300},
-        },
+        "sampling": sampling_cfg,
         "freeze": {
             "freeze_mode": freeze_mode,
             "late_blocks_lr_mult": float(late_blocks_lr_mult),
@@ -817,11 +824,12 @@ def _build_all_recipes(*, dataset_version: str, build_id: str) -> Dict[str, Dict
             description="Author-balanced B1 control isolating Yanzq share increase (158/194 new scans) from expanded character coverage.",
             compare_against="B1",
             allow_jt_only_full=True,
+            full_author_quota_from_b0=True,
             pair_mode="standard",
             b2_group_fraction=0.0,
-            author_balance_power=1.0,
+            author_balance_power=0.0,
             source_ratios=(1.0, 0.0, 0.0, 0.0),
-            notes="Optional follow-up when B1 vs B0 differences concentrate on Yanzq; uses Hamilton author balancing to prevent Yanzq dominance while expanding intra-author char coverage.",
+            notes="Optional follow-up when B1 vs B0 differences concentrate on Yanzq; fixes CP FULL author proportions to B0 (N_has_bf/846, Yanzq=105/846) while uniformly traversing all B1 intra-author characters (including new jt_only) and keeping BF/JT identical to B0/B1.",
             **common,
         ),
         "B2": _make_recipe(

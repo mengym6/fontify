@@ -194,9 +194,57 @@ def project_mask_to_patches_a5(
                     visible_ink_ratio=visible_ink / total_ink,
                     hidden_ink_px=hidden_ink,
                     visible_ink_px=visible_ink,
+                    fallback_used="none",
                 ),
             )
     return best
+
+
+def _fallback_minimal_ink_patch_subset(glyph_ink, *, patch_size=16, target_patch_ratio=DEFAULT_PATCH_BUDGET_MEDIAN):
+    """Last-resort deterministic split over foreground ink patches when >=2 ink patches exist."""
+    h, w = glyph_ink.shape
+    grid = h // patch_size
+    total_ink = int(glyph_ink.sum())
+    if total_ink <= 0:
+        return None
+    ink_patches = glyph_ink.reshape(grid, patch_size, grid, patch_size).any(axis=(1, 3))
+    coords = np.argwhere(ink_patches)
+    n_ink_p = int(coords.shape[0])
+    if n_ink_p < 2:
+        return None
+    anchor_idx = random.randrange(n_ink_p)
+    ay, ax = int(coords[anchor_idx, 0]), int(coords[anchor_idx, 1])
+    order = sorted(
+        range(n_ink_p),
+        key=lambda j: (
+            (int(coords[j, 0]) - ay) ** 2 + (int(coords[j, 1]) - ax) ** 2,
+            int(coords[j, 0]),
+            int(coords[j, 1]),
+        ),
+    )
+    k = max(1, min(n_ink_p - 1, int(round(float(target_patch_ratio) * grid * grid))))
+    patches = np.zeros((grid, grid), dtype=bool)
+    for j in order[:k]:
+        patches[int(coords[j, 0]), int(coords[j, 1])] = True
+    if not patches.any() or patches.all():
+        return None
+    patch_px = np.repeat(np.repeat(patches, patch_size, axis=0), patch_size, axis=1)
+    hidden_ink = int((glyph_ink & patch_px).sum())
+    visible_ink = int((glyph_ink & ~patch_px).sum())
+    if hidden_ink <= 0 or visible_ink <= 0:
+        return None
+    return (
+        patches,
+        dict(
+            dilation_px=0,
+            masked_patch_ratio=float(patches.mean()),
+            hidden_ink_ratio=hidden_ink / total_ink,
+            visible_ink_ratio=visible_ink / total_ink,
+            hidden_ink_px=hidden_ink,
+            visible_ink_px=visible_ink,
+            fallback_used="minimal_ink_patch_subset",
+        ),
+    )
 
 
 def make_font_patch_mask(
@@ -205,24 +253,57 @@ def make_font_patch_mask(
     patch_size=16,
     target_ratio_range=DEFAULT_PATCH_BUDGET_RANGE,
     ink_threshold=DEFAULT_INK_THRESHOLD,
+    record_id="",
 ):
     """Generate 1-3 contiguous rectangles on the lower 28x28 grid for FONT PATCH.
 
     Guarantees at least one ink pixel is hidden and at least one ink pixel stays visible,
-    while matching CP training BF masked patch ratio (median ~20.5%).
+    while matching CP training BF masked patch ratio (median ~20.5%). For ultra-sparse glyphs
+    whose <128 pixels occupy <2 patches, deterministically relaxes the anti-aliased ink
+    threshold (180 -> 220 -> 245) while ensuring dark core ink is masked.
     """
     gray = np.asarray(target_pil.convert("L"))
     h, w = gray.shape
     grid = h // patch_size
     glyph_ink = gray < ink_threshold
     total_ink = int(glyph_ink.sum())
-    if total_ink <= 0:
-        raise RuntimeError("FONT target image has zero foreground ink pixels")
-
     ink_patches = glyph_ink.reshape(grid, patch_size, grid, patch_size).any(axis=(1, 3))
     ys, xs = np.nonzero(ink_patches)
-    if ys.size < 2:
-        raise RuntimeError("FONT target glyph has <2 ink patches; cannot form valid PATCH mask")
+
+    if total_ink <= 0 or ys.size < 2:
+        for thr in (180, 220, 245):
+            if thr <= ink_threshold:
+                continue
+            relaxed_ink = gray < thr
+            tot_r = int(relaxed_ink.sum())
+            if tot_r <= 0:
+                continue
+            r_patches = relaxed_ink.reshape(grid, patch_size, grid, patch_size).any(axis=(1, 3))
+            rys, rxs = np.nonzero(r_patches)
+            if rys.size < 2:
+                continue
+            patches = np.zeros((grid, grid), dtype=bool)
+            if total_ink > 0 and 0 < ys.size < rys.size:
+                patches[ink_patches] = True
+            else:
+                patches[int(rys[0]), int(rxs[0])] = True
+            if not patches.any() or patches.all():
+                continue
+            patch_px = np.repeat(np.repeat(patches, patch_size, axis=0), patch_size, axis=1)
+            hid_r = int((relaxed_ink & patch_px).sum())
+            vis_r = int((relaxed_ink & ~patch_px).sum())
+            if hid_r > 0 and vis_r > 0:
+                return patches, dict(
+                    masked_patch_ratio=float(patches.mean()),
+                    hidden_ink_ratio=hid_r / tot_r,
+                    visible_ink_ratio=vis_r / tot_r,
+                    fallback_used=f"relaxed_ink_threshold_{thr}",
+                    ink_threshold_used=int(thr),
+                )
+        raise RuntimeError(
+            f"FONT target glyph has <2 ink patches even after fallback "
+            f"(record_id={record_id}, ink_{ink_threshold}={total_ink}, patches={int(ys.size)})"
+        )
 
     lo, hi = target_ratio_range
     target_n = max(1, min(grid * grid - 1, int(round(random.uniform(lo, hi) * grid * grid))))
@@ -268,6 +349,7 @@ def make_font_patch_mask(
                 masked_patch_ratio=float(patches.mean()),
                 hidden_ink_ratio=hid / total_ink,
                 visible_ink_ratio=vis / total_ink,
+                fallback_used="none",
             )
             if err <= max(8, int(0.03 * grid * grid)):
                 break
@@ -286,13 +368,28 @@ def make_font_patch_mask(
     else:
         patches[int(ys[0]), int(xs[0])] = True
     res = check_valid(patches)
+    if res is not None:
+        hid, vis = res
+        return patches, dict(
+            masked_patch_ratio=float(patches.mean()),
+            hidden_ink_ratio=hid / total_ink,
+            visible_ink_ratio=vis / total_ink,
+            fallback_used="bbox_split",
+        )
+    # Single ink patch fallback (guaranteed valid because ys.size >= 2).
+    patches = np.zeros((grid, grid), dtype=bool)
+    patches[int(ys[0]), int(xs[0])] = True
+    res = check_valid(patches)
     if res is None:
-        raise RuntimeError("Failed to construct valid contiguous PATCH mask with visible & hidden ink")
+        raise RuntimeError(
+            f"Failed to construct valid contiguous PATCH mask with visible & hidden ink (record_id={record_id})"
+        )
     hid, vis = res
     return patches, dict(
         masked_patch_ratio=float(patches.mean()),
         hidden_ink_ratio=hid / total_ink,
         visible_ink_ratio=vis / total_ink,
+        fallback_used="single_ink_patch",
     )
 
 
@@ -492,6 +589,7 @@ class V9Dataset(Dataset):
         item["draw_id"] = draw.draw_id or ""
         item["masked_patch_ratio"] = float(lower_mask.float().mean().item())
         item["hidden_ink_ratio"] = 1.0 if task == "FULL" else -1.0
+        item["mask_fallback"] = "none"
         return item
 
     def _resolve_ext_ref_idx(self, draw, records, id_map, bottom_idx, *, same_style=False):
@@ -553,15 +651,18 @@ class V9Dataset(Dataset):
                 lower_patches = np.ones((grid, grid), dtype=bool)
                 masked_ratio = 1.0
                 hidden_ink_ratio = 1.0
+                mask_fallback = "none"
             else:
                 lower_patches, pstats = make_font_patch_mask(
                     bot_tgt,
                     patch_size=self.patch_size,
                     target_ratio_range=self.patch_budget_range,
                     ink_threshold=self.ink_threshold,
+                    record_id=bottom["record_id"],
                 )
                 masked_ratio = pstats["masked_patch_ratio"]
                 hidden_ink_ratio = pstats["hidden_ink_ratio"]
+                mask_fallback = str(pstats.get("fallback_used", "none"))
             mask = self._wrap_lower_mask(lower_patches, bot_tgt)
             image_t = torch.cat([_normalize(top_src), _normalize(bot_src)], dim=1)
             target_t = torch.cat([_normalize(top_tgt), _normalize(bot_tgt)], dim=1)
@@ -595,9 +696,18 @@ class V9Dataset(Dataset):
                 stroke_reference=self._empty_stroke_ref(),
                 masked_patch_ratio=float(masked_ratio),
                 hidden_ink_ratio=float(hidden_ink_ratio),
+                mask_fallback=mask_fallback,
             )
 
-    def _select_bcss_patch_mask(self, candidates, glyph_ink, *, explicit_ids=(), record_id=""):
+    def _select_bcss_patch_mask(
+        self,
+        candidates,
+        glyph_ink,
+        *,
+        explicit_ids=(),
+        record_id="",
+        all_candidates_loader=None,
+    ):
         k = int(candidates.shape[0])
         if k <= 0:
             raise RuntimeError(f"BCSS record has zero candidate masks: {record_id}")
@@ -612,14 +722,24 @@ class V9Dataset(Dataset):
                 dilations=self.dilations_px,
                 target_patch_ratio=target_ratio,
             )
-            if res is None:
-                raise RuntimeError(
-                    f"Explicit BCSS mask_ids={explicit_ids} produced invalid/empty mask for {record_id}"
-                )
-            return res
+            if res is not None:
+                return res
+            res = project_mask_to_patches_a5(
+                union,
+                glyph_ink,
+                patch_size=self.patch_size,
+                coverage_threshold=0.0,
+                dilations=self.dilations_px,
+                target_patch_ratio=0.0,
+            )
+            if res is not None:
+                res[1]["fallback_used"] = "explicit_cov0_fallback"
+                return res
+            raise RuntimeError(
+                f"Explicit BCSS mask_ids={explicit_ids} produced invalid/empty mask for {record_id}"
+            )
 
-        # Try single candidates in random order first; if thin stroke wiped out, retry others
-        # or 2-candidate union before raising (never silently emit empty or all-True mask).
+        # Pass 1 & 2 (normal A5): single candidate then 2-candidate union at coverage_threshold (0.1).
         order = list(range(k))
         random.shuffle(order)
         for idx in order:
@@ -647,8 +767,72 @@ class V9Dataset(Dataset):
                     )
                     if res is not None:
                         return res
+
+        # Pass 3: try all candidate masks in the same record .npz at coverage_threshold (0.1).
+        pool = candidates
+        if all_candidates_loader is not None:
+            all_cands = all_candidates_loader()
+            if all_cands is not None and int(all_cands.shape[0]) > k:
+                pool = all_cands
+                for idx in range(int(pool.shape[0])):
+                    res = project_mask_to_patches_a5(
+                        pool[idx],
+                        glyph_ink,
+                        patch_size=self.patch_size,
+                        coverage_threshold=self.mask_coverage_threshold,
+                        dilations=self.dilations_px,
+                        target_patch_ratio=target_ratio,
+                    )
+                    if res is not None:
+                        res[1]["fallback_used"] = "bcss_all_candidates_cov01"
+                        return res
+
+        # Pass 4: coverage_threshold=0.0 across all candidates (single, then 2-union) -> minimal valid non-full set.
+        best_cov0 = None
+        m = int(pool.shape[0])
+        for idx in range(m):
+            res = project_mask_to_patches_a5(
+                pool[idx],
+                glyph_ink,
+                patch_size=self.patch_size,
+                coverage_threshold=0.0,
+                dilations=self.dilations_px,
+                target_patch_ratio=0.0,
+            )
+            if res is not None and (
+                best_cov0 is None
+                or res[1]["masked_patch_ratio"] < best_cov0[1]["masked_patch_ratio"]
+            ):
+                best_cov0 = res
+        if best_cov0 is None and m >= 2:
+            for a_pos in range(m):
+                for b_pos in range(a_pos + 1, m):
+                    res = project_mask_to_patches_a5(
+                        pool[a_pos] | pool[b_pos],
+                        glyph_ink,
+                        patch_size=self.patch_size,
+                        coverage_threshold=0.0,
+                        dilations=self.dilations_px,
+                        target_patch_ratio=0.0,
+                    )
+                    if res is not None and (
+                        best_cov0 is None
+                        or res[1]["masked_patch_ratio"] < best_cov0[1]["masked_patch_ratio"]
+                    ):
+                        best_cov0 = res
+        if best_cov0 is not None:
+            best_cov0[1]["fallback_used"] = "bcss_cov0_fallback"
+            return best_cov0
+
+        # Pass 5: minimal ink-patch subset split if glyph has >=2 ink patches.
+        fb = _fallback_minimal_ink_patch_subset(
+            glyph_ink, patch_size=self.patch_size, target_patch_ratio=target_ratio
+        )
+        if fb is not None:
+            return fb
+
         raise RuntimeError(
-            f"All {k} BCSS candidate masks failed A5 projection (empty/full) for {record_id}"
+            f"All {m} BCSS candidate masks failed A5 projection and fallbacks (record_id={record_id})"
         )
 
     def _get_bcss(self, draw):
@@ -677,6 +861,9 @@ class V9Dataset(Dataset):
                 glyph_ink,
                 explicit_ids=draw.mask_ids,
                 record_id=bottom["record_id"],
+                all_candidates_loader=lambda: _load_npz_candidates(
+                    mask_path, task=None, size=self.image_size
+                ),
             )
             mask = self._wrap_lower_mask(lower_patches, bot_tgt)
             # Explicitly assert upper row mask is strictly all False for BCSS blank reference.
@@ -713,6 +900,7 @@ class V9Dataset(Dataset):
                 stroke_reference=self._empty_stroke_ref(),
                 masked_patch_ratio=float(pstats["masked_patch_ratio"]),
                 hidden_ink_ratio=float(pstats["hidden_ink_ratio"]),
+                mask_fallback=str(pstats.get("fallback_used", "none")),
             )
 
     def _select_mmh_stroke_mask(self, strokes, glyph_ink, *, explicit_ids=(), record_id=""):
@@ -730,13 +918,24 @@ class V9Dataset(Dataset):
                 dilations=self.dilations_px,
                 target_patch_ratio=target_ratio,
             )
-            if res is None:
-                raise RuntimeError(
-                    f"Explicit MMH mask_ids={explicit_ids} produced invalid/empty mask for {record_id}"
-                )
-            return res
+            if res is not None:
+                return res
+            res = project_mask_to_patches_a5(
+                union,
+                glyph_ink,
+                patch_size=self.patch_size,
+                coverage_threshold=0.0,
+                dilations=self.dilations_px,
+                target_patch_ratio=0.0,
+            )
+            if res is not None:
+                res[1]["fallback_used"] = "explicit_cov0_fallback"
+                return res
+            raise RuntimeError(
+                f"Explicit MMH mask_ids={explicit_ids} produced invalid/empty mask for {record_id}"
+            )
 
-        # Select 1..k strokes in original stroke order matching CP BF patch area budget.
+        # Pass 1 (normal A5): select 1..k strokes in original stroke order matching CP BF patch area budget.
         starts = list(range(n))
         random.shuffle(starts)
         max_span = max(1, min(n - 1, int(round(n * 0.6))))
@@ -765,11 +964,74 @@ class V9Dataset(Dataset):
                     break
             if best is not None and best_dist <= 0.04:
                 break
-        if best is None:
-            raise RuntimeError(
-                f"No valid stroke-order local mask found for MMH record {record_id} (n_strokes={n})"
+        if best is not None:
+            return best
+
+        # Pass 2: exhaustive contiguous spans up to n-1 at coverage_threshold (0.1).
+        for start in range(n):
+            union = np.zeros_like(strokes[0], dtype=bool)
+            for span in range(1, min(n - 1, n - start) + 1):
+                union = union | strokes[start + span - 1]
+                res = project_mask_to_patches_a5(
+                    union,
+                    glyph_ink,
+                    patch_size=self.patch_size,
+                    coverage_threshold=self.mask_coverage_threshold,
+                    dilations=self.dilations_px,
+                    target_patch_ratio=target_ratio,
+                )
+                if res is not None:
+                    res[1]["fallback_used"] = "mmh_exhaustive_cov01"
+                    return res
+
+        # Pass 3: coverage_threshold=0.0 across single strokes & spans -> minimal valid non-full set.
+        best_cov0 = None
+        for idx in range(n):
+            res = project_mask_to_patches_a5(
+                strokes[idx],
+                glyph_ink,
+                patch_size=self.patch_size,
+                coverage_threshold=0.0,
+                dilations=self.dilations_px,
+                target_patch_ratio=0.0,
             )
-        return best
+            if res is not None and (
+                best_cov0 is None
+                or res[1]["masked_patch_ratio"] < best_cov0[1]["masked_patch_ratio"]
+            ):
+                best_cov0 = res
+        if best_cov0 is None:
+            for start in range(n):
+                union = np.zeros_like(strokes[0], dtype=bool)
+                for span in range(1, min(n - 1, n - start) + 1):
+                    union = union | strokes[start + span - 1]
+                    res = project_mask_to_patches_a5(
+                        union,
+                        glyph_ink,
+                        patch_size=self.patch_size,
+                        coverage_threshold=0.0,
+                        dilations=self.dilations_px,
+                        target_patch_ratio=0.0,
+                    )
+                    if res is not None and (
+                        best_cov0 is None
+                        or res[1]["masked_patch_ratio"] < best_cov0[1]["masked_patch_ratio"]
+                    ):
+                        best_cov0 = res
+        if best_cov0 is not None:
+            best_cov0[1]["fallback_used"] = "mmh_cov0_fallback"
+            return best_cov0
+
+        # Pass 4: minimal ink-patch subset split if glyph has >=2 ink patches.
+        fb = _fallback_minimal_ink_patch_subset(
+            glyph_ink, patch_size=self.patch_size, target_patch_ratio=target_ratio
+        )
+        if fb is not None:
+            return fb
+
+        raise RuntimeError(
+            f"No valid stroke-order local mask found for MMH record {record_id} (n_strokes={n})"
+        )
 
     def _get_mmh(self, draw):
         bottom_idx = int(draw.index)
@@ -841,6 +1103,7 @@ class V9Dataset(Dataset):
                 stroke_reference=self._empty_stroke_ref(),
                 masked_patch_ratio=float(pstats["masked_patch_ratio"]),
                 hidden_ink_ratio=float(pstats["hidden_ink_ratio"]),
+                mask_fallback=str(pstats.get("fallback_used", "none")),
             )
 
     def __getitem__(self, draw):

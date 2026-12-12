@@ -175,6 +175,7 @@ class V9MultiSourceSampler:
         update_size=64,
         author_balance_power=0.0,
         allow_jt_only_full=False,
+        full_author_quota_from_b0=False,
         pair_mode="standard",
         b2_group_fraction=0.25,
         source_ratios=(1.0, 0.0, 0.0, 0.0),
@@ -209,6 +210,14 @@ class V9MultiSourceSampler:
             m: self.mode_cycle.count(m) / len(self.mode_cycle) for m in MODES
         }
         self.allow_jt_only_full = bool(allow_jt_only_full)
+        self.full_author_quota_from_b0 = bool(full_author_quota_from_b0)
+        if self.full_author_quota_from_b0:
+            if not self.allow_jt_only_full:
+                raise ValueError("full_author_quota_from_b0=True requires allow_jt_only_full=True")
+            if self.author_balance_power > 0.0:
+                raise ValueError(
+                    "full_author_quota_from_b0=True cannot be combined with author_balance_power > 0"
+                )
         if pair_mode not in ("standard", "b2", "b2c"):
             raise ValueError(f"unknown pair_mode: {pair_mode}")
         self.pair_mode = pair_mode
@@ -270,6 +279,39 @@ class V9MultiSourceSampler:
                 }
                 total = math.fsum(raw.values())
                 self._cp_subpool_fracs[sp] = {i: w / total for i, w in raw.items()}
+
+        # --- B1-balanced: B0 author proportions on FULL subpool only, uniform over all B1 chars ---
+        self._full_b0_authors = []
+        self._full_b0_author_order = {}
+        self._full_b0_author_fracs = {}
+        self._full_b0_author_chars = {}
+        self._full_b0_author_char_scans = {}
+        if self.full_author_quota_from_b0:
+            b0_counts = Counter(
+                self.cp_rows[i]["calligrapher"]
+                for i in range(len(self.cp_rows))
+                if self.cp_rows[i]["has_bf"]
+            )
+            b0_total = sum(b0_counts.values())
+            if b0_total <= 0:
+                raise ValueError("full_author_quota_from_b0=True requires at least one has_bf CP record")
+            self._full_b0_authors = sorted(b0_counts)
+            self._full_b0_author_order = {a: idx for idx, a in enumerate(self._full_b0_authors)}
+            self._full_b0_author_fracs = {a: b0_counts[a] / b0_total for a in self._full_b0_authors}
+            by_a_c = defaultdict(lambda: defaultdict(list))
+            for i in self.cp_subpools["FULL"]:
+                r = self.cp_rows[i]
+                ch = r.get("character", r["record_id"])
+                by_a_c[r["calligrapher"]][ch].append(i)
+            for a in self._full_b0_authors:
+                chars_sorted = sorted(by_a_c[a])
+                if not chars_sorted:
+                    raise ValueError(f"Author {a!r} has has_bf scans but empty FULL pool")
+                self._full_b0_author_chars[a] = chars_sorted
+                for ch in chars_sorted:
+                    self._full_b0_author_char_scans[(a, ch)] = sorted(
+                        by_a_c[a][ch], key=lambda idx: self.cp_rows[idx]["record_id"]
+                    )
 
         # --- B2 / B2c cross-author combo index ---
         self.b2_index = None
@@ -345,6 +387,8 @@ class V9MultiSourceSampler:
             bcss_ids=[r["record_id"] for r in self.bcss_rows],
             mmh_ids=[r["record_id"] for r in self.mmh_rows],
         )
+        if self.full_author_quota_from_b0:
+            base_sig["full_author_quota_from_b0"] = True
         full_sig = dict(
             **base_sig,
             stage2_start_epoch=self.stage2_start_epoch,
@@ -367,6 +411,11 @@ class V9MultiSourceSampler:
         self.cp_mb_cursor = 0
         self.jt_drawn = 0
         self.jt_dual_drawn = 0
+
+        self.full_b0_total_drawn = 0
+        self.full_b0_author_drawn = {a: 0 for a in self._full_b0_authors}
+        self.full_b0_author_char_queues = {}
+        self.full_b0_author_scan_queues = {}
 
         self.b2_full_seen = 0
         self.b2_grouped_allocated = 0
@@ -401,6 +450,34 @@ class V9MultiSourceSampler:
 
     # --- CP helpers ---
     def _pop_cp_subpool(self, sp, seen_sp):
+        if sp == "FULL" and self.full_author_quota_from_b0:
+            self.full_b0_total_drawn += 1
+            author = max(
+                self._full_b0_authors,
+                key=lambda a: (
+                    self.full_b0_total_drawn * self._full_b0_author_fracs[a]
+                    - self.full_b0_author_drawn[a],
+                    -self._full_b0_author_order[a],
+                ),
+            )
+            self.full_b0_author_drawn[author] += 1
+            cq = self.full_b0_author_char_queues.get(author)
+            if not cq:
+                cq = list(self._full_b0_author_chars[author])
+                self.rng.shuffle(cq)
+                self.full_b0_author_char_queues[author] = cq
+            ch = cq.pop()
+            skey = f"{author}|{ch}"
+            sq = self.full_b0_author_scan_queues.get(skey)
+            if not sq:
+                sq = list(self._full_b0_author_char_scans[(author, ch)])
+                self.rng.shuffle(sq)
+                self.full_b0_author_scan_queues[skey] = sq
+            i = sq.pop()
+            seen_sp[sp][i] += 1
+            self.cp_subpool_counts[sp][i] += 1
+            self.cp_counts[i] += 1
+            return i
         q = self.cp_queues[sp]
         if self.author_balance_power > 0.0:
             if not q:
@@ -1035,6 +1112,10 @@ class V9MultiSourceSampler:
                 cp_mb_cursor=self.cp_mb_cursor,
                 jt_drawn=self.jt_drawn,
                 jt_dual_drawn=self.jt_dual_drawn,
+                full_b0_total_drawn=self.full_b0_total_drawn,
+                full_b0_author_drawn=dict(self.full_b0_author_drawn),
+                full_b0_author_char_queues=self.full_b0_author_char_queues,
+                full_b0_author_scan_queues=self.full_b0_author_scan_queues,
                 b2_full_seen=self.b2_full_seen,
                 b2_grouped_allocated=self.b2_grouped_allocated,
                 b2_char_queue=self.b2_char_queue,
@@ -1080,6 +1161,13 @@ class V9MultiSourceSampler:
         self.cp_mb_cursor = int(state["cp_mb_cursor"])
         self.jt_drawn = int(state["jt_drawn"])
         self.jt_dual_drawn = int(state["jt_dual_drawn"])
+        self.full_b0_total_drawn = int(state.get("full_b0_total_drawn", 0))
+        self.full_b0_author_drawn = {
+            a: int(state.get("full_b0_author_drawn", {}).get(a, 0))
+            for a in self._full_b0_authors
+        }
+        self.full_b0_author_char_queues = dict(state.get("full_b0_author_char_queues", {}))
+        self.full_b0_author_scan_queues = dict(state.get("full_b0_author_scan_queues", {}))
         self.b2_full_seen = int(state["b2_full_seen"])
         self.b2_grouped_allocated = int(state["b2_grouped_allocated"])
         self.b2_char_queue = state["b2_char_queue"]

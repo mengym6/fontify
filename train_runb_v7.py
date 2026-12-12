@@ -36,6 +36,7 @@ from util.lr_decay import (
     inspect_param_groups,
     param_groups_lrd,
     parameter_sha256,
+    set_frozen_modules_eval,
 )
 from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
@@ -784,6 +785,7 @@ def fit(args, rank, world, device):
     independent_row_augment = bool(getattr(args, "independent_row_augment", False))
     no_self_pair = bool(getattr(args, "no_self_pair", False))
     allow_jt_only_full = bool(getattr(args, "allow_jt_only_full", False))
+    full_author_quota_from_b0 = bool(getattr(args, "full_author_quota_from_b0", False))
     pair_mode = getattr(args, "pair_mode", "standard")
     b2_group_fraction = float(getattr(args, "b2_group_fraction", 0.25))
     v9_dataset_dir = getattr(args, "v9_dataset", None)
@@ -846,18 +848,31 @@ def fit(args, rank, world, device):
         raise ValueError("--stage2-start-epoch and --polish-start-epoch cannot be used together")
     if getattr(args, "no_save_last", False) and (args.resume or args.save_every_updates > 0):
         raise ValueError("--no-save-last cannot be combined with --resume or --save-every-updates")
+    if full_author_quota_from_b0:
+        if not allow_jt_only_full:
+            raise ValueError("--full-author-quota-from-b0 requires --allow-jt-only-full")
+        if float(args.author_balance_power) > 0.0:
+            raise ValueError(
+                "--full-author-quota-from-b0 cannot be combined with --author-balance-power > 0"
+            )
     use_v9_sampler = (
         v9_dataset_dir is not None
         or source_ratios is not None
         or stage2_source_ratios is not None
         or pair_mode != "standard"
+        or full_author_quota_from_b0
     )
+    if sampler_mode == "naive_random" and use_v9_sampler:
+        raise ValueError(
+            "--sampler-mode naive_random cannot be combined with --v9-dataset, --source-ratios, "
+            "--stage2-source-ratios, --pair-mode != standard, or --full-author-quota-from-b0"
+        )
     if use_v9_sampler and replay_path is not None:
         raise ValueError("Cannot combine legacy --replay-path with v9 multi-source / B2 / stage2 options")
     accum = eb // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
-    train_chars = {r["character"] for r in train.pairs} if train is not None else set()
+    train_chars = {r["character"] for r in train.pairs if "character" in r} if train is not None else set()
     replay_ds = None
     v9_ds = None
     if v9_dataset_dir is not None and train is not None:
@@ -993,6 +1008,8 @@ def fit(args, rank, world, device):
         signature["no_self_pair"] = True
     if allow_jt_only_full:
         signature["allow_jt_only_full"] = True
+    if full_author_quota_from_b0:
+        signature["full_author_quota_from_b0"] = True
     if pair_mode != "standard":
         signature.update(pair_mode=pair_mode, b2_group_fraction=b2_group_fraction)
     if drop_path != 0.1:
@@ -1006,7 +1023,16 @@ def fit(args, rank, world, device):
             replay_records=len(replay_ds),
         )
     if v9_dataset_dir is not None:
-        signature["v9_dataset"] = str(v9_dataset_dir)
+        v9_build_id = (
+            str(v9_ds.dataset_meta["build_id"])
+            if (v9_ds is not None and v9_ds.dataset_meta.get("build_id"))
+            else (
+                str(v9_ds.dataset_meta["version"])
+                if (v9_ds is not None and v9_ds.dataset_meta.get("version"))
+                else Path(v9_dataset_dir).name
+            )
+        )
+        signature["v9_dataset"] = v9_build_id
         if v9_ds is not None and v9_ds.dataset_meta.get("version"):
             signature["v9_dataset_version"] = str(v9_ds.dataset_meta["version"])
     if source_ratios is not None:
@@ -1038,24 +1064,22 @@ def fit(args, rank, world, device):
     parent_state_sha256 = None
     forked_from_epoch = None
     out = args.output
-    if not args.resume and rank == 0:
-        out.mkdir(parents=True, exist_ok=False)
-        (out / "epochs").mkdir()
-    if world > 1:
-        dist.barrier()
     saved = None
     if args.resume:
         saved = read_rgb_checkpoint(out / "checkpoint-last.pth")
         if saved.get("version") != VERSION or saved.get("signature") != signature:
             raise ValueError("not a compatible v7 checkpoint for this run")
     elif resume_from is not None:
-        parent_state_sha256 = sha256_file(resume_from)
-        saved = read_rgb_checkpoint(resume_from)
+        resume_path = Path(resume_from)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"--resume-from checkpoint not found: {resume_path}")
+        parent_state_sha256 = sha256_file(resume_path)
+        saved = read_rgb_checkpoint(resume_path)
         required_state = ("model", "optimizer", "sampler", "scaler", "progress", "shards")
         missing_keys = [k for k in required_state if k not in saved]
         if missing_keys:
             raise ValueError(
-                f"Cannot resume from model-only snapshot {resume_from}; missing state keys: {missing_keys}"
+                f"Cannot resume from model-only snapshot {resume_path}; missing state keys: {missing_keys}"
             )
         if saved.get("version") != VERSION:
             raise ValueError("not a compatible v7 state checkpoint version for --resume-from")
@@ -1070,6 +1094,11 @@ def fit(args, rank, world, device):
                 f"--resume-from base signature mismatch (saved={saved_base}, current={curr_base})"
             )
         forked_from_epoch = int(saved.get("epoch", -1))
+    if not args.resume and rank == 0:
+        out.mkdir(parents=True, exist_ok=False)
+        (out / "epochs").mkdir()
+    if world > 1:
+        dist.barrier()
     torch.manual_seed(args.seed + rank)
     init_state = None
     if not saved and args.init_from is not None:
@@ -1186,6 +1215,7 @@ def fit(args, rank, world, device):
             update_size=eb,
             author_balance_power=args.author_balance_power,
             allow_jt_only_full=allow_jt_only_full,
+            full_author_quota_from_b0=full_author_quota_from_b0,
             pair_mode=pair_mode,
             b2_group_fraction=b2_group_fraction,
             source_ratios=source_ratios if source_ratios is not None else (1.0, 0.0, 0.0, 0.0),
@@ -1289,6 +1319,7 @@ def fit(args, rank, world, device):
     try:
         for epoch in range(progress["next_epoch"], args.epochs):
             raw.train()
+            set_frozen_modules_eval(raw, freeze_mode)
             in_stage2 = stage2_start >= 0 and epoch >= stage2_start
             in_polish = polish_start >= 0 and epoch >= polish_start
             if in_stage2:
@@ -1782,6 +1813,11 @@ def parser():
         "--allow-jt-only-full",
         action="store_true",
         help="expand CP FULL pool from 846 (has_bf) to all 1,040 records including jt_only (B1+)",
+    )
+    p.add_argument(
+        "--full-author-quota-from-b0",
+        action="store_true",
+        help="B1-balanced: keep B0 author proportions (N_has_bf/846) on CP FULL only while traversing all B1 chars uniformly",
     )
     p.add_argument(
         "--pair-mode",

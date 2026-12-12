@@ -95,6 +95,39 @@ def apply_freeze_mode(model, freeze_mode="none"):
     )
 
 
+def set_frozen_modules_eval(model, freeze_mode="none"):
+    """Switch frozen encoder submodules to eval() so DropPath stays deterministic during training.
+
+    LayerNorm is invariant to eval(); unfrozen blocks and progressive_decoder remain in train().
+    """
+    if freeze_mode not in FREEZE_MODES:
+        raise ValueError(f"freeze_mode must be one of {FREEZE_MODES}, got {freeze_mode!r}")
+    if freeze_mode == "none":
+        return []
+    blocks = getattr(model, "blocks", ())
+    if freeze_mode in ("f1", "f2"):
+        min_blocks = 6 if freeze_mode == "f1" else 8
+        if len(blocks) < min_blocks:
+            raise ValueError(
+                f"freeze_mode={freeze_mode!r} requires at least {min_blocks} transformer blocks"
+            )
+    frozen_modules = []
+    pe = getattr(model, "patch_embed", None)
+    if pe is not None:
+        pe.eval()
+        frozen_modules.append("patch_embed")
+    n_freeze = 6 if freeze_mode == "f1" else (8 if freeze_mode == "f2" else len(blocks))
+    for idx in range(n_freeze):
+        blocks[idx].eval()
+        frozen_modules.append(f"blocks.{idx}")
+    if freeze_mode == "f3":
+        norm = getattr(model, "norm", None)
+        if norm is not None:
+            norm.eval()
+            frozen_modules.append("norm")
+    return frozen_modules
+
+
 def parameter_sha256(model, param_names):
     """Exact dtype-safe SHA-256 over the named parameter tensors (works for fp32/bf16/fp16)."""
     named = dict(model.named_parameters())
