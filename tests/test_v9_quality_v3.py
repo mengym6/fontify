@@ -967,5 +967,468 @@ class TestV3QualityMetricsAndScreening(unittest.TestCase):
         self.assertFalse(s_drop["overall_quality_candidate_pass"])
 
 
+class TestM0Stage2ModeCycleAndP2Focus(unittest.TestCase):
+    @staticmethod
+    def _make_real_v7_train(**kw):
+        root = _no_leak_root()
+        return V7TrainDataset(
+            root,
+            [root / "train_json_dual_complete/train_dual.json"],
+            root / "dual_targets_complete",
+            MaskingGenerator((56, 28), 784, max_num_patches=392),
+            augment_bf=True,
+            no_self_pair=True,
+            allow_jt_only_full=True,
+            verify_sources=False,
+            **kw,
+        )
+
+    def test_m0_constant_4source_ratios_with_stage2_mode_cycle_bf60_and_b2_reunion(self):
+        v9_rec_dir = ROOT / "fontdata_v9/v9_0/records"
+        data_root = _no_leak_root()
+        if not (data_root / "train_json_dual_complete/train_dual.json").is_file() or not v9_rec_dir.is_dir():
+            self.skipTest("no_leak_116 or fontdata_v9/v9_0 records not present")
+
+        def _read_jsonl(p):
+            with p.open("r", encoding="utf-8") as f:
+                return [json.loads(line) for line in f if line.strip()]
+
+        train = self._make_real_v7_train()
+        font_r = _read_jsonl(v9_rec_dir / "font.jsonl")
+        bcss_r = _read_jsonl(v9_rec_dir / "bcss.jsonl")
+        mmh_r = _read_jsonl(v9_rec_dir / "mmh.jsonl")
+
+        common = dict(
+            font_records=font_r,
+            bcss_records=bcss_r,
+            mmh_records=mmh_r,
+            seed=0,
+            mode_cycle=tv7.MODE_CYCLES["full40"],
+            microbatch_size=4,
+            update_size=64,
+            allow_jt_only_full=True,
+            full_author_quota_from_b0=True,
+            pair_mode="b2",
+            b2_group_fraction=0.25,
+            source_ratios=(0.50, 0.35, 0.05, 0.10),
+            font_patch_fraction=0.5,
+            no_self_pair=True,
+        )
+        s_m0 = V9MultiSourceSampler(train.pairs, train.weights, stage2_start_epoch=-1, **common)
+        s_p1 = V9MultiSourceSampler(
+            train.pairs,
+            train.weights,
+            stage2_start_epoch=50,
+            stage2_source_ratios=None,
+            stage2_mode_cycle=tv7.MODE_CYCLES["bf60_jt20_full20"],
+            **common,
+        )
+
+        # Stage 1 (ep00..49): constant 50/35/5/10% & CP 40/20/40%, bit-exact parity with pure M0.
+        for ep in range(50):
+            sz = epoch_draw_count(ep, 1040, 64)
+            s_m0.begin(ep, sz)
+            s_p1.begin(ep, sz)
+            if ep in (0, 49):
+                self.assertEqual(s_m0.plan, s_p1.plan)
+            s_m0.advance(sz)
+            s_p1.advance(sz)
+            if ep in (0, 49):
+                st1 = s_p1.statistics()
+                self.assertAlmostEqual(st1["by_source"]["cp"]["share"], 0.50, delta=0.01)
+                self.assertAlmostEqual(
+                    st1["modes"]["BF"] / st1["by_source"]["cp"]["uses"], 0.40, delta=0.01
+                )
+        ep49_state = copy.deepcopy(s_m0.state_dict())
+
+        # Fork from pure M0 ep49 state into M0 + stage2_mode_cycle=bf60_jt20_full20 (keeping 50/35/5/10%).
+        s_fork = V9MultiSourceSampler(
+            train.pairs,
+            train.weights,
+            stage2_start_epoch=50,
+            stage2_source_ratios=None,
+            stage2_mode_cycle=tv7.MODE_CYCLES["bf60_jt20_full20"],
+            **common,
+        )
+        s_fork.load_state_dict(ep49_state, allow_stage2_fork=True)
+
+        for ep in (50, 51):
+            size = epoch_draw_count(ep, 1040, 64)
+            s_p1.begin(ep, size)
+            s_fork.begin(ep, size)
+            self.assertEqual(s_p1.plan, s_fork.plan, f"M0->M0_P1 fork drifted at ep{ep}")
+            for w0 in range(0, len(s_p1.plan), 64):
+                w_sum = math.fsum(
+                    d.source_weight / d.win_source_mode_count for d in s_p1.plan[w0 : w0 + 64]
+                )
+                self.assertAlmostEqual(w_sum, 1.0, places=9)
+            s_p1.advance(size)
+            s_fork.advance(size)
+            st = s_p1.statistics()
+            by_src = st["by_source"]
+            self.assertAlmostEqual(by_src["cp"]["share"], 0.50, delta=0.01)
+            self.assertAlmostEqual(by_src["font"]["share"], 0.35, delta=0.01)
+            self.assertAlmostEqual(by_src["bcss"]["share"], 0.05, delta=0.01)
+            self.assertAlmostEqual(by_src["mmh"]["share"], 0.10, delta=0.01)
+            cp_tot = by_src["cp"]["uses"]
+            bst = st["by_source_task"]
+            self.assertAlmostEqual(bst["cp:BF"] / cp_tot, 0.60, delta=0.01)
+            self.assertAlmostEqual(bst["cp:JT"] / cp_tot, 0.20, delta=0.01)
+            self.assertAlmostEqual(bst["cp:FULL"] / cp_tot, 0.20, delta=0.01)
+            b2 = st["b2_group_stats"]
+            self.assertGreater(b2["n_groups"], 0)
+            self.assertEqual(b2["reunited_groups"], b2["n_groups"])
+            self.assertAlmostEqual(b2["reunion_rate"], 1.0, places=9)
+            self.assertAlmostEqual(b2["grouped_draws"] / max(bst["cp:FULL"], 1), 0.25, delta=0.03)
+            self.assertGreater(st["win_bf_active_summary"]["min"], 0)
+
+    def test_build_bf_focus_index_zero_leakage_and_schema(self):
+        from tools.build_bf_focus_index import (
+            DEFAULT_ACTIVE_FOCUS_TAGS,
+            FOCUS_TAGS,
+            assert_zero_val_leakage,
+            load_bf_focus_index,
+        )
+
+        # Synthetic zero-leakage check: injecting a real validation target path MUST fail hard.
+        data_root = _no_leak_root()
+        fixed_path = data_root / "val_pairs_fixed_clean.json"
+        if fixed_path.is_file():
+            raw_val = json.loads(fixed_path.read_text(encoding="utf-8"))
+            val_tpath = next(iter(raw_val.keys()))
+            with self.assertRaises(ValueError):
+                assert_zero_val_leakage(data_root, [{"target_path": val_tpath}])
+            ok = assert_zero_val_leakage(data_root, [{"target_path": "font/train/new/CaoqbBF/images_text_denoised/fake.png"}])
+            self.assertTrue(ok["checked"])
+            self.assertEqual(ok["overlap_count"], 0)
+
+        idx_path = ROOT / "codex_help/泛化实验/生成质量_v3/bf_focus_index.jsonl"
+        if not idx_path.is_file():
+            self.skipTest("bf_focus_index.jsonl not built yet")
+        rows = [json.loads(l) for l in idx_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(rows), 17746)
+        required = {"record_id", "annotation_id", "layer_id", "stroke", "stage", "tags", "rule_version"}
+        rec_ids = set()
+        seen_pairs = set()
+        for r in rows:
+            self.assertTrue(required.issubset(r.keys()))
+            rec_ids.add(r["record_id"])
+            key = (r["record_id"], r["layer_id"])
+            self.assertNotIn(key, seen_pairs)
+            seen_pairs.add(key)
+            self.assertEqual(len(r["tags"]), len(set(r["tags"])))
+            self.assertTrue(set(r["tags"]).issubset(set(FOCUS_TAGS)))
+        self.assertEqual(len(rec_ids), 846)
+        if fixed_path.is_file():
+            leak = assert_zero_val_leakage(data_root, rows)
+            self.assertEqual(leak["overlap_count"], 0)
+
+        default_map = load_bf_focus_index(idx_path, allowed_tags=DEFAULT_ACTIVE_FOCUS_TAGS)
+        self.assertEqual(len(default_map), 846)
+        for tmap in default_map.values():
+            self.assertNotIn("adhesion_risk", tmap)
+        all_map = load_bf_focus_index(idx_path, allowed_tags=FOCUS_TAGS)
+        self.assertGreater(sum(1 for tm in all_map.values() if "adhesion_risk" in tm), 0)
+
+    def test_p2_bf_focus_sampling_default_off_parity_fixed_and_dynamic_and_stage2_fork(self):
+        from tools.build_bf_focus_index import DEFAULT_ACTIVE_FOCUS_TAGS, load_bf_focus_index
+
+        data_root = _no_leak_root()
+        idx_path = ROOT / "codex_help/泛化实验/生成质量_v3/bf_focus_index.jsonl"
+        if not idx_path.is_file() or not (data_root / "train_json_dual_complete/train_dual.json").is_file():
+            self.skipTest("no_leak_116 or bf_focus_index.jsonl not present")
+
+        # 1. Default OFF parity under both fixed & dynamic_ink.
+        ds_fix_0 = self._make_real_v7_train(bf_mask_policy="fixed", bf_focus_prob=0.0)
+        ds_fix_off = self._make_real_v7_train(bf_mask_policy="fixed")
+        ds_dyn_0 = self._make_real_v7_train(bf_mask_policy="dynamic_ink", bf_target_ink_ratio=0.65, bf_focus_prob=0.0)
+        ds_dyn_off = self._make_real_v7_train(bf_mask_policy="dynamic_ink", bf_target_ink_ratio=0.65)
+        bf_indices = [i for i, r in enumerate(ds_fix_0.pairs) if r.get("has_bf")][:40]
+        for j, idx in enumerate(bf_indices[:10]):
+            d = (idx, "BF", 20260 + j, 10, 10)
+            a, b = ds_fix_0[d], ds_fix_off[d]
+            self.assertTrue(torch.equal(a["mask"], b["mask"]))
+            self.assertTrue(torch.equal(a["bf_selected_ids"], b["bf_selected_ids"]))
+            self.assertFalse(a["bf_focus_triggered"])
+            da, db = ds_dyn_0[d], ds_dyn_off[d]
+            self.assertTrue(torch.equal(da["mask"], db["mask"]))
+            self.assertTrue(torch.equal(da["bf_selected_ids"], db["bf_selected_ids"]))
+
+        # 2. P2 active (prob=1.0 and 0.5) under BOTH fixed and dynamic_ink:
+        #    upper row / ref_id / affine MUST remain bit-exact vs P0, and focus anchor MUST hit.
+        focus_map = load_bf_focus_index(idx_path, allowed_tags=DEFAULT_ACTIVE_FOCUS_TAGS)
+        ds_fix_p2 = self._make_real_v7_train(bf_mask_policy="fixed", bf_focus_index=idx_path, bf_focus_prob=1.0)
+        ds_dyn_p2 = self._make_real_v7_train(
+            bf_mask_policy="dynamic_ink", bf_target_ink_ratio=0.65, bf_focus_index=idx_path, bf_focus_prob=0.5
+        )
+        dyn_p0_hirs, dyn_p2_hirs = [], []
+        n_trig = 0
+        tags_seen = Counter()
+        for j, idx in enumerate(bf_indices):
+            d = (idx, "BF", 30300 + j, 10, 10)
+            base_f = ds_fix_0[d]
+            foc_f = ds_fix_p2[d]
+            self.assertEqual(base_f["reference_id"], foc_f["reference_id"])
+            self.assertTrue(torch.equal(base_f["image"][:, :448], foc_f["image"][:, :448]))
+            self.assertTrue(torch.equal(base_f["target"][:, :448], foc_f["target"][:, :448]))
+            self.assertTrue(torch.equal(base_f["mask"][:28], foc_f["mask"][:28]))
+            self.assertTrue(torch.equal(base_f["bf_affine_params"], foc_f["bf_affine_params"]))
+            self.assertTrue(foc_f["bf_focus_triggered"])
+            self.assertTrue(foc_f["bf_focus_hit"])
+            self.assertIn(foc_f["bf_focus_tag"], DEFAULT_ACTIVE_FOCUS_TAGS)
+            self.assertEqual(foc_f["bf_focus_fallback"], "none")
+            rec_id = ds_fix_p2.pairs[idx]["record_id"]
+            _, all_ids = ds_fix_p2._load_bf_layers(ds_fix_p2.pairs[idx], with_ids=True)
+            tag_ann_ids = {all_ids[lid] for lid in focus_map[rec_id][foc_f["bf_focus_tag"]]}
+            n_bot = int(foc_f["bf_selected_lengths"][1].item())
+            bot_ids = set(foc_f["bf_selected_ids"][1, :n_bot].tolist())
+            self.assertTrue(bool(tag_ann_ids & bot_ids))
+
+            base_d = ds_dyn_0[d]
+            foc_d = ds_dyn_p2[d]
+            self.assertEqual(base_d["reference_id"], foc_d["reference_id"])
+            self.assertTrue(torch.equal(base_d["mask"][:28], foc_d["mask"][:28]))
+            self.assertTrue(torch.equal(base_d["bf_affine_params"], foc_d["bf_affine_params"]))
+            self.assertGreater(foc_d["hidden_ink_ratio"], 0.0)
+            self.assertLess(foc_d["hidden_ink_ratio"], 1.0)
+            dyn_p0_hirs.append(base_d["hidden_ink_ratio"])
+            dyn_p2_hirs.append(foc_d["hidden_ink_ratio"])
+            if foc_d["bf_focus_triggered"]:
+                n_trig += 1
+                self.assertTrue(foc_d["bf_focus_hit"])
+                tags_seen[foc_d["bf_focus_tag"]] += 1
+                tag_ann_ids_d = {all_ids[lid] for lid in focus_map[rec_id][foc_d["bf_focus_tag"]]}
+                n_bot_d = int(foc_d["bf_selected_lengths"][1].item())
+                bot_ids_d = set(foc_d["bf_selected_ids"][1, :n_bot_d].tolist())
+                self.assertTrue(bool(tag_ann_ids_d & bot_ids_d))
+        self.assertGreater(n_trig, 5)
+        self.assertLess(n_trig, len(bf_indices))
+        self.assertGreaterEqual(len(tags_seen), 2)
+        self.assertLessEqual(abs(float(np.mean(dyn_p2_hirs)) - float(np.mean(dyn_p0_hirs))), 0.03)
+
+        # 3. Clean fallback when a record has no enabled focus tag.
+        ds_fb = self._make_real_v7_train(
+            bf_mask_policy="dynamic_ink",
+            bf_target_ink_ratio=0.65,
+            bf_focus_index={"nonexistent_record": {"thin_stroke": [0]}},
+            bf_focus_prob=1.0,
+        )
+        fb_item = ds_fb[(bf_indices[0], "BF", 999, 10, 10)]
+        self.assertTrue(fb_item["bf_focus_triggered"])
+        self.assertFalse(fb_item["bf_focus_hit"])
+        self.assertEqual(fb_item["bf_focus_fallback"], "no_focus_tag")
+        self.assertGreater(fb_item["hidden_ink_ratio"], 0.0)
+        self.assertLess(fb_item["hidden_ink_ratio"], 1.0)
+
+        # 4. End-to-end trainer Stage-2 P2/P3 fork (--resume-from parent ep0 -> child ep1).
+        class _NullDash:
+            def __init__(self, d): pass
+            def epoch(self, *a, **k): pass
+            def close(self): pass
+
+        class _TinyFocusDS:
+            def __init__(self, val=False):
+                self.val = val
+                self.image_size = 32
+                self.patch_size = 16
+                self.mask_coverage_threshold = 0.1
+                self.pixel_masking = False
+                self.augment_bf = False
+                self.augment_all_modes = False
+                self.bf_id_capacity = 48
+                self.bf_focus_prob = 0.0
+                self.bf_focus_map = None
+                self.pairs = [
+                    dict(
+                        record_id=f"r{i}",
+                        calligrapher="Caoqb" if i < (58 if val else 32) else "Liugq",
+                        character=f"C{i % 8}",
+                        pool_type="dual",
+                        has_bf=True,
+                        has_jt=True,
+                    )
+                    for i in range(116 if val else 64)
+                ]
+                self.weights = [1.0] * len(self.pairs)
+
+            def __len__(self): return len(self.pairs)
+
+            def __getitem__(self, key):
+                if self.val:
+                    i, mode, seed, wm, wb = key, "FULL", key, 0, 0
+                else:
+                    i, mode, seed = key[:3]
+                    wm = int(key[3]) if len(key) >= 4 else 0
+                    wb = int(key[4]) if len(key) >= 5 else 0
+                g = torch.Generator().manual_seed(int(seed))
+                tgt = torch.randn(3, 64, 32, generator=g)
+                msk = torch.zeros(4, 2, dtype=torch.bool)
+                msk[0 if mode == "BF" else 2, 0] = True
+                msk[2:, 1] = True
+                au = self.pairs[i]["calligrapher"]
+                bf_ids = torch.full((2, 48), -1, dtype=torch.long)
+                bf_lens = torch.zeros(2, dtype=torch.long)
+                bf_avail = torch.tensor([15, 22], dtype=torch.long) if mode == "BF" else torch.zeros(2, dtype=torch.long)
+                f_trig = bool(mode == "BF" and self.bf_focus_prob > 0.0 and self.bf_focus_map)
+                f_hit = bool(f_trig and self.pairs[i]["record_id"] in self.bf_focus_map)
+                if mode == "BF":
+                    bf_ids[0, :4] = torch.arange(4)
+                    bf_ids[1, :6] = torch.arange(6)
+                    bf_lens[:] = torch.tensor([4, 6])
+                return dict(
+                    image=tgt * 0.5,
+                    target=tgt,
+                    mask=msk,
+                    valid=torch.ones_like(tgt),
+                    mode=mode,
+                    win_mode_count=wm,
+                    win_bf_active_count=wb,
+                    sample_key=f"r{i}",
+                    calligrapher=au,
+                    target_path=f"font/train/new/{au}BF/images/{i}.png",
+                    reference_path=f"font/train/new/{au}BF/images/ref.png",
+                    fixed_index=i,
+                    has_bf=(i < 62 if self.val else True),
+                    has_jt=(i >= 62 if self.val else True),
+                    bf_selected_ids=bf_ids,
+                    bf_selected_lengths=bf_lens,
+                    bf_top_sampled_ids=bf_ids[0].clone(),
+                    bf_top_sampled_length=int(bf_lens[0]),
+                    bf_top_effective_ids=bf_ids[0].clone(),
+                    bf_top_effective_length=int(bf_lens[0]),
+                    bf_available=bf_avail,
+                    bf_mask_retry_count=0,
+                    bf_target_ink_ratio=0.65 if mode == "BF" else -1.0,
+                    bf_focus_triggered=f_trig,
+                    bf_focus_hit=f_hit,
+                    bf_focus_tag="thin_stroke" if f_hit else "",
+                    bf_focus_fallback="none" if (not f_trig or f_hit) else "no_focus_tag",
+                    masked_patch_ratio=0.5,
+                    hidden_ink_ratio=0.65 if mode == "BF" else 1.0,
+                    mask_fallback="none",
+                    stroke_reference={"k": str(i)},
+                )
+
+        class _TinyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 16
+                self.decoder_type = "progressive"
+                self.blocks = nn.ModuleList()
+                self.conv = nn.Conv2d(3, 3, 1)
+                self.vgg_loss = _ShapeRecordingVGG()
+                self.discriminator = nn.Identity()
+
+            def no_weight_decay(self): return set()
+            def get_dynamic_loss_weights(self, ep): return 0.0, 0.5
+            def forward_encoder(self, im, gt, mask): return self.conv(im)
+            def forward_decoder(self, x): return x
+            def predict_full(self, im, gt, mask=None): return self.conv(im)
+            def forward(self, im, gt, mask, valid, epoch=0, no_gan=True, v7_batch=None):
+                from util.v7_loss import single_forward
+                return single_forward(self, im, gt, mask, valid, epoch, v7_batch)
+
+        def make_m(args, state=None):
+            m = _TinyModel()
+            def teacher(p, t, b, capture=None):
+                bf = torch.ones((len(p), 1, 32, 32), dtype=torch.bool)
+                return SimpleNamespace(
+                    bf=bf, bf_extra=bf, bf_missing=bf, bf_matched=bf,
+                    bf_counts=torch.tensor([[2, 3]], dtype=torch.long),
+                )
+            m = configure_v7(m, teacher)
+            m.bf_warmup_epochs = m.bf_warmup_duration = 0
+            m.bf_min_support_pixels = 1
+            if state is not None:
+                m.load_state_dict(state, strict=True)
+            return m
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tiny_idx = Path(tmp) / "tiny_focus.jsonl"
+            with tiny_idx.open("w", encoding="utf-8") as f:
+                for i in range(64):
+                    f.write(
+                        json.dumps(
+                            {
+                                "record_id": f"r{i}",
+                                "annotation_id": i,
+                                "layer_id": 0,
+                                "stroke": "撇",
+                                "stage": "收笔",
+                                "tags": ["pie_na_end", "thin_stroke"],
+                                "rule_version": "p2_focus_v1",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            p_out = Path(tmp) / "p0_parent"
+            c_out = Path(tmp) / "p3_fork"
+            args_p = tv7.parser().parse_args([
+                "--device", "cpu", "--data-profile", "no_leak_116",
+                "--mode-cycle", "full40", "--epochs", "3",
+                "--batch-size", "8", "--effective-batch", "32",
+                "--workers", "0", "--train-preview-count", "0", "--no-val-cards",
+                "--pair-mode", "b2", "--b2-group-fraction", "0.25", "--allow-jt-only-full",
+                "--save-state-epochs", "0", "--stop-after-epoch", "0",
+                "--output", str(p_out),
+            ])
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "p2"})),
+                patch.object(tv7, "datasets", side_effect=lambda *a: (_TinyFocusDS(False), _TinyFocusDS(True))),
+                patch.object(tv7, "generator", side_effect=make_m),
+                patch.object(tv7, "Dashboard", _NullDash),
+            ):
+                tv7.fit(args_p, 0, 1, torch.device("cpu"))
+
+            # Stage-2 P3 fork (bf60_jt20_full20 + stage2_bf_focus_index) MUST pass signature check!
+            args_c = tv7.parser().parse_args([
+                "--device", "cpu", "--data-profile", "no_leak_116",
+                "--mode-cycle", "full40", "--epochs", "3",
+                "--batch-size", "8", "--effective-batch", "32",
+                "--workers", "0", "--train-preview-count", "0", "--no-val-cards",
+                "--pair-mode", "b2", "--b2-group-fraction", "0.25", "--allow-jt-only-full",
+                "--stage2-start-epoch", "1", "--stage2-mode-cycle", "bf60_jt20_full20",
+                "--stage2-bf-focus-index", str(tiny_idx), "--stage2-bf-focus-prob", "1.0",
+                "--resume-from", str(p_out / "checkpoint-state-epoch-000.pth"),
+                "--stop-after-epoch", "1", "--output", str(c_out),
+            ])
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "p2"})),
+                patch.object(tv7, "datasets", side_effect=lambda *a: (_TinyFocusDS(False), _TinyFocusDS(True))),
+                patch.object(tv7, "generator", side_effect=make_m),
+                patch.object(tv7, "Dashboard", _NullDash),
+            ):
+                tv7.fit(args_c, 0, 1, torch.device("cpu"))
+
+            bf_log = [json.loads(l) for l in (c_out / "bf_mask_stats.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(bf_log), 1)
+            self.assertEqual(bf_log[0]["stage"], 2)
+            self.assertAlmostEqual(bf_log[0]["bf_focus_prob"], 1.0)
+            ov = bf_log[0]["bf_mask_stats"]["overall"]
+            self.assertGreater(ov["focus_triggered"], 0)
+            self.assertEqual(ov["focus_hit"], ov["focus_triggered"])
+            self.assertAlmostEqual(ov["focus_hit_rate"], 1.0)
+            self.assertGreater(ov["focus_by_tag"].get("thin_stroke", 0), 0)
+
+            # Stage-1 --bf-focus-prob mismatch on --resume-from MUST be rejected!
+            args_bad = tv7.parser().parse_args([
+                "--device", "cpu", "--data-profile", "no_leak_116",
+                "--mode-cycle", "full40", "--epochs", "3",
+                "--batch-size", "8", "--effective-batch", "32",
+                "--workers", "0", "--train-preview-count", "0", "--no-val-cards",
+                "--pair-mode", "b2", "--b2-group-fraction", "0.25", "--allow-jt-only-full",
+                "--bf-focus-index", str(tiny_idx), "--bf-focus-prob", "0.5",
+                "--resume-from", str(p_out / "checkpoint-state-epoch-000.pth"),
+                "--output", str(Path(tmp) / "bad_p2_sig"),
+            ])
+            with (
+                patch.object(tv7, "check_inputs", return_value=(None, None, None, {"fixture": "p2"})),
+                patch.object(tv7, "datasets", side_effect=lambda *a: (_TinyFocusDS(False), _TinyFocusDS(True))),
+                self.assertRaises(ValueError),
+            ):
+                tv7.fit(args_bad, 0, 1, torch.device("cpu"))
+
+
 if __name__ == "__main__":
     unittest.main()

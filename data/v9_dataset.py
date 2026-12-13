@@ -538,6 +538,10 @@ class V9Dataset(Dataset):
             bf_available=torch.zeros(2, dtype=torch.long),
             bf_mask_retry_count=0,
             bf_target_ink_ratio=-1.0,
+            bf_focus_triggered=False,
+            bf_focus_hit=False,
+            bf_focus_tag="",
+            bf_focus_fallback="none",
             bf_affine_params=torch.tensor((0.0, 0.0, 1.0), dtype=torch.float32),
             calligrapher=str(calligrapher),
         )

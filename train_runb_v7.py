@@ -28,6 +28,11 @@ from data.v9_dataset import V9Dataset
 from data.v9_sampler import V9MultiSourceSampler, parse_source_ratios
 from stroke_extraction import RGB_PARENT_SHA256, V3_TEACHER_SHA256, weight_files
 from stroke_extraction.regions import FrozenStrokeRegions
+from tools.build_bf_focus_index import (
+    DEFAULT_ACTIVE_FOCUS_TAGS,
+    FOCUS_TAGS,
+    load_bf_focus_index,
+)
 from tools.dual_view_protocol import cache_hash, hash_files, sha256_file
 from util.checkpoint import read_rgb_checkpoint
 from util.lr_decay import (
@@ -245,6 +250,13 @@ def datasets(args, train_file, val_files, fixed):
         bf_unmasked_top=bool(getattr(args, "bf_unmasked_top", False)),
         bf_mask_policy=str(getattr(args, "bf_mask_policy", "fixed")),
         bf_target_ink_ratio=float(getattr(args, "bf_target_ink_ratio", 0.65)),
+        bf_focus_index=(
+            getattr(args, "bf_focus_index", None)
+            if float(getattr(args, "bf_focus_prob", 0.0)) > 0.0
+            else None
+        ),
+        bf_focus_prob=float(getattr(args, "bf_focus_prob", 0.0)),
+        bf_focus_tags=getattr(args, "bf_focus_tags", ",".join(DEFAULT_ACTIVE_FOCUS_TAGS)),
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
@@ -367,9 +379,22 @@ _STAGE2_FORK_IGNORED_KEYS = frozenset(
         "stage2_bf_scale_mult",
         "stage2_lr_mult",
         "stage2_keep_augment",
+        "stage2_bf_focus_index_sha256",
+        "stage2_bf_focus_prob",
+        "stage2_bf_focus_tags",
         "parent_state_sha256",
     )
 )
+
+
+def _parse_focus_tags(raw):
+    if isinstance(raw, (list, tuple, set)):
+        tags = tuple(str(t).strip() for t in raw if str(t).strip())
+    else:
+        tags = tuple(t.strip() for t in str(raw).split(",") if t.strip())
+    if not tags or any(t not in FOCUS_TAGS for t in tags):
+        raise ValueError(f"invalid --bf-focus-tags: {raw!r} (valid: {FOCUS_TAGS})")
+    return tuple(dict.fromkeys(tags))
 
 
 def _bf_stage_bucket(n_avail):
@@ -397,6 +422,10 @@ def _empty_bf_mask_acc():
         within_10pp=0,
         retry_sum=0,
         fallbacks={},
+        focus_triggered=0,
+        focus_hit=0,
+        focus_by_tag={},
+        focus_fallbacks={},
         by_bucket={},
         by_author={},
     )
@@ -440,12 +469,14 @@ def _merge_bf_mask_accs(accs):
         for k in (
             "count", "top_sampled_sum", "top_effective_sum", "bot_effective_sum",
             "gt11_selected", "empty_hidden", "empty_visible", "within_10pp", "retry_sum",
+            "focus_triggered", "focus_hit",
         ):
             out[k] += int(a.get(k, 0))
         out["hidden_ink_sum"] += float(a.get("hidden_ink_sum", 0.0))
         out["masked_patch_sum"] += float(a.get("masked_patch_sum", 0.0))
-        for fb, cnt in (a.get("fallbacks") or {}).items():
-            out["fallbacks"][fb] = out["fallbacks"].get(fb, 0) + int(cnt)
+        for dict_key in ("fallbacks", "focus_by_tag", "focus_fallbacks"):
+            for fk, cnt in (a.get(dict_key) or {}).items():
+                out[dict_key][fk] = out[dict_key].get(fk, 0) + int(cnt)
         for group_key in ("by_bucket", "by_author"):
             dst = out[group_key]
             for name, slot in (a.get(group_key) or {}).items():
@@ -481,6 +512,13 @@ def _finalize_bf_mask_summary(acc, *, has_target=False):
         overall["top_sampled_mean"] = float(acc.get("top_sampled_sum", 0)) / n
         overall["top_effective_mean"] = float(acc.get("top_effective_sum", 0)) / n
         overall["fallbacks"] = dict(sorted((acc.get("fallbacks") or {}).items()))
+        f_trig = int(acc.get("focus_triggered", 0))
+        f_hit = int(acc.get("focus_hit", 0))
+        overall["focus_triggered"] = f_trig
+        overall["focus_hit"] = f_hit
+        overall["focus_hit_rate"] = (float(f_hit) / f_trig) if f_trig > 0 else 0.0
+        overall["focus_by_tag"] = dict(sorted((acc.get("focus_by_tag") or {}).items()))
+        overall["focus_fallbacks"] = dict(sorted((acc.get("focus_fallbacks") or {}).items()))
     return dict(
         overall=overall,
         by_stage_bucket={
@@ -986,6 +1024,19 @@ def fit(args, rank, world, device):
     bf_loss_lower_only = bool(getattr(args, "bf_loss_lower_only", False))
     bf_mask_policy = str(getattr(args, "bf_mask_policy", "fixed"))
     bf_target_ink_ratio = float(getattr(args, "bf_target_ink_ratio", 0.65))
+    bf_focus_index = getattr(args, "bf_focus_index", None)
+    bf_focus_prob = float(getattr(args, "bf_focus_prob", 0.0))
+    bf_focus_tags = _parse_focus_tags(
+        getattr(args, "bf_focus_tags", ",".join(DEFAULT_ACTIVE_FOCUS_TAGS))
+    )
+    stage2_bf_focus_index = getattr(args, "stage2_bf_focus_index", None)
+    stage2_bf_focus_prob_raw = getattr(args, "stage2_bf_focus_prob", None)
+    if stage2_bf_focus_index is not None and stage2_bf_focus_prob_raw is None:
+        stage2_bf_focus_prob = 0.5
+    else:
+        stage2_bf_focus_prob = (
+            float(stage2_bf_focus_prob_raw) if stage2_bf_focus_prob_raw is not None else None
+        )
     style_geom = str(getattr(args, "style_geom", "canvas_224"))
     snapshot_epochs = _parse_epoch_set(getattr(args, "snapshot_epochs", ""))
     save_state_epochs = _parse_epoch_set(getattr(args, "save_state_epochs", ""))
@@ -1014,6 +1065,11 @@ def fit(args, rank, world, device):
         or pair_mode not in ("standard", "b2", "b2c")
         or bf_mask_policy not in ("fixed", "dynamic_ink")
         or not (0.0 < bf_target_ink_ratio < 1.0 and math.isfinite(bf_target_ink_ratio))
+        or not (0.0 <= bf_focus_prob <= 1.0 and math.isfinite(bf_focus_prob))
+        or (
+            stage2_bf_focus_prob is not None
+            and not (0.0 <= stage2_bf_focus_prob <= 1.0 and math.isfinite(stage2_bf_focus_prob))
+        )
         or style_geom not in STYLE_GEOMS
         or (stage2_mode_cycle_name is not None and stage2_mode_cycle_name not in MODE_CYCLES)
         or epoch_target_draws < 0
@@ -1035,6 +1091,32 @@ def fit(args, rank, world, device):
         raise ValueError("--stage2-start-epoch and --polish-start-epoch cannot be used together")
     if stage2_mode_cycle_name is not None and stage2_start < 0:
         raise ValueError("--stage2-mode-cycle requires --stage2-start-epoch >= 0")
+    if bf_focus_prob > 0.0 and bf_focus_index is None:
+        raise ValueError("--bf-focus-prob > 0 requires --bf-focus-index")
+    if bf_focus_index is not None and bf_focus_prob <= 0.0 and stage2_bf_focus_prob is None:
+        raise ValueError(
+            "--bf-focus-index requires --bf-focus-prob > 0 (or use --stage2-bf-focus-index for stage-2 only)"
+        )
+    if (stage2_bf_focus_index is not None or stage2_bf_focus_prob is not None) and stage2_start < 0:
+        raise ValueError("--stage2-bf-focus-* requires --stage2-start-epoch >= 0")
+    effective_stage2_focus_path = (
+        stage2_bf_focus_index
+        if stage2_bf_focus_index is not None
+        else (bf_focus_index if stage2_bf_focus_prob is not None else None)
+    )
+    if stage2_bf_focus_prob is not None and stage2_bf_focus_prob > 0.0 and effective_stage2_focus_path is None:
+        raise ValueError(
+            "--stage2-bf-focus-prob > 0 requires --stage2-bf-focus-index (or --bf-focus-index)"
+        )
+    if bf_focus_index is not None and not Path(bf_focus_index).is_file():
+        raise FileNotFoundError(f"--bf-focus-index file not found: {bf_focus_index}")
+    if (
+        effective_stage2_focus_path is not None
+        and stage2_bf_focus_prob is not None
+        and stage2_bf_focus_prob > 0.0
+        and not Path(effective_stage2_focus_path).is_file()
+    ):
+        raise FileNotFoundError(f"--stage2-bf-focus-index file not found: {effective_stage2_focus_path}")
     if bf_unmasked_top and bf_loss_lower_only:
         raise ValueError("--bf-unmasked-top and --bf-loss-lower-only are mutually exclusive controls")
     if getattr(args, "no_save_last", False) and (args.resume or args.save_every_updates > 0):
@@ -1064,6 +1146,21 @@ def fit(args, rank, world, device):
     accum = eb // (world * args.batch_size)
     files = check_inputs(args)
     train, val = datasets(args, *files[:3])
+    stage1_focus_map = getattr(train, "bf_focus_map", None) if train is not None else None
+    stage1_focus_prob = float(getattr(train, "bf_focus_prob", 0.0)) if train is not None else 0.0
+    stage2_focus_map = None
+    if stage2_bf_focus_prob is not None and stage2_bf_focus_prob > 0.0:
+        if (
+            effective_stage2_focus_path is not None
+            and bf_focus_index is not None
+            and Path(effective_stage2_focus_path).resolve() == Path(bf_focus_index).resolve()
+            and stage1_focus_map is not None
+        ):
+            stage2_focus_map = stage1_focus_map
+        else:
+            stage2_focus_map = load_bf_focus_index(
+                effective_stage2_focus_path, allowed_tags=bf_focus_tags
+            )
     train_chars = {r["character"] for r in train.pairs if "character" in r} if train is not None else set()
     replay_ds = None
     v9_ds = None
@@ -1246,6 +1343,12 @@ def fit(args, rank, world, device):
             bf_mask_policy=bf_mask_policy,
             bf_target_ink_ratio=bf_target_ink_ratio,
         )
+    if bf_focus_prob > 0.0:
+        signature.update(
+            bf_focus_index_sha256=sha256_file(bf_focus_index),
+            bf_focus_prob=bf_focus_prob,
+            bf_focus_tags=list(bf_focus_tags),
+        )
     if style_geom != "canvas_224":
         signature["style_geom"] = style_geom
     if stage2_start >= 0:
@@ -1264,6 +1367,16 @@ def fit(args, rank, world, device):
         )
         if stage2_mode_cycle_name is not None:
             signature["stage2_mode_cycle"] = stage2_mode_cycle_name
+        if stage2_bf_focus_prob is not None:
+            signature.update(
+                stage2_bf_focus_index_sha256=(
+                    sha256_file(effective_stage2_focus_path)
+                    if effective_stage2_focus_path is not None and stage2_bf_focus_prob > 0.0
+                    else None
+                ),
+                stage2_bf_focus_prob=stage2_bf_focus_prob,
+                stage2_bf_focus_tags=list(bf_focus_tags),
+            )
     if val_metric != "val_l1":
         signature["val_metric"] = val_metric
     parent_state_sha256 = None
@@ -1559,11 +1672,23 @@ def fit(args, rank, world, device):
                     raw.mode_weights = mode_ratios(MODE_CYCLES[stage2_mode_cycle_name])
                 else:
                     raw.mode_weights = mode_ratios(mode_cycle(args))
+                if hasattr(train, "bf_focus_prob"):
+                    if stage2_bf_focus_prob is not None:
+                        train.bf_focus_prob = float(stage2_bf_focus_prob)
+                        train.bf_focus_map = (
+                            stage2_focus_map if stage2_bf_focus_prob > 0.0 else None
+                        )
+                    else:
+                        train.bf_focus_prob = stage1_focus_prob
+                        train.bf_focus_map = stage1_focus_map
             elif in_polish:
                 train.augment_all_modes = False
                 train.augment_bf = False
                 if hasattr(train, "bf_aug_scale_mult"):
                     train.bf_aug_scale_mult = float(bf_aug_scale_mult)
+                if hasattr(train, "bf_focus_prob"):
+                    train.bf_focus_prob = stage1_focus_prob
+                    train.bf_focus_map = stage1_focus_map
                 active_sampler = polish_sampler if polish_sampler is not None else sampler
                 active_source = train
                 raw.replay_ratio = 0.0
@@ -1573,6 +1698,9 @@ def fit(args, rank, world, device):
                 train.augment_bf = not args.no_bf_augment
                 if hasattr(train, "bf_aug_scale_mult"):
                     train.bf_aug_scale_mult = float(bf_aug_scale_mult)
+                if hasattr(train, "bf_focus_prob"):
+                    train.bf_focus_prob = stage1_focus_prob
+                    train.bf_focus_map = stage1_focus_map
                 active_sampler = sampler
                 active_source = train_source
                 raw.replay_ratio = sampler.effective_replay_ratio if replay_ds is not None else 0.0
@@ -1729,11 +1857,37 @@ def fit(args, rank, world, device):
                             retry_i = int(batch["bf_mask_retry_count"][bi]) if "bf_mask_retry_count" in batch else 0
                             fb_i = str(batch["mask_fallback"][bi]) if "mask_fallback" in batch else "none"
                             tgt_r = float(batch["bf_target_ink_ratio"][bi]) if "bf_target_ink_ratio" in batch else -1.0
+                            f_trig = (
+                                bool(batch["bf_focus_triggered"][bi])
+                                if "bf_focus_triggered" in batch
+                                else False
+                            )
+                            f_hit = (
+                                bool(batch["bf_focus_hit"][bi])
+                                if "bf_focus_hit" in batch
+                                else False
+                            )
+                            f_tag = str(batch["bf_focus_tag"][bi]) if "bf_focus_tag" in batch else ""
+                            f_fb = (
+                                str(batch["bf_focus_fallback"][bi])
+                                if "bf_focus_fallback" in batch
+                                else "none"
+                            )
                             if hir >= 0.0:
                                 _update_bf_bucket(b_acc, hir, mpr, bot_e, retry_i, fb_i, tgt_r)
                                 b_acc["top_sampled_sum"] += top_s
                                 b_acc["top_effective_sum"] += top_e
                                 b_acc["fallbacks"][fb_i] = b_acc["fallbacks"].get(fb_i, 0) + 1
+                                if f_trig:
+                                    b_acc["focus_triggered"] = b_acc.get("focus_triggered", 0) + 1
+                                    if f_hit:
+                                        b_acc["focus_hit"] = b_acc.get("focus_hit", 0) + 1
+                                    if f_tag:
+                                        ft_map = b_acc.setdefault("focus_by_tag", {})
+                                        ft_map[f_tag] = ft_map.get(f_tag, 0) + 1
+                                    if f_fb and f_fb != "none":
+                                        ffb_map = b_acc.setdefault("focus_fallbacks", {})
+                                        ffb_map[f_fb] = ffb_map.get(f_fb, 0) + 1
                                 _update_bf_bucket(
                                     b_acc["by_bucket"].setdefault(bkt, {}), hir, mpr, bot_e, retry_i, fb_i, tgt_r
                                 )
@@ -1965,11 +2119,16 @@ def fit(args, rank, world, device):
                 )
                 with (out / "v9_exposure_log.jsonl").open("a", encoding="utf-8") as ef:
                     ef.write(json.dumps(exposure_entry, ensure_ascii=False, allow_nan=False) + "\n")
+                active_bf_focus_prob = (
+                    float(getattr(train, "bf_focus_prob", 0.0)) if train is not None else 0.0
+                )
                 bf_stats_entry = dict(
                     epoch=epoch,
                     stage=(2 if in_stage2 else 1),
                     bf_mask_policy=bf_mask_policy,
                     bf_target_ink_ratio=(bf_target_ink_ratio if bf_mask_policy == "dynamic_ink" else None),
+                    bf_focus_prob=active_bf_focus_prob,
+                    bf_focus_tags=(list(bf_focus_tags) if active_bf_focus_prob > 0.0 else None),
                     bf_unmasked_top=bf_unmasked_top,
                     bf_loss_lower_only=bf_loss_lower_only,
                     style_geom=style_geom,
@@ -2282,7 +2441,37 @@ def parser():
         "--bf-target-ink-ratio",
         type=float,
         default=0.65,
-        help="target lower-row hidden ink ratio in (0, 1) when --bf-mask-policy=dynamic_ink (D65=0.65, D50=0.50)",
+        help="target lower-row hidden ink ratio in (0, 1) when --bf-mask-policy=dynamic_ink (D65=0.65, D85=0.85, D50=0.50)",
+    )
+    p.add_argument(
+        "--bf-focus-index",
+        type=Path,
+        default=None,
+        help="P2: zero-leakage bf_focus_index.jsonl built from training BF annotations only",
+    )
+    p.add_argument(
+        "--bf-focus-prob",
+        type=float,
+        default=0.0,
+        help="P2: fraction of CP BF lower-row draws anchored on a focus tag (0.0=off; 0.5 for P2)",
+    )
+    p.add_argument(
+        "--bf-focus-tags",
+        type=str,
+        default=",".join(DEFAULT_ACTIVE_FOCUS_TAGS),
+        help="comma-separated active P2 focus tags from pie_na_end,tip_hook_turn,thin_stroke,adhesion_risk",
+    )
+    p.add_argument(
+        "--stage2-bf-focus-index",
+        type=Path,
+        default=None,
+        help="P2/P3 stage-2 fork: bf_focus_index.jsonl enabled for epoch >= stage2-start-epoch",
+    )
+    p.add_argument(
+        "--stage2-bf-focus-prob",
+        type=float,
+        default=None,
+        help="P2/P3 stage-2 fork: focus probability for epoch >= stage2-start-epoch (defaults to 0.5 with --stage2-bf-focus-index)",
     )
     p.add_argument(
         "--style-geom",
