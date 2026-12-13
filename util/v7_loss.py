@@ -54,6 +54,8 @@ def configure_v7(model, teacher):
     model.loss_func = "smoothl1"
     model.smooth_l1_beta = SMOOTH_L1_BETA
     model.style_weight = STYLE_WEIGHT_FINAL
+    model.style_geom = "canvas_224"
+    model.bf_loss_lower_only = False
     model.edge_warmup_epochs = EDGE_WARMUP_EPOCHS
     model.loss_warmup_duration = EDGE_WARMUP_DURATION
     model.edge_weight_final = EDGE_WEIGHT_FINAL
@@ -181,11 +183,8 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     min_support = int(getattr(model, "bf_min_support_pixels", BF_MIN_SUPPORT_PIXELS))
     bf_norm_mode = getattr(model, "bf_norm_mode", BF_NORM_MODE)
     bf_active = float(getattr(model, "bf_weight_final", BF_WEIGHT_FINAL)) > 0
+    bf_loss_lower_only = bool(getattr(model, "bf_loss_lower_only", False))
 
-    # Composite unmasked pixels from GT before VGG Style so gradients stay strictly inside the
-    # masked reconstruction domain (preventing seam-bar cheating on the unmasked upper reference).
-    style_pred = torch.where(area, pred, target.detach())
-    style_ps = vgg_style_per_sample(model, style_pred, target)
     skel_w = float(getattr(model, "skeleton_weight", 0.0))
     skel_match_gt = bool(getattr(model, "skeleton_match_gt", False))
     content_w = float(getattr(model, "content_weight", 0.0))
@@ -213,6 +212,26 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     tube_radius = int(getattr(model, "skeleton_tube_radius", SKELETON_TUBE_RADIUS))
     content_layers = int(getattr(model, "content_layers", CONTENT_LAYERS))
 
+    def _is_external_local(i):
+        return is_replay[i] and (
+            mask_kinds[i] in ("patch", "stroke", "region")
+            or modes[i] in ("PATCH", "STROKE", "REGION")
+        )
+
+    lower = target.shape[2] // 2
+    bf_rows = [i for i, mode in enumerate(modes) if mode == "BF" and not _is_external_local(i)]
+    cp_bf_rows = [i for i in bf_rows if not is_replay[i]]
+    if bf_loss_lower_only and cp_bf_rows:
+        loss_area = area.clone()
+        loss_area[cp_bf_rows, :, :lower, :] = False
+    else:
+        loss_area = area
+
+    # Composite unmasked pixels from GT before VGG Style so gradients stay strictly inside the
+    # masked reconstruction domain (preventing seam-bar cheating on the unmasked upper reference).
+    style_pred = torch.where(loss_area, pred, target.detach())
+    style_ps = vgg_style_per_sample(model, style_pred, target)
+
     rgb_list = [None] * n
     edge_list = [None] * n
     bf_list = [pred.new_zeros((), dtype=torch.float32) for _ in range(n)]
@@ -226,20 +245,12 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
     bf_eligible = [False] * n
     domains = [None] * n
 
-    def _is_external_local(i):
-        return is_replay[i] and (
-            mask_kinds[i] in ("patch", "stroke", "region")
-            or modes[i] in ("PATCH", "STROKE", "REGION")
-        )
-
-    bf_rows = [i for i, mode in enumerate(modes) if mode == "BF" and not _is_external_local(i)]
     if bf_rows:
-        cp_bf_rows = [i for i in bf_rows if not is_replay[i]]
         if cp_bf_rows and not batch["has_bf"][cp_bf_rows].all():
             raise ValueError("BF mask requires a BF label")
-        rgb_valid = area[bf_rows] & valid[bf_rows].bool()
+        rgb_valid = loss_area[bf_rows] & valid[bf_rows].bool()
         rgb_bf = uniform_rgb_loss(pred[bf_rows], target[bf_rows], rgb_valid, beta=beta)
-        edge_sup = area[bf_rows] & valid[bf_rows].bool().all(dim=1, keepdim=True)
+        edge_sup = loss_area[bf_rows] & valid[bf_rows].bool().all(dim=1, keepdim=True)
         edge_bf = _edge_loss(
             model,
             pred[bf_rows],
@@ -252,8 +263,6 @@ def per_sample_losses(model, pred, target, mask, valid, batch, *, adv_active=Non
         for pos, i in enumerate(bf_rows):
             rgb_list[i] = rgb_bf[pos]
             edge_list[i] = edge_bf[pos]
-
-    lower = target.shape[2] // 2
     for i, mode in enumerate(modes):
         if mode == "BF" and not _is_external_local(i):
             continue

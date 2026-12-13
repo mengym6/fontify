@@ -607,16 +607,91 @@ def local_bf_loss(
         return loss, (w_sum > 0)
 
 
-def vgg_style_per_sample(model, pred, target):
-    """Original YingXu124 full-canvas 896x448 -> 224x224 5-layer Gram L1 per sample."""
+STYLE_GEOMS = ("canvas_224", "canvas_448x224", "split_224", "lower_224", "lower_448")
+
+
+def vgg_style_per_sample(model, pred, target, *, geom=None):
+    """Per-sample 5-layer Gram L1 style loss with configurable input geometry.
+
+    Supported geometries (`geom`, default `getattr(model, "style_geom", "canvas_224")`):
+      - `canvas_224` (V0): original YingXu124 full-canvas 896x448 -> 224x224 Gram L1.
+      - `canvas_448x224` (V1): full canvas 896x448 -> 448x224 (224x224 per glyph).
+      - `split_224` (V2): split top/bottom rows, resize each to 224x224, average 0.5*(s_top+s_bot).
+      - `lower_224` (V2-L): lower row only 448x448 -> 224x224.
+      - `lower_448` (V3): lower row only at native 448x448 resolution.
+    """
+    eff_geom = getattr(model, "style_geom", "canvas_224") if geom is None else geom
+    if eff_geom not in STYLE_GEOMS:
+        raise ValueError(f"Unknown style_geom: {eff_geom!r}; expected one of {STYLE_GEOMS}")
     with torch.autocast(device_type=pred.device.type, enabled=False):
-        p224 = F.interpolate(
-            pred.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+        if eff_geom == "canvas_224":
+            p224 = F.interpolate(
+                pred.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            t224 = F.interpolate(
+                target.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            return model.vgg_loss(p224, t224, per_sample=True)
+        if eff_geom == "canvas_448x224":
+            p_in = F.interpolate(
+                pred.float(), size=(448, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            t_in = F.interpolate(
+                target.float(), size=(448, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            return model.vgg_loss(p_in, t_in, per_sample=True)
+        half = pred.shape[2] // 2
+        if eff_geom == "split_224":
+            p_top = F.interpolate(
+                pred[:, :, :half].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            t_top = F.interpolate(
+                target[:, :, :half].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            p_bot = F.interpolate(
+                pred[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            t_bot = F.interpolate(
+                target[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            s_top = model.vgg_loss(p_top, t_top, per_sample=True)
+            s_bot = model.vgg_loss(p_bot, t_bot, per_sample=True)
+            return 0.5 * (s_top + s_bot)
+        if eff_geom == "lower_224":
+            p_bot = F.interpolate(
+                pred[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            t_bot = F.interpolate(
+                target[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            return model.vgg_loss(p_bot, t_bot, per_sample=True)
+        return model.vgg_loss(
+            pred[:, :, half:].float(), target[:, :, half:].float(), per_sample=True
         )
-        t224 = F.interpolate(
-            target.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
-        )
-        return model.vgg_loss(p224, t224, per_sample=True)
 
 
 def pixel_domain(mask, target, patch_size):

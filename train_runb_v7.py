@@ -42,6 +42,7 @@ from util.lr_sched import adjust_learning_rate
 from util.masking_generator import MaskingGenerator
 from util.misc import NativeScalerWithGradNormCount
 from util.pen_loss import (
+    STYLE_GEOMS,
     blur_pyramid_loss,
     local_bf_loss,
     multiscale_soft_dice_loss,
@@ -241,6 +242,9 @@ def datasets(args, train_file, val_files, fixed):
         independent_row_augment=bool(getattr(args, "independent_row_augment", False)),
         no_self_pair=bool(getattr(args, "no_self_pair", False)),
         allow_jt_only_full=bool(getattr(args, "allow_jt_only_full", False)),
+        bf_unmasked_top=bool(getattr(args, "bf_unmasked_top", False)),
+        bf_mask_policy=str(getattr(args, "bf_mask_policy", "fixed")),
+        bf_target_ink_ratio=float(getattr(args, "bf_target_ink_ratio", 0.65)),
     )
     val = DualDataset(
         root, val_files, cache, mask, is_train=False, fixed_pair_path=fixed, stroke_references=True
@@ -279,6 +283,8 @@ def generator(args, state=None):
     teacher = FrozenStrokeRegions(args.teacher, args.data_path, capture_matched=True, bf_only=True)
     model = configure_v7(model, teacher)
     model.style_weight = float(getattr(args, "style_weight", STYLE_WEIGHT_FINAL))
+    model.style_geom = str(getattr(args, "style_geom", "canvas_224"))
+    model.bf_loss_lower_only = bool(getattr(args, "bf_loss_lower_only", False))
     model.edge_weight_final = float(getattr(args, "edge_weight", EDGE_WEIGHT_FINAL))
     model.bf_weight_final = float(getattr(args, "bf_weight", BF_WEIGHT_FINAL))
     model.bf_extra_defect_weight = float(getattr(args, "bf_extra_k", BF_EXTRA_DEFECT_WEIGHT))
@@ -357,12 +363,180 @@ _STAGE2_FORK_IGNORED_KEYS = frozenset(
     (
         "stage2_start_epoch",
         "stage2_source_ratios",
+        "stage2_mode_cycle",
         "stage2_bf_scale_mult",
         "stage2_lr_mult",
         "stage2_keep_augment",
         "parent_state_sha256",
     )
 )
+
+
+def _bf_stage_bucket(n_avail):
+    n = int(n_avail)
+    if n <= 11:
+        return "3-11"
+    if n <= 20:
+        return "12-20"
+    if n <= 35:
+        return "21-35"
+    return "36+"
+
+
+def _empty_bf_mask_acc():
+    return dict(
+        count=0,
+        hidden_ink_sum=0.0,
+        masked_patch_sum=0.0,
+        top_sampled_sum=0,
+        top_effective_sum=0,
+        bot_effective_sum=0,
+        gt11_selected=0,
+        empty_hidden=0,
+        empty_visible=0,
+        within_10pp=0,
+        retry_sum=0,
+        fallbacks={},
+        by_bucket={},
+        by_author={},
+    )
+
+
+def _empty_local_bf_acc():
+    return dict(
+        count=0,
+        union_px=0,
+        extra_domain_px=0,
+        missing_domain_px=0,
+        extra_active_px=0,
+        missing_active_px=0,
+        matched_stages=0,
+        total_stages=0,
+        missing_stages=0,
+        by_author={},
+    )
+
+
+def _update_bf_bucket(slot, hir, mpr, bot_eff, retry, fb, target_ratio):
+    slot["count"] = slot.get("count", 0) + 1
+    slot["hidden_ink_sum"] = slot.get("hidden_ink_sum", 0.0) + hir
+    slot["masked_patch_sum"] = slot.get("masked_patch_sum", 0.0) + mpr
+    slot["bot_effective_sum"] = slot.get("bot_effective_sum", 0) + bot_eff
+    slot["gt11_selected"] = slot.get("gt11_selected", 0) + int(bot_eff > BF_MASK_REGIONS)
+    slot["empty_hidden"] = slot.get("empty_hidden", 0) + int(hir <= 0.0)
+    slot["empty_visible"] = slot.get("empty_visible", 0) + int(hir >= 1.0)
+    slot["retry_sum"] = slot.get("retry_sum", 0) + retry
+    if target_ratio > 0.0:
+        slot["within_10pp"] = slot.get("within_10pp", 0) + int(abs(hir - target_ratio) <= 0.10)
+    if fb != "none":
+        slot["fallback_count"] = slot.get("fallback_count", 0) + 1
+
+
+def _merge_bf_mask_accs(accs):
+    out = _empty_bf_mask_acc()
+    for a in accs:
+        if not a:
+            continue
+        for k in (
+            "count", "top_sampled_sum", "top_effective_sum", "bot_effective_sum",
+            "gt11_selected", "empty_hidden", "empty_visible", "within_10pp", "retry_sum",
+        ):
+            out[k] += int(a.get(k, 0))
+        out["hidden_ink_sum"] += float(a.get("hidden_ink_sum", 0.0))
+        out["masked_patch_sum"] += float(a.get("masked_patch_sum", 0.0))
+        for fb, cnt in (a.get("fallbacks") or {}).items():
+            out["fallbacks"][fb] = out["fallbacks"].get(fb, 0) + int(cnt)
+        for group_key in ("by_bucket", "by_author"):
+            dst = out[group_key]
+            for name, slot in (a.get(group_key) or {}).items():
+                cur = dst.setdefault(name, {})
+                for sk, sv in slot.items():
+                    cur[sk] = cur.get(sk, 0.0 if isinstance(sv, float) else 0) + sv
+    return out
+
+
+def _finalize_bf_mask_summary(acc, *, has_target=False):
+    def _fmt(slot):
+        n = int(slot.get("count", 0))
+        if n <= 0:
+            return {"count": 0}
+        res = dict(
+            count=n,
+            hidden_ink_mean=float(slot.get("hidden_ink_sum", 0.0)) / n,
+            masked_patch_mean=float(slot.get("masked_patch_sum", 0.0)) / n,
+            bot_selected_mean=float(slot.get("bot_effective_sum", 0)) / n,
+            gt11_selected=int(slot.get("gt11_selected", 0)),
+            empty_hidden=int(slot.get("empty_hidden", 0)),
+            empty_visible=int(slot.get("empty_visible", 0)),
+            retry_total=int(slot.get("retry_sum", 0)),
+            fallback_count=int(slot.get("fallback_count", 0)),
+        )
+        if has_target:
+            res["within_10pp_rate"] = float(slot.get("within_10pp", 0)) / n
+        return res
+
+    n = int(acc.get("count", 0))
+    overall = _fmt(acc)
+    if n > 0:
+        overall["top_sampled_mean"] = float(acc.get("top_sampled_sum", 0)) / n
+        overall["top_effective_mean"] = float(acc.get("top_effective_sum", 0)) / n
+        overall["fallbacks"] = dict(sorted((acc.get("fallbacks") or {}).items()))
+    return dict(
+        overall=overall,
+        by_stage_bucket={
+            b: _fmt(acc["by_bucket"][b])
+            for b in ("3-11", "12-20", "21-35", "36+")
+            if b in (acc.get("by_bucket") or {})
+        },
+        by_author={
+            au: _fmt(slot)
+            for au, slot in sorted((acc.get("by_author") or {}).items())
+        },
+    )
+
+
+def _merge_local_bf_accs(accs):
+    out = _empty_local_bf_acc()
+    int_keys = (
+        "count", "union_px", "extra_domain_px", "missing_domain_px",
+        "extra_active_px", "missing_active_px",
+        "matched_stages", "total_stages", "missing_stages",
+    )
+    for a in accs:
+        if not a:
+            continue
+        for k in int_keys:
+            out[k] += int(a.get(k, 0))
+        for au, slot in (a.get("by_author") or {}).items():
+            cur = out["by_author"].setdefault(au, {k: 0 for k in int_keys})
+            for k in int_keys:
+                cur[k] += int(slot.get(k, 0))
+    return out
+
+
+def _finalize_local_bf_summary(acc):
+    def _fmt(slot):
+        n = int(slot.get("count", 0))
+        if n <= 0:
+            return {"count": 0}
+        return dict(
+            count=n,
+            union_px_mean=float(slot["union_px"]) / n,
+            extra_domain_px_mean=float(slot["extra_domain_px"]) / n,
+            missing_domain_px_mean=float(slot["missing_domain_px"]) / n,
+            extra_active_px_mean=float(slot["extra_active_px"]) / n,
+            missing_active_px_mean=float(slot["missing_active_px"]) / n,
+            extra_domain_px_total=int(slot["extra_domain_px"]),
+            missing_domain_px_total=int(slot["missing_domain_px"]),
+            matched_stages=int(slot["matched_stages"]),
+            total_stages=int(slot["total_stages"]),
+            missing_stages=int(slot["missing_stages"]),
+        )
+
+    return dict(
+        overall=_fmt(acc),
+        by_author={au: _fmt(slot) for au, slot in sorted((acc.get("by_author") or {}).items())},
+    )
 
 
 def checkpoint(
@@ -755,6 +929,9 @@ def empty_partial():
         train_previews={},
         component_sums=[0.0] * len(PARTS),
         parts_complete=True,
+        bf_mask_acc=_empty_bf_mask_acc(),
+        local_bf_acc=_empty_local_bf_acc(),
+        style_active_rows={"0": 0, "1": 0, "2": 0},
     )
 
 
@@ -804,6 +981,12 @@ def fit(args, rank, world, device):
     stage2_bf_scale_mult = getattr(args, "stage2_bf_scale_mult", None)
     stage2_lr_mult = float(getattr(args, "stage2_lr_mult", 1.0))
     stage2_keep_augment = bool(getattr(args, "stage2_keep_augment", True))
+    stage2_mode_cycle_name = getattr(args, "stage2_mode_cycle", None)
+    bf_unmasked_top = bool(getattr(args, "bf_unmasked_top", False))
+    bf_loss_lower_only = bool(getattr(args, "bf_loss_lower_only", False))
+    bf_mask_policy = str(getattr(args, "bf_mask_policy", "fixed"))
+    bf_target_ink_ratio = float(getattr(args, "bf_target_ink_ratio", 0.65))
+    style_geom = str(getattr(args, "style_geom", "canvas_224"))
     snapshot_epochs = _parse_epoch_set(getattr(args, "snapshot_epochs", ""))
     save_state_epochs = _parse_epoch_set(getattr(args, "save_state_epochs", ""))
     stop_after_epoch = int(getattr(args, "stop_after_epoch", -1))
@@ -829,6 +1012,10 @@ def fit(args, rank, world, device):
         or not (stage2_lr_mult > 0.0 and math.isfinite(stage2_lr_mult))
         or freeze_mode not in FREEZE_MODES
         or pair_mode not in ("standard", "b2", "b2c")
+        or bf_mask_policy not in ("fixed", "dynamic_ink")
+        or not (0.0 < bf_target_ink_ratio < 1.0 and math.isfinite(bf_target_ink_ratio))
+        or style_geom not in STYLE_GEOMS
+        or (stage2_mode_cycle_name is not None and stage2_mode_cycle_name not in MODE_CYCLES)
         or epoch_target_draws < 0
         or min(style_w, edge_w, bf_w, float(getattr(args, "dice_weight", 0.0))) < 0
         or not all(math.isfinite(k) and k >= 0 for k in (extra_k, missing_k))
@@ -846,6 +1033,10 @@ def fit(args, rank, world, device):
         raise ValueError("--resume-from and --init-from cannot be used together")
     if stage2_start >= 0 and polish_start >= 0:
         raise ValueError("--stage2-start-epoch and --polish-start-epoch cannot be used together")
+    if stage2_mode_cycle_name is not None and stage2_start < 0:
+        raise ValueError("--stage2-mode-cycle requires --stage2-start-epoch >= 0")
+    if bf_unmasked_top and bf_loss_lower_only:
+        raise ValueError("--bf-unmasked-top and --bf-loss-lower-only are mutually exclusive controls")
     if getattr(args, "no_save_last", False) and (args.resume or args.save_every_updates > 0):
         raise ValueError("--no-save-last cannot be combined with --resume or --save-every-updates")
     if full_author_quota_from_b0:
@@ -859,6 +1050,7 @@ def fit(args, rank, world, device):
         v9_dataset_dir is not None
         or source_ratios is not None
         or stage2_source_ratios is not None
+        or stage2_mode_cycle_name is not None
         or pair_mode != "standard"
         or full_author_quota_from_b0
     )
@@ -1045,6 +1237,17 @@ def fit(args, rank, world, device):
         signature["freeze_mode"] = freeze_mode
     if late_blocks_lr_mult != 1.0:
         signature["late_blocks_lr_mult"] = late_blocks_lr_mult
+    if bf_unmasked_top:
+        signature["bf_unmasked_top"] = True
+    if bf_loss_lower_only:
+        signature["bf_loss_lower_only"] = True
+    if bf_mask_policy != "fixed":
+        signature.update(
+            bf_mask_policy=bf_mask_policy,
+            bf_target_ink_ratio=bf_target_ink_ratio,
+        )
+    if style_geom != "canvas_224":
+        signature["style_geom"] = style_geom
     if stage2_start >= 0:
         signature.update(
             stage2_start_epoch=stage2_start,
@@ -1059,6 +1262,8 @@ def fit(args, rank, world, device):
             stage2_lr_mult=stage2_lr_mult,
             stage2_keep_augment=stage2_keep_augment,
         )
+        if stage2_mode_cycle_name is not None:
+            signature["stage2_mode_cycle"] = stage2_mode_cycle_name
     if val_metric != "val_l1":
         signature["val_metric"] = val_metric
     parent_state_sha256 = None
@@ -1094,6 +1299,16 @@ def fit(args, rank, world, device):
                 f"--resume-from base signature mismatch (saved={saved_base}, current={curr_base})"
             )
         forked_from_epoch = int(saved.get("epoch", -1))
+        if stage2_start >= 0 and (forked_from_epoch + 1) > stage2_start:
+            saved_sig = saved.get("signature", {})
+            if any(
+                saved_sig.get(k) != signature.get(k)
+                for k in _STAGE2_FORK_IGNORED_KEYS
+                if k != "parent_state_sha256"
+            ):
+                raise ValueError(
+                    f"--resume-from epoch {forked_from_epoch} already passed --stage2-start-epoch {stage2_start}"
+                )
     if not args.resume and rank == 0:
         out.mkdir(parents=True, exist_ok=False)
         (out / "epochs").mkdir()
@@ -1222,6 +1437,9 @@ def fit(args, rank, world, device):
             font_patch_fraction=font_patch_fraction,
             stage2_start_epoch=stage2_start,
             stage2_source_ratios=stage2_source_ratios,
+            stage2_mode_cycle=(
+                MODE_CYCLES[stage2_mode_cycle_name] if stage2_mode_cycle_name is not None else None
+            ),
             no_self_pair=no_self_pair,
         )
         raw.replay_ratio = 0.0
@@ -1298,6 +1516,9 @@ def fit(args, rank, world, device):
         shard = saved["shards"][rank]
         previous = shard["partial"]
         local.update(previous)
+        local.setdefault("bf_mask_acc", _empty_bf_mask_acc())
+        local.setdefault("local_bf_acc", _empty_local_bf_acc())
+        local.setdefault("style_active_rows", {"0": 0, "1": 0, "2": 0})
         if "component_sums" not in previous and previous["samples"]:
             local["parts_complete"] = False
         local.pop("train_png", None)
@@ -1334,6 +1555,10 @@ def fit(args, rank, world, device):
                 active_sampler = sampler
                 active_source = train_source
                 raw.replay_ratio = 0.0
+                if stage2_mode_cycle_name is not None:
+                    raw.mode_weights = mode_ratios(MODE_CYCLES[stage2_mode_cycle_name])
+                else:
+                    raw.mode_weights = mode_ratios(mode_cycle(args))
             elif in_polish:
                 train.augment_all_modes = False
                 train.augment_bf = False
@@ -1342,6 +1567,7 @@ def fit(args, rank, world, device):
                 active_sampler = polish_sampler if polish_sampler is not None else sampler
                 active_source = train
                 raw.replay_ratio = 0.0
+                raw.mode_weights = mode_ratios(mode_cycle(args))
             else:
                 train.augment_all_modes = augment_all_modes
                 train.augment_bf = not args.no_bf_augment
@@ -1350,6 +1576,7 @@ def fit(args, rank, world, device):
                 active_sampler = sampler
                 active_source = train_source
                 raw.replay_ratio = sampler.effective_replay_ratio if replay_ds is not None else 0.0
+                raw.mode_weights = mode_ratios(mode_cycle(args))
             target_draws = epoch_target_draws if epoch_target_draws > 0 else len(train)
             size = epoch_draw_count(epoch, target_draws, eb)
             active_sampler.begin(epoch, size)
@@ -1458,6 +1685,113 @@ def fit(args, rank, world, device):
                 local["component_sums"] = [
                     a + b / world for a, b in zip(local["component_sums"], part_sums.tolist())
                 ]
+                with torch.no_grad():
+                    n_mb = len(im)
+                    is_rep_raw_log = batch.get("is_replay")
+                    if is_rep_raw_log is None:
+                        is_rep_log = [False] * n_mb
+                    elif torch.is_tensor(is_rep_raw_log):
+                        is_rep_log = [bool(x) for x in is_rep_raw_log.tolist()]
+                    else:
+                        is_rep_log = [bool(x) for x in is_rep_raw_log]
+                    dom_log = pixel_domain(mask, gt, raw.patch_size)
+                    half_h = gt.shape[2] // 2
+                    for bi in range(n_mb):
+                        m_bi = batch["mode"][bi]
+                        top_on = bool(dom_log[bi, :, :half_h, :].any().item())
+                        bot_on = bool(dom_log[bi, :, half_h:, :].any().item())
+                        if bf_loss_lower_only and m_bi == "BF" and not is_rep_log[bi]:
+                            top_on = False
+                        n_rows_act = int(bot_on) if style_geom in ("lower_224", "lower_448") else (int(top_on) + int(bot_on))
+                        local["style_active_rows"][str(n_rows_act)] = (
+                            local["style_active_rows"].get(str(n_rows_act), 0) + 1
+                        )
+                        if m_bi == "BF" and not is_rep_log[bi] and "bf_available" in batch:
+                            b_acc = local["bf_mask_acc"]
+                            n_av = int(batch["bf_available"][bi, 1].item())
+                            bkt = _bf_stage_bucket(n_av)
+                            au = (
+                                str(batch["calligrapher"][bi])
+                                if "calligrapher" in batch and batch["calligrapher"][bi]
+                                else Path(batch["target_path"][bi]).parent.parent.name.removesuffix("BF").removesuffix("JT")
+                            )
+                            hir = float(batch["hidden_ink_ratio"][bi]) if "hidden_ink_ratio" in batch else -1.0
+                            mpr = float(batch["masked_patch_ratio"][bi]) if "masked_patch_ratio" in batch else float(dom_log[bi, :, half_h:, :].float().mean().item())
+                            top_s = int(batch["bf_top_sampled_length"][bi]) if "bf_top_sampled_length" in batch else 0
+                            top_e = int(batch["bf_top_effective_length"][bi]) if "bf_top_effective_length" in batch else (
+                                int(batch["bf_selected_lengths"][bi, 0].item()) if "bf_selected_lengths" in batch else 0
+                            )
+                            bot_e = (
+                                int(batch["bf_selected_lengths"][bi, 1].item())
+                                if "bf_selected_lengths" in batch
+                                else int((batch["bf_selected_ids"][bi, 1] >= 0).sum().item())
+                            )
+                            retry_i = int(batch["bf_mask_retry_count"][bi]) if "bf_mask_retry_count" in batch else 0
+                            fb_i = str(batch["mask_fallback"][bi]) if "mask_fallback" in batch else "none"
+                            tgt_r = float(batch["bf_target_ink_ratio"][bi]) if "bf_target_ink_ratio" in batch else -1.0
+                            if hir >= 0.0:
+                                _update_bf_bucket(b_acc, hir, mpr, bot_e, retry_i, fb_i, tgt_r)
+                                b_acc["top_sampled_sum"] += top_s
+                                b_acc["top_effective_sum"] += top_e
+                                b_acc["fallbacks"][fb_i] = b_acc["fallbacks"].get(fb_i, 0) + 1
+                                _update_bf_bucket(
+                                    b_acc["by_bucket"].setdefault(bkt, {}), hir, mpr, bot_e, retry_i, fb_i, tgt_r
+                                )
+                                _update_bf_bucket(
+                                    b_acc["by_author"].setdefault(au, {}), hir, mpr, bot_e, retry_i, fb_i, tgt_r
+                                )
+                        d_bi = regions[bi] if bi < len(regions) else None
+                        if d_bi is not None:
+                            l_acc = local["local_bf_acc"]
+                            au = (
+                                str(batch["calligrapher"][bi])
+                                if "calligrapher" in batch and batch["calligrapher"][bi]
+                                else Path(batch["target_path"][bi]).parent.parent.name.removesuffix("BF").removesuffix("JT")
+                            )
+                            u_mask = d_bi.bf.bool().to(gt.device)
+                            e_mask = (
+                                d_bi.bf_extra.bool().to(gt.device) & u_mask
+                                if getattr(d_bi, "bf_extra", None) is not None
+                                else torch.zeros_like(u_mask)
+                            )
+                            m_mask = (
+                                d_bi.bf_missing.bool().to(gt.device) & u_mask
+                                if getattr(d_bi, "bf_missing", None) is not None
+                                else torch.zeros_like(u_mask)
+                            )
+                            pg_l = pred[bi : bi + 1, :, half_h:]
+                            gt_l = gt[bi : bi + 1, :, half_h:]
+                            ex_ink = (pg_l < gt_l).any(dim=1, keepdim=True)
+                            u_px = int(u_mask.sum().item())
+                            e_px = int(e_mask.sum().item())
+                            m_px = int(m_mask.sum().item())
+                            ea_px = int((ex_ink & e_mask).sum().item())
+                            ma_px = int(((~ex_ink) & m_mask).sum().item())
+                            m_st = t_st = ms_st = 0
+                            if getattr(d_bi, "bf_counts", None) is not None:
+                                m_st, t_st = [int(x) for x in d_bi.bf_counts[0].tolist()]
+                                ms_st = max(0, t_st - m_st)
+                            for target_slot in (
+                                l_acc,
+                                l_acc["by_author"].setdefault(
+                                    au,
+                                    {
+                                        "count": 0, "union_px": 0, "extra_domain_px": 0,
+                                        "missing_domain_px": 0, "extra_active_px": 0,
+                                        "missing_active_px": 0, "matched_stages": 0,
+                                        "total_stages": 0, "missing_stages": 0,
+                                    },
+                                ),
+                            ):
+                                target_slot["count"] += 1
+                                target_slot["union_px"] += u_px
+                                target_slot["extra_domain_px"] += e_px
+                                target_slot["missing_domain_px"] += m_px
+                                target_slot["extra_active_px"] += ea_px
+                                target_slot["missing_active_px"] += ma_px
+                                target_slot["matched_stages"] += m_st
+                                target_slot["total_stages"] += t_st
+                                target_slot["missing_stages"] += ms_st
                 local["loss_sum"] += value / world
                 local["samples"] += len(im)
                 local["generator_calls"] += 1
@@ -1502,6 +1836,9 @@ def fit(args, rank, world, device):
                     gs = torch.tensor(gan_stats, dtype=torch.float64, device=device)
                     dist.all_reduce(gs)
                     gan_stats = [float(gs[0]), float(gs[1]), float(gs[2]), int(gs[3].item())]
+            bf_mask_shards = gather(local.get("bf_mask_acc"), world)
+            local_bf_shards = gather(local.get("local_bf_acc"), world)
+            style_rows_shards = gather(local.get("style_active_rows"), world)
             loss_sum, samples, calls, complete, *component_sums = epoch_totals.tolist()
             if samples != size or active_sampler.cursor != size:
                 raise RuntimeError("draw plan and completed generator forwards disagree")
@@ -1568,6 +1905,15 @@ def fit(args, rank, world, device):
                 ):
                     raise ValueError("training components do not reproduce actual mixed loss")
                 sampling_stats = active_sampler.statistics()
+                bf_mask_summary = _finalize_bf_mask_summary(
+                    _merge_bf_mask_accs(bf_mask_shards),
+                    has_target=(bf_mask_policy == "dynamic_ink"),
+                )
+                local_bf_diag = _finalize_local_bf_summary(_merge_local_bf_accs(local_bf_shards))
+                style_rows_hist = {"0": 0, "1": 0, "2": 0}
+                for sh_sr in style_rows_shards or ():
+                    for rk, rv in (sh_sr or {}).items():
+                        style_rows_hist[str(rk)] = style_rows_hist.get(str(rk), 0) + int(rv)
                 report = dict(
                     epoch=epoch,
                     train_loss=train_loss,
@@ -1580,6 +1926,9 @@ def fit(args, rank, world, device):
                     train_generator_batch_calls=int(calls),
                     cumulative=dict(progress),
                     sampling=sampling_stats,
+                    bf_mask_stats=bf_mask_summary,
+                    local_bf_diagnostics=local_bf_diag,
+                    style_active_rows=style_rows_hist,
                     freeze_verified_sha256=cur_frozen_sha,
                     stage=(2 if in_stage2 else 1),
                     gan=(
@@ -1616,6 +1965,22 @@ def fit(args, rank, world, device):
                 )
                 with (out / "v9_exposure_log.jsonl").open("a", encoding="utf-8") as ef:
                     ef.write(json.dumps(exposure_entry, ensure_ascii=False, allow_nan=False) + "\n")
+                bf_stats_entry = dict(
+                    epoch=epoch,
+                    stage=(2 if in_stage2 else 1),
+                    bf_mask_policy=bf_mask_policy,
+                    bf_target_ink_ratio=(bf_target_ink_ratio if bf_mask_policy == "dynamic_ink" else None),
+                    bf_unmasked_top=bf_unmasked_top,
+                    bf_loss_lower_only=bf_loss_lower_only,
+                    style_geom=style_geom,
+                    style_active_rows=style_rows_hist,
+                    bf_missing_defect_weight=missing_k,
+                    bf_extra_defect_weight=extra_k,
+                    bf_mask_stats=bf_mask_summary,
+                    local_bf_diagnostics=local_bf_diag,
+                )
+                with (out / "bf_mask_stats.jsonl").open("a", encoding="utf-8") as bf_f:
+                    bf_f.write(json.dumps(bf_stats_entry, ensure_ascii=False, allow_nan=False) + "\n")
                 gen_msg = ""
                 if use_gen_metric:
                     gen_msg = f", G_score {val_stats['G_score']:.4f}"
@@ -1890,6 +2255,40 @@ def parser():
         type=str,
         default=None,
         help="stage-2 comma-separated ratios cp,font,bcss,mmh (e.g. '0.85,0.10,0.05,0.0')",
+    )
+    p.add_argument(
+        "--stage2-mode-cycle",
+        choices=sorted(MODE_CYCLES),
+        default=None,
+        help="stage-2 CP task mode cycle (e.g. bf60_jt20_full20) taking effect at epoch >= stage2-start-epoch",
+    )
+    p.add_argument(
+        "--bf-unmasked-top",
+        action="store_true",
+        help="U1: keep CP BF upper reference fully visible (mask[:half]=False) while preserving R1 RNG & lower row",
+    )
+    p.add_argument(
+        "--bf-loss-lower-only",
+        action="store_true",
+        help="U1 attribution control: keep upper BF masked in encoder, restrict BF RGB/Edge/Style loss domain to lower row",
+    )
+    p.add_argument(
+        "--bf-mask-policy",
+        choices=("fixed", "dynamic_ink"),
+        default="fixed",
+        help="CP BF lower-row masking policy: fixed (<=11 random stages) or dynamic_ink (match --bf-target-ink-ratio)",
+    )
+    p.add_argument(
+        "--bf-target-ink-ratio",
+        type=float,
+        default=0.65,
+        help="target lower-row hidden ink ratio in (0, 1) when --bf-mask-policy=dynamic_ink (D65=0.65, D50=0.50)",
+    )
+    p.add_argument(
+        "--style-geom",
+        choices=STYLE_GEOMS,
+        default="canvas_224",
+        help="VGG Style input geometry: canvas_224 (V0), canvas_448x224 (V1), split_224 (V2), lower_224 (V2-L), lower_448 (V3)",
     )
     p.add_argument(
         "--stage2-bf-scale-mult",

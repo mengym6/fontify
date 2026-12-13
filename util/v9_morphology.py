@@ -394,6 +394,16 @@ def per_glyph_morphology(
         fine_hit = 0
         fine_recall = None
 
+    skel_len_ratio = _safe_ratio(gen["skel_len"], gt["skel_len"])
+    diam_median_ratio = _safe_ratio(gen["diam_stats"]["median"], gt["diam_stats"]["median"])
+    gen_thin_frac = float(gen["diam_stats"]["bin_fracs"]["w0_8"])
+    gt_thin_frac = float(gt["diam_stats"]["bin_fracs"]["w0_8"])
+    err_skel_len = abs(skel_len_ratio - 1.0) if skel_len_ratio is not None else None
+    err_diam_med = abs(diam_median_ratio - 1.0) if diam_median_ratio is not None else None
+    err_thin_frac = float(abs(gen_thin_frac - gt_thin_frac))
+    is_short = bool(skel_len_ratio is not None and skel_len_ratio < 1.0)
+    is_wide = bool(diam_median_ratio is not None and diam_median_ratio > 1.0)
+
     row: dict[str, Any] = {
         "canvas_shape": [int(pg.shape[0]), int(pg.shape[1])],
         "is_blank": is_blank,
@@ -421,7 +431,7 @@ def per_glyph_morphology(
         "ink_area_diff": int(gen["ink_area"] - gt["ink_area"]),
         "skel_len": gen["skel_len"],
         "gt_skel_len": gt["skel_len"],
-        "skel_len_ratio": _safe_ratio(gen["skel_len"], gt["skel_len"]),
+        "skel_len_ratio": skel_len_ratio,
         "skel_len_diff": int(gen["skel_len"] - gt["skel_len"]),
         "est_stroke_width": gen["est_stroke_width"],
         "gt_est_stroke_width": gt["est_stroke_width"],
@@ -446,13 +456,22 @@ def per_glyph_morphology(
         "fine_stroke_lt8_total": fine_total,
         "fine_stroke_lt8_hit": fine_hit,
         "fine_stroke_lt8_recall": fine_recall,
+        "gt_thin_pos_recall_2px": fine_recall,
+        "gen_thin_frac": gen_thin_frac,
+        "gt_thin_frac": gt_thin_frac,
+        "err_skel_len": err_skel_len,
+        "err_diam_med": err_diam_med,
+        "err_thin_frac": err_thin_frac,
+        "is_short": is_short,
+        "is_wide": is_wide,
+        "is_short_and_wide": bool(is_short and is_wide),
         "gen_diam_mean": gen["diam_stats"]["mean"],
         "gen_diam_median": gen["diam_stats"]["median"],
         "gen_diam_p10": gen["diam_stats"]["p10"],
         "gen_diam_p90": gen["diam_stats"]["p90"],
         "gt_diam_mean": gt["diam_stats"]["mean"],
         "gt_diam_median": gt["diam_stats"]["median"],
-        "diam_median_ratio": _safe_ratio(gen["diam_stats"]["median"], gt["diam_stats"]["median"]),
+        "diam_median_ratio": diam_median_ratio,
         "gen_diam_bin_fracs": gen["diam_stats"]["bin_fracs"],
         "gt_diam_bin_fracs": gt["diam_stats"]["bin_fracs"],
     }
@@ -494,7 +513,446 @@ SUMMARY_METRICS: tuple[tuple[str, str], ...] = (
     ("skel_components_diff", "abs0"),
     ("mid_gray", "high"),
     ("diam_median_ratio", "ratio1"),
+    ("err_skel_len", "high"),
+    ("err_diam_med", "high"),
+    ("err_thin_frac", "high"),
+    ("gen_thin_frac", "low"),
+    ("gt_thin_frac", "low"),
+    ("gt_thin_pos_recall_2px", "low"),
 )
+
+
+V3_PRIMARY_ERRORS: tuple[str, ...] = ("err_skel_len", "err_diam_med", "err_thin_frac")
+
+V3_SCREENING_THRESHOLDS: dict[str, float] = {
+    "macro9_iou_raw_min_delta": -0.005,
+    "macro9_iou_shift16_min_delta": -0.005,
+    "macro9_sk_missing4_max_delta": 0.01,
+    "stratum_61_iou_shift16_min_delta": -0.010,
+    "stratum_55_iou_shift16_min_delta": -0.010,
+    "d1_bi_hit_min_delta": -0.03,
+    "d3_adv_min_delta": -0.010,
+    "d2_unseen_content_min_delta": -0.010,
+    "d2_unseen_style_min_delta": -0.010,
+    "primary_err_improve_rel": -0.05,
+    "primary_err_max_worsen_rel": 0.05,
+    "gt_thin_pos_recall_min_delta": -0.01,
+    "gt_endpoint_cov4_min_delta": -0.01,
+    "structure_independent_iou_shift16_min_delta": 0.010,
+}
+
+
+def enrich_v3_quality_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a per-sample morphology dict populated with v3 primary error fields.
+
+    Works identically on freshly evaluated rows and legacy R1/B0/B2 `*_morph_per_sample.json`.
+    """
+    out = dict(row)
+    skel_r = out.get("skel_len_ratio")
+    diam_r = out.get("diam_median_ratio")
+    gen_thin = out.get("gen_thin_frac")
+    if gen_thin is None and isinstance(out.get("gen_diam_bin_fracs"), Mapping):
+        gen_thin = out["gen_diam_bin_fracs"].get("w0_8")
+    gt_thin = out.get("gt_thin_frac")
+    if gt_thin is None and isinstance(out.get("gt_diam_bin_fracs"), Mapping):
+        gt_thin = out["gt_diam_bin_fracs"].get("w0_8")
+    gen_thin_f = float(gen_thin) if gen_thin is not None else None
+    gt_thin_f = float(gt_thin) if gt_thin is not None else None
+
+    out["gen_thin_frac"] = gen_thin_f
+    out["gt_thin_frac"] = gt_thin_f
+    out["err_skel_len"] = abs(float(skel_r) - 1.0) if skel_r is not None else None
+    out["err_diam_med"] = abs(float(diam_r) - 1.0) if diam_r is not None else None
+    out["err_thin_frac"] = (
+        abs(gen_thin_f - gt_thin_f)
+        if (gen_thin_f is not None and gt_thin_f is not None)
+        else None
+    )
+    out["gt_thin_pos_recall_2px"] = out.get(
+        "gt_thin_pos_recall_2px", out.get("fine_stroke_lt8_recall")
+    )
+    is_short = bool(skel_r is not None and float(skel_r) < 1.0)
+    is_wide = bool(diam_r is not None and float(diam_r) > 1.0)
+    out["is_short"] = is_short
+    out["is_wide"] = is_wide
+    out["is_short_and_wide"] = bool(is_short and is_wide)
+    return out
+
+
+def _summarize_v3_cohort(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    n = len(rows)
+    if n == 0:
+        return {"n": 0, "n_blank": 0, "blank_rate": 0.0}
+    scalar_keys = (
+        "err_skel_len",
+        "err_diam_med",
+        "err_thin_frac",
+        "skel_len_ratio",
+        "diam_median_ratio",
+        "ink_area_ratio",
+        "est_stroke_width_ratio",
+        "gen_thin_frac",
+        "gt_thin_frac",
+        "gt_thin_pos_recall_2px",
+        "gt_endpoint_cov4",
+    )
+    means: dict[str, float | None] = {}
+    valid_denoms: dict[str, int] = {}
+    for k in scalar_keys:
+        vals = [float(r[k]) for r in rows if r.get(k) is not None]
+        valid_denoms[k] = len(vals)
+        means[k] = float(np.mean(vals)) if vals else None
+
+    n_blank = sum(1 for r in rows if r.get("is_blank"))
+    n_no_ep = sum(
+        1 for r in rows if int(r.get("gt_endpoint_count", 0)) <= 0 or r.get("gt_endpoint_cov4") is None
+    )
+    n_no_thin = sum(
+        1
+        for r in rows
+        if int(r.get("fine_stroke_lt8_total", 0)) <= 0 or r.get("gt_thin_pos_recall_2px") is None
+    )
+    short_cnt = sum(1 for r in rows if r.get("is_short"))
+    wide_cnt = sum(1 for r in rows if r.get("is_wide"))
+    both_cnt = sum(1 for r in rows if r.get("is_short_and_wide"))
+
+    ep_tot = sum(int(r.get("gt_endpoint_count", 0)) for r in rows)
+    ep_hit = sum(int(r.get("gt_endpoint_hit4", 0)) for r in rows)
+    fine_tot = sum(int(r.get("fine_stroke_lt8_total", 0)) for r in rows)
+    fine_hit = sum(int(r.get("fine_stroke_lt8_hit", 0)) for r in rows)
+
+    return {
+        "n": n,
+        "n_blank": n_blank,
+        "blank_rate": float(n_blank / n),
+        "n_no_gt_endpoints": n_no_ep,
+        "n_valid_gt_endpoints": n - n_no_ep,
+        "n_no_gt_thin": n_no_thin,
+        "n_valid_gt_thin": n - n_no_thin,
+        "valid_denominators": valid_denoms,
+        "short_count": short_cnt,
+        "wide_count": wide_cnt,
+        "short_and_wide_count": both_cnt,
+        "short_and_wide_rate": float(both_cnt / n),
+        **means,
+        "gen_thin_pct": (100.0 * means["gen_thin_frac"]) if means["gen_thin_frac"] is not None else None,
+        "gt_thin_pct": (100.0 * means["gt_thin_frac"]) if means["gt_thin_frac"] is not None else None,
+        "pooled_gt_endpoint_cov4": float(ep_hit / ep_tot) if ep_tot > 0 else None,
+        "pooled_gt_thin_pos_recall_2px": float(fine_hit / fine_tot) if fine_tot > 0 else None,
+    }
+
+
+def summarize_v3_quality(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    author_key: str = "author",
+) -> dict[str, Any]:
+    """Compute v3 §7.1 quality summary across all-116, Macro-9 authors, and per-author."""
+    enriched = [enrich_v3_quality_row(r) for r in rows]
+    all_cohort = _summarize_v3_cohort(enriched)
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in enriched:
+        groups[str(r.get(author_key, "unknown"))].append(r)
+    by_author = {a: _summarize_v3_cohort(rs) for a, rs in sorted(groups.items())}
+
+    macro_keys = (
+        "err_skel_len",
+        "err_diam_med",
+        "err_thin_frac",
+        "skel_len_ratio",
+        "diam_median_ratio",
+        "ink_area_ratio",
+        "est_stroke_width_ratio",
+        "gen_thin_frac",
+        "gt_thin_frac",
+        "gt_thin_pos_recall_2px",
+        "gt_endpoint_cov4",
+        "blank_rate",
+        "short_and_wide_rate",
+    )
+    macro9: dict[str, Any] = {
+        "n_authors": len(by_author),
+        "n_blank_total": all_cohort["n_blank"],
+        "short_count_total": all_cohort["short_count"],
+        "wide_count_total": all_cohort["wide_count"],
+        "short_and_wide_count_total": all_cohort["short_and_wide_count"],
+    }
+    for k in macro_keys:
+        vals = [a[k] for a in by_author.values() if a.get(k) is not None]
+        macro9[k] = float(np.mean(vals)) if vals else None
+    macro9["gen_thin_pct"] = (
+        100.0 * macro9["gen_thin_frac"] if macro9.get("gen_thin_frac") is not None else None
+    )
+    macro9["gt_thin_pct"] = (
+        100.0 * macro9["gt_thin_frac"] if macro9.get("gt_thin_frac") is not None else None
+    )
+    return {
+        "macro_9": macro9,
+        "all_116": all_cohort,
+        "by_author": by_author,
+    }
+
+
+def _extract_struct_metrics(
+    rows: Sequence[Mapping[str, Any]],
+    route_e: Mapping[str, Any] | None,
+    *,
+    author_key: str = "author",
+) -> dict[str, float | None]:
+    out: dict[str, float | None] = {
+        "macro9_iou_raw": None,
+        "macro9_iou_shift16": None,
+        "macro9_sk_missing4": None,
+        "stratum_61_iou_shift16": None,
+        "stratum_55_iou_shift16": None,
+    }
+    if route_e is not None:
+        m9 = route_e.get("macro9") or {}
+        out["macro9_iou_raw"] = m9.get("iou@0.5")
+        out["macro9_iou_shift16"] = m9.get("iou_shift16")
+        out["macro9_sk_missing4"] = m9.get("sk_missing4")
+        strata = route_e.get("strata") or {}
+        if isinstance(strata.get("unseen_global_char"), Mapping):
+            out["stratum_61_iou_shift16"] = strata["unseen_global_char"].get("iou_shift16")
+        if isinstance(strata.get("cross_author_char"), Mapping):
+            out["stratum_55_iou_shift16"] = strata["cross_author_char"].get("iou_shift16")
+        return out
+
+    # Fallback: derive directly from per-sample rows (e.g. R1_ep29_morph_per_sample.json).
+    by_au: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_au[str(r.get(author_key, "unknown"))].append(r)
+    for src_key, dst_key in (
+        ("iou@0.5", "macro9_iou_raw"),
+        ("iou_shift16", "macro9_iou_shift16"),
+        ("sk_missing4", "macro9_sk_missing4"),
+    ):
+        au_means = [
+            float(np.mean([float(r[src_key]) for r in rs if r.get(src_key) is not None]))
+            for rs in by_au.values()
+            if any(r.get(src_key) is not None for r in rs)
+        ]
+        out[dst_key] = float(np.mean(au_means)) if au_means else None
+    s61 = [
+        float(r["iou_shift16"])
+        for r in rows
+        if r.get("char_stratum") == "unseen_global_61" and r.get("iou_shift16") is not None
+    ]
+    s55 = [
+        float(r["iou_shift16"])
+        for r in rows
+        if r.get("char_stratum") in ("cross_author_bf_seen_47", "cross_author_jt_only_8")
+        and r.get("iou_shift16") is not None
+    ]
+    out["stratum_61_iou_shift16"] = float(np.mean(s61)) if s61 else None
+    out["stratum_55_iou_shift16"] = float(np.mean(s55)) if s55 else None
+    return out
+
+
+def evaluate_v3_screening(
+    cand_rows: Sequence[Mapping[str, Any]],
+    base_rows: Sequence[Mapping[str, Any]],
+    *,
+    cand_route_e: Mapping[str, Any] | None = None,
+    base_route_e: Mapping[str, Any] | None = None,
+    cand_d1: Mapping[str, Any] | None = None,
+    base_d1: Mapping[str, Any] | None = None,
+    cand_d2: Mapping[str, Any] | None = None,
+    base_d2: Mapping[str, Any] | None = None,
+    cand_d3: Mapping[str, Any] | None = None,
+    base_d3: Mapping[str, Any] | None = None,
+    author_key: str = "author",
+) -> dict[str, Any]:
+    """Evaluate candidate vs direct baseline against v3 §7.2 pre-registered screening thresholds."""
+    th = V3_SCREENING_THRESHOLDS
+    cq = summarize_v3_quality(cand_rows, author_key=author_key)
+    bq = summarize_v3_quality(base_rows, author_key=author_key)
+    cm9, bm9 = cq["macro_9"], bq["macro_9"]
+    call, ball = cq["all_116"], bq["all_116"]
+
+    # 1) Structure floor
+    cs = _extract_struct_metrics(cand_rows, cand_route_e, author_key=author_key)
+    bs = _extract_struct_metrics(base_rows, base_route_e, author_key=author_key)
+    struct_checks: dict[str, Any] = {}
+    for key, thr_key, mode in (
+        ("macro9_iou_raw", "macro9_iou_raw_min_delta", "min"),
+        ("macro9_iou_shift16", "macro9_iou_shift16_min_delta", "min"),
+        ("macro9_sk_missing4", "macro9_sk_missing4_max_delta", "max"),
+        ("stratum_61_iou_shift16", "stratum_61_iou_shift16_min_delta", "min"),
+        ("stratum_55_iou_shift16", "stratum_55_iou_shift16_min_delta", "min"),
+    ):
+        cv, bv = cs.get(key), bs.get(key)
+        if cv is None or bv is None:
+            struct_checks[key] = {"cand": cv, "base": bv, "delta": None, "passed": None}
+        else:
+            delta = float(cv - bv)
+            ok = (delta >= th[thr_key]) if mode == "min" else (delta <= th[thr_key])
+            struct_checks[key] = {
+                "cand": float(cv),
+                "base": float(bv),
+                "delta": delta,
+                "threshold": th[thr_key],
+                "passed": bool(ok),
+            }
+    eval_struct = [v["passed"] for v in struct_checks.values() if v["passed"] is not None]
+    struct_passed = all(eval_struct) if eval_struct else None
+
+    # 2) Reference & general transfer guard (D1 / D3 / D2)
+    def _d1_bi_hit(d1: Mapping[str, Any] | None) -> float | None:
+        if not d1:
+            return None
+        s = d1.get("summary", d1)
+        m = ((s.get("iou_shift16") or {}).get("macro10") or {}).get("bidirectional_hit_rate")
+        return float(m) if m is not None else None
+
+    def _d3_adv(d3: Mapping[str, Any] | None) -> float | None:
+        if not d3:
+            return None
+        s = d3.get("summary", d3)
+        all55 = (s.get("all_55") or {}).get("iou_shift16") or {}
+        adv = (all55.get("overall") or {}).get("correct_advantage")
+        return float(adv) if adv is not None else None
+
+    def _d2_split(d2: Mapping[str, Any] | None, split_name: str) -> float | None:
+        if not d2:
+            return None
+        splits = d2.get("splits", d2)
+        sp = splits.get(split_name) or {}
+        val = (sp.get("macro_font") or {}).get("iou_shift16")
+        return float(val) if val is not None else None
+
+    guard_specs = (
+        ("d1_bidirectional_hit_rate", _d1_bi_hit(cand_d1), _d1_bi_hit(base_d1), th["d1_bi_hit_min_delta"]),
+        ("d3_correct_advantage", _d3_adv(cand_d3), _d3_adv(base_d3), th["d3_adv_min_delta"]),
+        ("d2_unseen_content_256", _d2_split(cand_d2, "unseen_content_256"), _d2_split(base_d2, "unseen_content_256"), th["d2_unseen_content_min_delta"]),
+        ("d2_unseen_style_256", _d2_split(cand_d2, "unseen_style_256"), _d2_split(base_d2, "unseen_style_256"), th["d2_unseen_style_min_delta"]),
+    )
+    guard_checks: dict[str, Any] = {}
+    for gname, cv, bv, min_d in guard_specs:
+        if cv is None or bv is None:
+            guard_checks[gname] = {"cand": cv, "base": bv, "delta": None, "passed": None}
+        else:
+            delta = float(cv - bv)
+            guard_checks[gname] = {
+                "cand": cv,
+                "base": bv,
+                "delta": delta,
+                "threshold": min_d,
+                "passed": bool(delta >= min_d),
+            }
+    eval_guard = [v["passed"] for v in guard_checks.values() if v["passed"] is not None]
+    guard_passed = all(eval_guard) if eval_guard else None
+
+    # 3) Quality auto-screen on Macro-9 three primary errors + recall/endpoint/blank guards
+    err_details: dict[str, Any] = {}
+    n_improved_5pct = 0
+    worsened_rels: list[float] = []
+    all_errs_present = True
+    for ek in V3_PRIMARY_ERRORS:
+        cv, bv = cm9.get(ek), bm9.get(ek)
+        if cv is None or bv is None:
+            all_errs_present = False
+            err_details[ek] = {"cand": cv, "base": bv, "delta": None, "rel_change": None, "improved_5pct": False}
+            continue
+        delta = float(cv - bv)
+        if bv > 0.0:
+            rel = float(delta / bv)
+            base_zero = False
+        else:
+            rel = 0.0 if cv <= 0.0 else 1.0
+            base_zero = True
+        imp = bool(rel <= th["primary_err_improve_rel"])
+        if imp:
+            n_improved_5pct += 1
+        worsened_rels.append(rel)
+        err_details[ek] = {
+            "cand": float(cv),
+            "base": float(bv),
+            "delta": delta,
+            "rel_change": rel,
+            "base_zero": base_zero,
+            "improved_5pct": imp,
+            "all_116_cand": call.get(ek),
+            "all_116_base": ball.get(ek),
+        }
+    max_worsened_rel = float(max(worsened_rels)) if worsened_rels else None
+    primary_errors_passed = bool(
+        all_errs_present
+        and n_improved_5pct >= 2
+        and max_worsened_rel is not None
+        and max_worsened_rel <= th["primary_err_max_worsen_rel"]
+    )
+
+    thin_c, thin_b = cm9.get("gt_thin_pos_recall_2px"), bm9.get("gt_thin_pos_recall_2px")
+    thin_delta = float(thin_c - thin_b) if (thin_c is not None and thin_b is not None) else None
+    thin_ok = (thin_delta >= th["gt_thin_pos_recall_min_delta"]) if thin_delta is not None else True
+
+    ep_c, ep_b = cm9.get("gt_endpoint_cov4"), bm9.get("gt_endpoint_cov4")
+    ep_delta = float(ep_c - ep_b) if (ep_c is not None and ep_b is not None) else None
+    ep_ok = (ep_delta >= th["gt_endpoint_cov4_min_delta"]) if ep_delta is not None else True
+
+    blank_ok = int(call["n_blank"]) <= int(ball["n_blank"])
+    quality_auto_passed = bool(primary_errors_passed and thin_ok and ep_ok and blank_ok)
+
+    # 4) Independent structure gain & 5) Independent style gain
+    delta_s16 = struct_checks["macro9_iou_shift16"].get("delta")
+    struct_ind_passed = bool(
+        struct_passed is True
+        and (guard_passed is not False)
+        and delta_s16 is not None
+        and delta_s16 >= th["structure_independent_iou_shift16_min_delta"]
+    )
+    d1_delta = guard_checks["d1_bidirectional_hit_rate"].get("delta")
+    d3_delta = guard_checks["d3_correct_advantage"].get("delta")
+    style_ind_passed = bool(
+        struct_passed is True
+        and d1_delta is not None
+        and d3_delta is not None
+        and d1_delta > 0.0
+        and d3_delta > 0.0
+    )
+
+    overall_quality_pass = bool(
+        (struct_passed is not False) and (guard_passed is not False) and quality_auto_passed
+    )
+    return {
+        "schema": "fontify-v9-quality-v3-screening-v1",
+        "thresholds": dict(th),
+        "structure_floor": {"passed": struct_passed, "checks": struct_checks},
+        "reference_and_transfer_guard": {
+            "passed": guard_passed,
+            "evaluated_checks": len(eval_guard),
+            "checks": guard_checks,
+        },
+        "quality_auto_screen": {
+            "passed": quality_auto_passed,
+            "primary_errors_passed": primary_errors_passed,
+            "n_improved_5pct": n_improved_5pct,
+            "max_worsened_rel": max_worsened_rel,
+            "errors": err_details,
+            "gt_thin_pos_recall_2px": {"cand": thin_c, "base": thin_b, "delta": thin_delta, "passed": bool(thin_ok)},
+            "gt_endpoint_cov4": {"cand": ep_c, "base": ep_b, "delta": ep_delta, "passed": bool(ep_ok)},
+            "blank_failures": {"cand": int(call["n_blank"]), "base": int(ball["n_blank"]), "passed": blank_ok},
+            "short_and_wide_count": {
+                "cand": int(call["short_and_wide_count"]),
+                "base": int(ball["short_and_wide_count"]),
+                "delta": int(call["short_and_wide_count"]) - int(ball["short_and_wide_count"]),
+            },
+        },
+        "structure_independent_gain": {
+            "passed": struct_ind_passed,
+            "delta_macro9_iou_shift16": delta_s16,
+        },
+        "style_independent_gain": {
+            "passed": style_ind_passed,
+            "delta_d1_bi_hit": d1_delta,
+            "delta_d3_adv": d3_delta,
+        },
+        "overall_quality_candidate_pass": overall_quality_pass,
+        "cand_quality_v3": {"macro_9": cm9, "all_116": call},
+        "base_quality_v3": {"macro_9": bm9, "all_116": ball},
+        "note": "auto_metrics_only_requires_36_glyph_blind_review",
+    }
 
 
 def _worst_key(val: float, direction: str) -> float:
@@ -590,9 +1048,10 @@ def summarize_morphology(
     worst_k: int = 5,
 ) -> dict[str, Any]:
     """Summarize offline morphology metrics overall, per-author, and Macro-author equal weight."""
-    overall = _aggregate_morph_cohort(rows, worst_k=worst_k)
+    enriched = [enrich_v3_quality_row(r) for r in rows]
+    overall = _aggregate_morph_cohort(enriched, worst_k=worst_k)
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for r in rows:
+    for r in enriched:
         groups[str(r.get(author_key, "unknown"))].append(r)
     by_author = {
         a: _aggregate_morph_cohort(rs, worst_k=worst_k) for a, rs in sorted(groups.items())
@@ -621,10 +1080,12 @@ def summarize_morphology(
     macro["blank_rate"] = (
         float(np.mean([a["blank_rate"] for a in by_author.values()])) if by_author else 0.0
     )
+    quality_v3 = summarize_v3_quality(enriched, author_key=author_key)
     return {
         "overall": overall,
         "macro_author": macro,
         "by_author": by_author,
+        "quality_v3": quality_v3,
     }
 
 

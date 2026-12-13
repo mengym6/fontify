@@ -521,6 +521,26 @@ class V9Dataset(Dataset):
         self.pairs = cp_dataset.pairs
         self.weights = cp_dataset.weights
         self._cp_has_affine_key = bool(getattr(cp_dataset, "augment_all_modes", False))
+        self.bf_id_capacity = max(
+            BF_MASK_REGIONS,
+            int(getattr(cp_dataset, "bf_id_capacity", getattr(cp_dataset, "bf_max_regions", BF_MASK_REGIONS))),
+        )
+
+    def _empty_bf_meta(self, calligrapher=""):
+        cap = self.bf_id_capacity
+        return dict(
+            bf_selected_ids=torch.full((2, cap), -1, dtype=torch.long),
+            bf_selected_lengths=torch.zeros(2, dtype=torch.long),
+            bf_top_sampled_ids=torch.full((cap,), -1, dtype=torch.long),
+            bf_top_sampled_length=0,
+            bf_top_effective_ids=torch.full((cap,), -1, dtype=torch.long),
+            bf_top_effective_length=0,
+            bf_available=torch.zeros(2, dtype=torch.long),
+            bf_mask_retry_count=0,
+            bf_target_ink_ratio=-1.0,
+            bf_affine_params=torch.tensor((0.0, 0.0, 1.0), dtype=torch.float32),
+            calligrapher=str(calligrapher),
+        )
 
     @classmethod
     def from_cp_only(cls, cp_dataset):
@@ -587,9 +607,31 @@ class V9Dataset(Dataset):
         item["win_source_mode_count"] = int(draw.win_source_mode_count or draw.win_mode_count)
         item["group_id"] = draw.group_id or ""
         item["draw_id"] = draw.draw_id or ""
-        item["masked_patch_ratio"] = float(lower_mask.float().mean().item())
-        item["hidden_ink_ratio"] = 1.0 if task == "FULL" else -1.0
-        item["mask_fallback"] = "none"
+        if "masked_patch_ratio" not in item:
+            item["masked_patch_ratio"] = float(lower_mask.float().mean().item())
+        if "hidden_ink_ratio" not in item or float(item["hidden_ink_ratio"]) < 0.0:
+            if task == "FULL":
+                item["hidden_ink_ratio"] = 1.0
+            else:
+                tgt_l = item["target"][:, item["target"].shape[1] // 2 :]
+                mean = tgt_l.new_tensor((0.485, 0.456, 0.406))[:, None, None]
+                std = tgt_l.new_tensor((0.229, 0.224, 0.225))[:, None, None]
+                rgb = (tgt_l.float() * std + mean).clamp(0.0, 1.0)
+                gray = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+                ink = gray < 0.5
+                tot = int(ink.sum().item())
+                if tot > 0:
+                    lm = lower_mask.bool()
+                    if lm.shape != ink.shape:
+                        lm = lm.repeat_interleave(self.patch_size, dim=0).repeat_interleave(
+                            self.patch_size, dim=1
+                        )
+                    item["hidden_ink_ratio"] = float((ink & lm).sum().item() / tot)
+                else:
+                    item["hidden_ink_ratio"] = 0.0
+        item.setdefault("mask_fallback", "none")
+        for k, v in self._empty_bf_meta(item.get("calligrapher", "")).items():
+            item.setdefault(k, v)
         return item
 
     def _resolve_ext_ref_idx(self, draw, records, id_map, bottom_idx, *, same_style=False):
@@ -689,8 +731,7 @@ class V9Dataset(Dataset):
                 reference_id=top["record_id"],
                 target_path=str(bottom["target_path"]),
                 reference_path=str(top["target_path"]),
-                bf_selected_ids=torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long),
-                bf_available=torch.zeros(2, dtype=torch.long),
+                **self._empty_bf_meta(),
                 component_id=-1,
                 component="",
                 stroke_reference=self._empty_stroke_ref(),
@@ -893,8 +934,7 @@ class V9Dataset(Dataset):
                 reference_id="",
                 target_path=str(bottom["target_path"]),
                 reference_path="bcss/blank_ref.png",
-                bf_selected_ids=torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long),
-                bf_available=torch.zeros(2, dtype=torch.long),
+                **self._empty_bf_meta(),
                 component_id=-1,
                 component="",
                 stroke_reference=self._empty_stroke_ref(),
@@ -1096,8 +1136,7 @@ class V9Dataset(Dataset):
                 reference_id=top["record_id"],
                 target_path=str(bottom["target_path"]),
                 reference_path=str(top["target_path"]),
-                bf_selected_ids=torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long),
-                bf_available=torch.zeros(2, dtype=torch.long),
+                **self._empty_bf_meta(),
                 component_id=-1,
                 component="",
                 stroke_reference=self._empty_stroke_ref(),

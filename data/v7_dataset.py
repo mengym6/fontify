@@ -76,6 +76,9 @@ class V7TrainDataset(DualDataset):
         independent_row_augment=False,
         no_self_pair=False,
         allow_jt_only_full=False,
+        bf_unmasked_top=False,
+        bf_mask_policy="fixed",
+        bf_target_ink_ratio=0.65,
         **kwargs,
     ):
         if num_mask_annotations_bf != BF_MASK_REGIONS:
@@ -87,6 +90,9 @@ class V7TrainDataset(DualDataset):
             is_train=True,
             pixel_masking=bool(pixel_masking),
             num_mask_annotations_bf=BF_MASK_REGIONS,
+            bf_unmasked_top=bf_unmasked_top,
+            bf_mask_policy=bf_mask_policy,
+            bf_target_ink_ratio=bf_target_ink_ratio,
             **kwargs,
         )
         self.augment_bf, self.color_jitter = augment_bf, color_jitter
@@ -99,6 +105,7 @@ class V7TrainDataset(DualDataset):
         self.independent_row_augment = bool(independent_row_augment)
         self.no_self_pair = bool(no_self_pair)
         self.allow_jt_only_full = bool(allow_jt_only_full)
+        self.bf_id_capacity = max(BF_MASK_REGIONS, int(getattr(self, "bf_max_regions", BF_MASK_REGIONS)))
         self._id_to_index = {
             r["record_id"]: i for i, r in enumerate(self.pairs) if "record_id" in r
         }
@@ -203,6 +210,100 @@ class V7TrainDataset(DualDataset):
             JT_CLASSES[int(raw["classes"][slot])],
         )
 
+    def _select_dynamic_bf_lower(
+        self, bottom, lower_gt_ink, bottom_affine, seed, *, max_retries=16
+    ):
+        """Select a prefix of shuffled lower BF layers targeting `bf_target_ink_ratio`.
+
+        Uses a dedicated RNG stream derived from `seed` so the base augmentation/upper-row
+        RNG sequence is never perturbed. Evaluates hidden ink ratio on the augmented 448x448
+        target GT (gray < 128) after 16x16 patch projection (`cov > mask_coverage_threshold`).
+        """
+        raw_layers, all_ids = self._load_bf_layers(bottom, with_ids=True)
+        n_layers = int(len(raw_layers))
+        side = self.image_size
+        ps = self.patch_size
+        grid = side // ps
+        target_ratio = float(self.bf_target_ink_ratio)
+
+        dyn_seed = (int(seed) ^ 0x5BF03635A1B2C3D4) if seed is not None else 0x5BF03635A1B2C3D4
+        dyn_rng = random.Random(dyn_seed)
+
+        warped_cache = {}
+
+        def get_warped(idx):
+            arr = warped_cache.get(idx)
+            if arr is None:
+                base = (raw_layers[idx] > 0).astype(np.uint8)
+                if bottom_affine is not None:
+                    tr, sc = bottom_affine
+                    arr = _affine_mask_2d(base, tr, sc) > 0
+                else:
+                    arr = base > 0
+                warped_cache[idx] = arr
+            return arr
+
+        pix = lower_gt_ink.reshape(grid, ps, grid, ps).sum((1, 3))
+        total_ink = int(pix.sum())
+        if total_ink <= 0:
+            order0 = dyn_rng.sample(range(n_layers), n_layers)
+            return get_warped(order0[0]).astype(np.uint8), [all_ids[order0[0]]], 0, "zero_gt_ink"
+
+        fallback_best = None
+        fallback_dist = float("inf")
+        for attempt in range(max_retries + 1):
+            order = dyn_rng.sample(range(n_layers), n_layers)
+            region = np.zeros((side, side), dtype=bool)
+            best_valid = None
+            best_valid_dist = float("inf")
+            for k in range(1, n_layers + 1):
+                region = region | get_warped(order[k - 1])
+                cov = region.reshape(grid, ps, grid, ps).mean((1, 3))
+                patch_mask = cov > self.mask_coverage_threshold
+                hidden_ink = int(pix[patch_mask].sum())
+                ratio = hidden_ink / total_ink
+                dist = abs(ratio - target_ratio)
+                if attempt == 0 and dist < fallback_dist - 1e-12:
+                    fallback_dist = dist
+                    fallback_best = (region.copy(), [all_ids[j] for j in order[:k]])
+                if 0 < hidden_ink < total_ink and dist < best_valid_dist - 1e-12:
+                    best_valid_dist = dist
+                    best_valid = (region.copy(), [all_ids[j] for j in order[:k]])
+                if ratio >= target_ratio:
+                    break
+            if best_valid is not None:
+                reason = "none" if attempt == 0 else "reshuffle_valid"
+                return best_valid[0].astype(np.uint8), best_valid[1], attempt, reason
+
+        # Deterministic single-layer scan if every random permutation jumped 0 -> 1.
+        best_single = None
+        best_single_dist = float("inf")
+        for idx in range(n_layers):
+            layer_b = get_warped(idx)
+            cov = layer_b.reshape(grid, ps, grid, ps).mean((1, 3))
+            patch_mask = cov > self.mask_coverage_threshold
+            hidden_ink = int(pix[patch_mask].sum())
+            if 0 < hidden_ink < total_ink:
+                dist = abs((hidden_ink / total_ink) - target_ratio)
+                if dist < best_single_dist - 1e-12:
+                    best_single_dist = dist
+                    best_single = (layer_b.copy(), [all_ids[idx]])
+        if best_single is not None:
+            return (
+                best_single[0].astype(np.uint8),
+                best_single[1],
+                max_retries + 1,
+                "single_layer_scan",
+            )
+
+        assert fallback_best is not None
+        return (
+            fallback_best[0].astype(np.uint8),
+            fallback_best[1],
+            max_retries + 1,
+            "no_strict_valid_candidate",
+        )
+
     def __getitem__(self, draw):
         if hasattr(draw, "source"):
             index = int(draw.index)
@@ -233,16 +334,27 @@ class V7TrainDataset(DualDataset):
             targets = [self._load_image(r["target_path"], is_target=True) for r in rows]
             grid = self.image_size // self.patch_size
             component_id, component = -1, ""
-            bf_ids = torch.full((2, BF_MASK_REGIONS), -1, dtype=torch.long)
+            cap = int(getattr(self, "bf_id_capacity", BF_MASK_REGIONS))
+            bf_ids = torch.full((2, cap), -1, dtype=torch.long)
+            bf_selected_lengths = torch.zeros(2, dtype=torch.long)
+            bf_top_sampled_ids = torch.full((cap,), -1, dtype=torch.long)
+            bf_top_sampled_length = 0
+            bf_top_effective_ids = torch.full((cap,), -1, dtype=torch.long)
+            bf_top_effective_length = 0
             bf_available = torch.zeros(2, dtype=torch.long)
+            bf_mask_retry_count = 0
+            mask_fallback = "none"
+            bf_target_ink_ratio = -1.0
             bottom_affine = None
             if mode == "BF":
+                # Keep original RNG draw order intact across R1 / U1 / D65 / D50 / UD.
                 draws = [self._bf_mask(r, with_selection=True) for r in rows]
                 layers = []
-                for j, (layer, ids, available) in enumerate(draws):
+                for j, (layer, _ids, available) in enumerate(draws):
                     layers.append(layer)
-                    bf_ids[j, : len(ids)] = torch.tensor(ids)
                     bf_available[j] = available
+                top_sampled_ids = list(draws[0][1])
+                bot_effective_ids = list(draws[1][1])
                 if self.augment_bf:
                     if self.independent_row_augment:
                         affines = [
@@ -272,11 +384,47 @@ class V7TrainDataset(DualDataset):
                         return TF.adjust_contrast(TF.adjust_brightness(im, brightness), contrast)
 
                     images, targets = list(map(jitter, images)), list(map(jitter, targets))
+                if self.bf_mask_policy == "dynamic_ink":
+                    bf_target_ink_ratio = float(self.bf_target_ink_ratio)
+                    lower_gt_ink = np.asarray(targets[1].convert("L")) < 128
+                    (
+                        dyn_lower,
+                        bot_effective_ids,
+                        bf_mask_retry_count,
+                        mask_fallback,
+                    ) = self._select_dynamic_bf_lower(bottom, lower_gt_ink, bottom_affine, seed)
+                    layers[1] = dyn_lower
                 if self.pixel_masking:
                     merged = [(layer > 0) | bg for layer, bg in zip(layers, bg_rows)]
                     mask = np.concatenate(merged, axis=0).astype(bool)
                 else:
                     mask = self._semantic_mask(*layers).astype(bool)
+                if self.bf_unmasked_top:
+                    top_effective_ids = []
+                    mask[: mask.shape[0] // 2] = False
+                else:
+                    top_effective_ids = list(top_sampled_ids)
+                if max(len(top_sampled_ids), len(bot_effective_ids)) > cap:
+                    raise ValueError(
+                        f"BF selected ID count exceeds capacity {cap}: "
+                        f"top={len(top_sampled_ids)}, bottom={len(bot_effective_ids)}"
+                    )
+                if top_sampled_ids:
+                    bf_top_sampled_ids[: len(top_sampled_ids)] = torch.tensor(
+                        top_sampled_ids, dtype=torch.long
+                    )
+                bf_top_sampled_length = len(top_sampled_ids)
+                if top_effective_ids:
+                    t_eff = torch.tensor(top_effective_ids, dtype=torch.long)
+                    bf_ids[0, : len(top_effective_ids)] = t_eff
+                    bf_top_effective_ids[: len(top_effective_ids)] = t_eff
+                bf_top_effective_length = len(top_effective_ids)
+                if bot_effective_ids:
+                    bf_ids[1, : len(bot_effective_ids)] = torch.tensor(
+                        bot_effective_ids, dtype=torch.long
+                    )
+                bf_selected_lengths[0] = len(top_effective_ids)
+                bf_selected_lengths[1] = len(bot_effective_ids)
             else:
                 if self.augment_all_modes:
                     if self.independent_row_augment:
@@ -312,13 +460,35 @@ class V7TrainDataset(DualDataset):
                         mask[grid:], component_id, component = self.jt_component(
                             bottom, pixel=False, affine=bottom_affine
                         )
+            lower_mask = mask[mask.shape[0] // 2 :]
+            masked_patch_ratio = float(lower_mask.mean())
+            if mode == "FULL":
+                hidden_ink_ratio = 1.0
+            else:
+                lower_gt_ink = np.asarray(targets[1].convert("L")) < 128
+                total_ink = int(lower_gt_ink.sum())
+                if total_ink > 0:
+                    if self.pixel_masking:
+                        lower_mask_px = lower_mask
+                    else:
+                        lower_mask_px = np.repeat(
+                            np.repeat(lower_mask, self.patch_size, axis=0), self.patch_size, axis=1
+                        )
+                    hidden_ink_ratio = float((lower_gt_ink & lower_mask_px).sum() / total_ink)
+                else:
+                    hidden_ink_ratio = 0.0
             target = torch.cat([_normalize(im) for im in targets], 1)
             crop = torch.tensor((0, 0, self.image_size, self.image_size))
             stroke_ref = self.stroke_reference(bottom, crop)
+            tx, ty = (
+                (0.0, 0.0)
+                if bottom_affine is None
+                else (float(bottom_affine[0][0]), float(bottom_affine[0][1]))
+            )
+            sc = 1.0 if bottom_affine is None else float(bottom_affine[1])
+            bf_affine_params = torch.tensor((tx, ty, sc), dtype=torch.float32)
             if self.augment_all_modes:
-                tx, ty = (0.0, 0.0) if bottom_affine is None else (float(bottom_affine[0][0]), float(bottom_affine[0][1]))
-                sc = 1.0 if bottom_affine is None else float(bottom_affine[1])
-                stroke_ref["affine"] = torch.tensor((tx, ty, sc), dtype=torch.float32)
+                stroke_ref["affine"] = bf_affine_params
             return dict(
                 image=torch.cat([_normalize(im) for im in images], 1),
                 target=target,
@@ -329,12 +499,24 @@ class V7TrainDataset(DualDataset):
                 win_bf_active_count=win_bf_active_count,
                 sample_key=bottom["record_id"],
                 reference_id=top.get("record_id", ""),
+                calligrapher=bottom.get("calligrapher", ""),
                 target_path=bottom["target_path"],
                 reference_path=top["target_path"],
                 has_bf=bottom["has_bf"],
                 has_jt=bottom["has_jt"],
                 bf_selected_ids=bf_ids,
+                bf_selected_lengths=bf_selected_lengths,
+                bf_top_sampled_ids=bf_top_sampled_ids,
+                bf_top_sampled_length=bf_top_sampled_length,
+                bf_top_effective_ids=bf_top_effective_ids,
+                bf_top_effective_length=bf_top_effective_length,
                 bf_available=bf_available,
+                bf_mask_retry_count=bf_mask_retry_count,
+                bf_target_ink_ratio=bf_target_ink_ratio,
+                bf_affine_params=bf_affine_params,
+                masked_patch_ratio=masked_patch_ratio,
+                hidden_ink_ratio=hidden_ink_ratio,
+                mask_fallback=mask_fallback,
                 component_id=component_id,
                 component=component,
                 stroke_reference=stroke_ref,

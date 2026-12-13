@@ -182,6 +182,7 @@ class V9MultiSourceSampler:
         font_patch_fraction=0.5,
         stage2_start_epoch=-1,
         stage2_source_ratios=None,
+        stage2_mode_cycle=None,
         no_self_pair=True,
     ):
         self.cp_rows = list(cp_records)
@@ -205,10 +206,22 @@ class V9MultiSourceSampler:
             raise ValueError("update_size must be a positive multiple of microbatch_size")
         self.microbatch_size = int(microbatch_size)
         self.update_size = int(update_size)
-        self.mode_cycle = _validate_mode_cycle(mode_cycle)
-        self.cp_mode_ratios = {
-            m: self.mode_cycle.count(m) / len(self.mode_cycle) for m in MODES
+        self.stage1_mode_cycle = _validate_mode_cycle(mode_cycle)
+        self.stage1_cp_mode_ratios = {
+            m: self.stage1_mode_cycle.count(m) / len(self.stage1_mode_cycle) for m in MODES
         }
+        self.stage2_mode_cycle = (
+            _validate_mode_cycle(stage2_mode_cycle)
+            if stage2_mode_cycle is not None
+            else None
+        )
+        self.stage2_cp_mode_ratios = (
+            {m: self.stage2_mode_cycle.count(m) / len(self.stage2_mode_cycle) for m in MODES}
+            if self.stage2_mode_cycle is not None
+            else dict(self.stage1_cp_mode_ratios)
+        )
+        self.mode_cycle = self.stage1_mode_cycle
+        self.cp_mode_ratios = dict(self.stage1_cp_mode_ratios)
         self.allow_jt_only_full = bool(allow_jt_only_full)
         self.full_author_quota_from_b0 = bool(full_author_quota_from_b0)
         if self.full_author_quota_from_b0:
@@ -231,6 +244,8 @@ class V9MultiSourceSampler:
 
         self.stage1_ratios = parse_source_ratios(source_ratios)
         self.stage2_start_epoch = int(stage2_start_epoch)
+        if self.stage2_mode_cycle is not None and self.stage2_start_epoch < 0:
+            raise ValueError("stage2_mode_cycle requires stage2_start_epoch >= 0")
         self.stage2_ratios = (
             parse_source_ratios(stage2_source_ratios)
             if stage2_source_ratios is not None
@@ -254,7 +269,10 @@ class V9MultiSourceSampler:
             ]
             for m in MODES
         }
-        if all_needed["cp"] > 0.0 and not all(self.cp_pools[m] for m in self.mode_cycle):
+        needed_cp_modes = set(self.stage1_mode_cycle)
+        if self.stage2_start_epoch >= 0 and self.stage2_mode_cycle is not None and self.stage2_ratios[0] > 0.0:
+            needed_cp_modes |= set(self.stage2_mode_cycle)
+        if all_needed["cp"] > 0.0 and not all(self.cp_pools[m] for m in needed_cp_modes):
             raise ValueError("every CP mode in mode_cycle needs a non-empty pool")
         self.cp_subpools = {
             "BF": list(self.cp_pools["BF"]),
@@ -394,6 +412,8 @@ class V9MultiSourceSampler:
             stage2_start_epoch=self.stage2_start_epoch,
             stage2_ratios=[round(x, 8) for x in self.stage2_ratios],
         )
+        if self.stage2_mode_cycle is not None:
+            full_sig["stage2_mode_cycle"] = list(self.stage2_mode_cycle)
         self.base_identity = hashlib.sha256(json.dumps(base_sig).encode()).hexdigest()
         self.identity = hashlib.sha256(json.dumps(full_sig).encode()).hexdigest()
 
@@ -734,15 +754,31 @@ class V9MultiSourceSampler:
             raise ValueError("epoch draw count must be divisible by microbatch_size")
 
         # Handle Stage 1 -> Stage 2 transition cleanly at stage2_start_epoch.
-        if self.stage2_start_epoch >= 0 and epoch >= self.stage2_start_epoch:
+        in_stage2 = self.stage2_start_epoch >= 0 and epoch >= self.stage2_start_epoch
+        if in_stage2:
             if self.active_stage != 2:
                 self.active_stage = 2
                 # Hard reset stage accumulators so stage-1 MMH remainders NEVER carry over.
                 self.stage_mbs_total = 0
                 self.stage_alloc = {s: 0 for s in SOURCES}
+                if self.stage2_mode_cycle is not None:
+                    # Recompute stage-2 CP task cycle & 25% B2 cross-author quotas cleanly.
+                    self.cp_mb_cursor = 0
+                    self.b2_full_seen = 0
+                    self.b2_grouped_allocated = 0
             ratios = self.stage2_ratios
+            active_mode_cycle = (
+                self.stage2_mode_cycle if self.stage2_mode_cycle is not None else self.stage1_mode_cycle
+            )
+            active_cp_mode_ratios = (
+                self.stage2_cp_mode_ratios
+                if self.stage2_mode_cycle is not None
+                else self.stage1_cp_mode_ratios
+            )
         else:
             ratios = self.stage1_ratios
+            active_mode_cycle = self.stage1_mode_cycle
+            active_cp_mode_ratios = self.stage1_cp_mode_ratios
 
         seen_sp = {sp: Counter() for sp in SUBPOOLS}
         jt_dual_pool_n = len(self.cp_subpools["JT_DUAL"])
@@ -765,7 +801,7 @@ class V9MultiSourceSampler:
             # --- CP draws ---
             cp_bf, cp_jt, cp_full = [], [], []
             if n_cp_mbs > 0:
-                mb_counts = quotas(self.cp_mb_cursor, n_cp_mbs, self.mode_cycle)
+                mb_counts = quotas(self.cp_mb_cursor, n_cp_mbs, active_mode_cycle)
                 self.cp_mb_cursor += n_cp_mbs
                 n_bf = mb_counts["BF"] * mb
                 n_jt = mb_counts["JT"] * mb
@@ -992,7 +1028,7 @@ class V9MultiSourceSampler:
 
             # Intra-source normalized mode weights over present modes in this window.
             cp_counts_w = {"BF": len(cp_bf), "JT": len(cp_jt), "FULL": len(cp_full)}
-            cp_w_sum = sum(self.cp_mode_ratios[m] for m, c in cp_counts_w.items() if c > 0)
+            cp_w_sum = sum(active_cp_mode_ratios[m] for m, c in cp_counts_w.items() if c > 0)
             font_counts_w = {"FULL": len(font_full), "PATCH": len(font_patch)}
             font_raw_w = {"FULL": 1.0 - self.font_patch_fraction, "PATCH": self.font_patch_fraction}
             font_w_sum = sum(font_raw_w[t] for t, c in font_counts_w.items() if c > 0)
@@ -1026,13 +1062,13 @@ class V9MultiSourceSampler:
 
             buckets = []
             if cp_bf:
-                w_m = p_cp * (self.cp_mode_ratios["BF"] / cp_w_sum)
+                w_m = p_cp * (active_cp_mode_ratios["BF"] / cp_w_sum)
                 buckets.append(materialize(cp_bf, share=p_cp, s_weight=w_m, mode_count=len(cp_bf)))
             if cp_jt:
-                w_m = p_cp * (self.cp_mode_ratios["JT"] / cp_w_sum)
+                w_m = p_cp * (active_cp_mode_ratios["JT"] / cp_w_sum)
                 buckets.append(materialize(cp_jt, share=p_cp, s_weight=w_m, mode_count=len(cp_jt)))
             if cp_full:
-                w_m = p_cp * (self.cp_mode_ratios["FULL"] / cp_w_sum)
+                w_m = p_cp * (active_cp_mode_ratios["FULL"] / cp_w_sum)
                 buckets.append(materialize(cp_full, share=p_cp, s_weight=w_m, mode_count=len(cp_full)))
             if font_full:
                 w_f = p_font * ((font_raw_w["FULL"] / font_w_sum) if font_w_sum > 0 else 1.0)

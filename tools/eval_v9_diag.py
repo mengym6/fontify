@@ -43,9 +43,11 @@ from util.runb_data import DATA_PROFILES, NO_LEAK_ROOT, fixed_counts, validation
 from util.stroke_rgb_validation import rgb01
 from util.v8_gen_metrics import _iou, per_glyph_gen_metrics, shift_align_mask, summarize_gen_metrics
 from util.v9_morphology import (
+    evaluate_v3_screening,
     per_glyph_morphology,
     stratified_paired_bootstrap,
     summarize_morphology,
+    summarize_v3_quality,
     to_gray01,
 )
 
@@ -61,8 +63,13 @@ BOOTSTRAP_METRICS = (
     "bF@2_shift16",
     "gt_endpoint_cov4",
     "fine_stroke_lt8_recall",
+    "gt_thin_pos_recall_2px",
     "est_stroke_width_ratio",
     "skel_len_ratio",
+    "diam_median_ratio",
+    "err_skel_len",
+    "err_diam_med",
+    "err_thin_frac",
 )
 
 
@@ -1578,6 +1585,7 @@ def evaluate_val116_morphology(
     return {
         "route_e": route_e,
         "morphology": morph_summary,
+        "quality_v3": morph_summary["quality_v3"],
         "per_sample": rows,
     }
 
@@ -2263,6 +2271,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "decoder_type": mmeta["decoder_type"],
                         "route_e": mres["route_e"],
                         "morphology": mres["morphology"],
+                        "quality_v3": mres["quality_v3"],
                     }
                     write_json(args.out / f"{name}_morph_per_sample.json", {"val": mres["per_sample"]})
 
@@ -2340,8 +2349,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             save_grid_panel(p_path, col_titles, grid_rows, cell=args.cell_size)
             d2_panels[sname] = str(p_path.resolve())
 
-    # Stratified paired bootstrap when >= 2 models ran morph
+    # Stratified paired bootstrap & v3 screening when >= 2 models ran morph
     bootstrap_results: dict[str, Any] = {}
+    v3_screening_results: dict[str, Any] = {}
     if "morph" in tasks and len(morph_rows_by_model) >= 2:
         names = list(morph_rows_by_model)
         base_name = args.baseline or names[0]
@@ -2367,7 +2377,20 @@ def main(argv: Sequence[str] | None = None) -> None:
                         n_resamples=args.bootstrap_resamples,
                         seed=args.seed,
                     )
+            v3_screening_results[pair_key] = evaluate_v3_screening(
+                morph_rows_by_model[cand_name],
+                morph_rows_by_model[base_name],
+                cand_route_e=morph_results[cand_name].get("route_e"),
+                base_route_e=morph_results[base_name].get("route_e"),
+                cand_d1=d1_results.get(cand_name),
+                base_d1=d1_results.get(base_name),
+                cand_d2=d2_results.get(cand_name),
+                base_d2=d2_results.get(base_name),
+                cand_d3=d3_results.get(cand_name),
+                base_d3=d3_results.get(base_name),
+            )
         write_json(args.out / "bootstrap_comparisons.json", bootstrap_results)
+        write_json(args.out / "v3_quality_screening.json", v3_screening_results)
 
     # 36-glyph fixed panel + paired blind evaluation + worst failures
     panel_artifacts: dict[str, Any] = {}
@@ -2420,6 +2443,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "d3": d3_results if d3_results else None,
         "morph": morph_results if morph_results else None,
         "bootstrap": bootstrap_results if bootstrap_results else None,
+        "v3_quality_screening": v3_screening_results if v3_screening_results else None,
         "panel_and_blind": panel_artifacts if panel_artifacts else None,
     }
     write_json(args.out / "v9_diag_summary.json", master_summary)
