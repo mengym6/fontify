@@ -1,15 +1,15 @@
 {
   "schema_version": "1.0",
-  "generated_at": "2026-12-16 18:34:53 UTC+8",
+  "generated_at": "2026-12-17 03:02:07 UTC+8",
   "google_account": "yimingmeng78@gmail.com",
   "root_folder_name": "Fontify_Archive",
   "root_folder_id": "1uRK4EVSPqUrVtjOGMDHES-aOwXQeTDD0",
   "root_folder_url": "https://drive.google.com/drive/folders/1uRK4EVSPqUrVtjOGMDHES-aOwXQeTDD0",
   "summary": {
-    "total_items": 74,
-    "total_source_files": 1329470,
-    "total_source_raw_bytes": 58447119329,
-    "total_cloud_bytes": 46318837100
+    "total_items": 77,
+    "total_source_files": 1329473,
+    "total_source_raw_bytes": 59808480165,
+    "total_cloud_bytes": 47680197936
   },
   "folders": {
     "": {
@@ -176,6 +176,22 @@
       "id": "1pLWXNZqj2sDgL2s1L3dAubRCwjV3dI0i",
       "url": "https://drive.google.com/drive/folders/1pLWXNZqj2sDgL2s1L3dAubRCwjV3dI0i"
     },
+    "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重": {
+      "id": "1phzEC7zz74oV5_Bi1IwTs9lEBzE_mt8-",
+      "url": "https://drive.google.com/drive/folders/1phzEC7zz74oV5_Bi1IwTs9lEBzE_mt8-"
+    },
+    "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/01_C1_P2_综合总冠": {
+      "id": "1CMSPFhf0CbbQP2N6w8x0903uUCDXQUc5",
+      "url": "https://drive.google.com/drive/folders/1CMSPFhf0CbbQP2N6w8x0903uUCDXQUc5"
+    },
+    "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/02_C3_P2_全能均衡王": {
+      "id": "1wliSpCac5hrdxGVJihbyvBtqEyyIDTHW",
+      "url": "https://drive.google.com/drive/folders/1wliSpCac5hrdxGVJihbyvBtqEyyIDTHW"
+    },
+    "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/03_C2_风格细笔王": {
+      "id": "1PSPoa3VpMoJfPlwwB38moap4_9C4X2Sd",
+      "url": "https://drive.google.com/drive/folders/1PSPoa3VpMoJfPlwwB38moap4_9C4X2Sd"
+    },
     "02_训练与评测数据集_datasets": {
       "id": "1cdshaj6-Qmw4Z3Msy0XxtEx6WdTn8Hl3",
       "url": "https://drive.google.com/drive/folders/1cdshaj6-Qmw4Z3Msy0XxtEx6WdTn8Hl3"
@@ -253,6 +269,42 @@
       "match": true,
       "elapsed_sec": 8.3,
       "checked_at": "2026-12-16 18:34:39 UTC+8"
+    },
+    {
+      "item_id": "model/v9/C1_P2_ep79",
+      "drive_file_id": "1eo-fsS8Pt1UfJJptEn8J5I92thJBHska",
+      "expected_sha256": "bf0dce84ee8d6629682b0924b6154c9df93bb1a89a1de96402a104fd100ae30e",
+      "downloaded_sha256": "bf0dce84ee8d6629682b0924b6154c9df93bb1a89a1de96402a104fd100ae30e",
+      "expected_md5": "47929f71a492edd65fe229b04a2ca500",
+      "downloaded_md5": "47929f71a492edd65fe229b04a2ca500",
+      "size_bytes": 453787116,
+      "match": true,
+      "elapsed_sec": 117.1,
+      "checked_at": "2026-12-17 01:49:57 UTC+8"
+    },
+    {
+      "item_id": "model/v9/C3_P2_ep79",
+      "drive_file_id": "1Lefx78buCEZpbxCVosx1HCnFYyMYqy6N",
+      "expected_sha256": "9632ea6b8a0c2734402e04ac1b50a277c00390233743ff193bbb8b275c485228",
+      "downloaded_sha256": "9632ea6b8a0c2734402e04ac1b50a277c00390233743ff193bbb8b275c485228",
+      "expected_md5": "508ea8cec3409d3372bd9d2b9be25dc4",
+      "downloaded_md5": "508ea8cec3409d3372bd9d2b9be25dc4",
+      "size_bytes": 453787052,
+      "match": true,
+      "elapsed_sec": 116.2,
+      "checked_at": "2026-12-17 03:00:41 UTC+8"
+    },
+    {
+      "item_id": "model/v9/C2_ep79",
+      "drive_file_id": "1d-NrWcA991dnPqbaRAYASFKJKF54ibmH",
+      "expected_sha256": "5bbbb821664635bc8d486e41efa4b482ee04ea78aa7fefc78773a4857ce7e2ae",
+      "downloaded_sha256": "5bbbb821664635bc8d486e41efa4b482ee04ea78aa7fefc78773a4857ce7e2ae",
+      "expected_md5": "e15179acead42ce4c9a13d7fb89ce099",
+      "downloaded_md5": "e15179acead42ce4c9a13d7fb89ce099",
+      "size_bytes": 453786668,
+      "match": true,
+      "elapsed_sec": 116.5,
+      "checked_at": "2026-12-17 02:34:17 UTC+8"
     }
   ],
   "redundant_skipped_and_cleaned": [
@@ -854,6 +906,66 @@
       "local_dir": "/Users/root1/Desktop/Fontify-main/vgg19",
       "restore_path": "/Users/root1/Desktop/Fontify-main/vgg19/vgg19-dcbb9e9d.pth",
       "verified_at": "2026-12-16 16:50:54 UTC+8"
+    },
+    {
+      "id": "model/v9/C1_P2_ep79",
+      "category": "01_生成器权重",
+      "title": "Fontify v9 终局头号综合总冠: C1_P2 (M0+D85+V1+P2, ep79)",
+      "description": "v9 终局头号综合总冠（M0+D85+V1[448x224]+P2，80ep/1300upd，no_leak_116：Macro-9 iou_shift16 0.4330 / all116 0.4461 / LPIPS 0.2209 / err_diam 0.2051 / err_skel 0.1252 / gen_thin 0.950% / D3 +0.0470 / D2 0.5907/0.5862，36/36 零丢画）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/01_C1_P2_综合总冠",
+      "cloud_name": "checkpoint-epoch-079.pth",
+      "cloud_path": "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/01_C1_P2_综合总冠/checkpoint-epoch-079.pth",
+      "drive_file_id": "1eo-fsS8Pt1UfJJptEn8J5I92thJBHska",
+      "drive_url": "https://drive.google.com/file/d/1eo-fsS8Pt1UfJJptEn8J5I92thJBHska/view?usp=drivesdk",
+      "size_bytes": 453787116,
+      "source_raw_bytes": 453787116,
+      "source_files_count": 1,
+      "sha256": "bf0dce84ee8d6629682b0924b6154c9df93bb1a89a1de96402a104fd100ae30e",
+      "md5": "47929f71a492edd65fe229b04a2ca500",
+      "local_dir": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C1_P2",
+      "restore_path": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C1_P2/checkpoint-epoch-079.pth",
+      "verified_at": "2026-12-17 01:49:57 UTC+8"
+    },
+    {
+      "id": "model/v9/C3_P2_ep79",
+      "category": "01_生成器权重",
+      "title": "Fontify v9 终局全能均衡亚军: C3_P2 (M0+D85+V0+P2, ep79)",
+      "description": "v9 终局全能均衡亚军（M0+D85+V0[224]+P2，80ep/1300upd，刷新 5 项 80ep 纪录：G_score 0.4776 / D3 +0.0501 / D2 US29 0.5896 / thin_recall 34.98% / epCov4 41.52%，4/4 过 floor+guard，36/36 零丢画）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/02_C3_P2_全能均衡王",
+      "cloud_name": "checkpoint-epoch-079.pth",
+      "cloud_path": "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/02_C3_P2_全能均衡王/checkpoint-epoch-079.pth",
+      "drive_file_id": "1Lefx78buCEZpbxCVosx1HCnFYyMYqy6N",
+      "drive_url": "https://drive.google.com/file/d/1Lefx78buCEZpbxCVosx1HCnFYyMYqy6N/view?usp=drivesdk",
+      "size_bytes": 453787052,
+      "source_raw_bytes": 453787052,
+      "source_files_count": 1,
+      "sha256": "9632ea6b8a0c2734402e04ac1b50a277c00390233743ff193bbb8b275c485228",
+      "md5": "508ea8cec3409d3372bd9d2b9be25dc4",
+      "local_dir": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C3_P2",
+      "restore_path": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C3_P2/checkpoint-epoch-079.pth",
+      "verified_at": "2026-12-17 03:00:41 UTC+8"
+    },
+    {
+      "id": "model/v9/C2_ep79",
+      "category": "01_生成器权重",
+      "title": "Fontify v9 终局风格细笔季军: C2 (C2_M0_D85_V2, ep79)",
+      "description": "v9 终局风格细笔季军（M0+D85+V2[split_224]，不叠 P2 规避丢画，80ep/1300upd：D1 83.93% [89/111, blkSim 0.2196] / bF@2 0.1475 / gen_thin 1.020% / S&W 59 / LPIPS 0.2214，36/36 零丢画）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/03_C2_风格细笔王",
+      "cloud_name": "checkpoint-epoch-079.pth",
+      "cloud_path": "01_生成器权重_models/05_v9泛化与生成质量_三强终局权重/03_C2_风格细笔王/checkpoint-epoch-079.pth",
+      "drive_file_id": "1d-NrWcA991dnPqbaRAYASFKJKF54ibmH",
+      "drive_url": "https://drive.google.com/file/d/1d-NrWcA991dnPqbaRAYASFKJKF54ibmH/view?usp=drivesdk",
+      "size_bytes": 453786668,
+      "source_raw_bytes": 453786668,
+      "source_files_count": 1,
+      "sha256": "5bbbb821664635bc8d486e41efa4b482ee04ea78aa7fefc78773a4857ce7e2ae",
+      "md5": "e15179acead42ce4c9a13d7fb89ce099",
+      "local_dir": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C2_M0_D85_V2",
+      "restore_path": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C2_M0_D85_V2/checkpoint-epoch-079.pth",
+      "verified_at": "2026-12-17 02:34:17 UTC+8"
     },
     {
       "id": "dataset/runb_reviewed",
