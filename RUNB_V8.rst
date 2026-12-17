@@ -1,9 +1,29 @@
-Run B v8 / v8-cont50 最终版
-=============================
+Run B v8 最终版（主锚点：v8-130-best）
+======================================
 
-2026-12-08 用户确认 ``v8-cont50 ep49`` 为 Run B 新主锚点（取代 ``v8 ep79``），并于同日 18:38 确认将其**定版为 Run B 最终版**，后续 v9 困难样本探索实验全部终止。本文件记录两段训练的完整配方、权重身份与验收口径，复现时按此执行；协议与损失细节见 ``RUNB_V7.rst``，数据见 ``RUNB_DATA.rst``。
+2026-12-17 用户正式确认将 ``v8-130-best``（``v8_w304_cont50_ep49``）晋升为 Run B v8 新一代 **130ep 最终主锚点**（取代旧 ``v8-cont50 ep49``），不重复重评。原 ``v8 ep79`` 与 ``v8-cont50 ep49`` 保留为历史锚点与核心 8 组单因子消融基线。协议与损失细节见 ``RUNB_V7.rst``，统一审核数据见 ``RUNB_DATA.rst``，云端一键拉回见 ``CLOUD_ARCHIVE_MAP.md``。
 
-v9 探索（未采纳）：``d3180534`` / ``cb2d11a5`` 新增的末端细节损失、在线难样本重加权与墨迹尺寸/倾斜损失均默认关闭，关闭时目标函数与 ``a9a7293e`` 一致，不影响本最终版的复现。
+当前主锚点：v8-130-best（v8_w304_cont50_ep49）
+----------------------------------------------
+
+* **权重身份**：``v8_w304_cont50_ep49.pth``（433 MB，``epoch=49``，累计 130 轮），SHA-256 ``10e9b4a92c7204199a4aab5a2f9c30cae07d70824ce5db1fe4816615a35ad6e6``。
+  * 服务器路径：``/root/autodl-tmp/fontify-stroke-v7/models/fontify-stroke-v8-w304-cont50/checkpoint-best-val-l1.pth``
+  * 云端归档：Google Drive ``Fontify_Archive`` 条目 ``model/v8_130_best``（本机执行 ``python3 tools/restore_from_gdrive.py --get model/v8_130_best`` 一键拉回）
+  * 桌面交付包：``~/Desktop/v8-130-best/``（含 229 对生成图、对比图、9 书家展示图与 ``metrics_summary.json``）；项目核验档案：``codex_help/v8_w304_cont50/``；项目验收图：``outputs/v8_130_best_eval/``。
+* **两段配方（2× RTX 4090 DDP，``batch_size=2``，有效批 64，``ProgressiveDecoder``，``mode_cycle=full40``）**：
+  1. 80ep 起点（``w3_04_cur07_histy ep079``，SHA-256 ``a9f283a7b9a4877f...``，云端条目 ``model/hpo/w3_04_cur07_histy``）：由无先验损失权重搜索（Scratch-HPO）从原 ``checkpoint-14.pth`` 起训 80 轮定版。
+  2. 50ep 稳健续训（``2026-12-14 11:02:55 → 13:28:47``，``codex/runb @ e6c3a620``，exit=0）：``--init-from w3_04_cur07_histy/checkpoint-epoch-079.pth --epochs 50 --lr 2.0e-4 --warmup-epochs 3 --min-lr 1e-5 --weight-decay 0.1 --layer-decay 0.8 --clip-grad 3.0 --seed 0``，原配 8 项损失权重 ``rgb=1.0 / style=10.0 / edge=6.0(smooth_ms) / bf=0.30(ex=2.0, mi=4.5, weights_v3_ep30) / skeleton=0.55 / content=0.15 / tolerance=1.2 / adv=0.04(adv_start=1, ramp=2, disc_start=0, disc_lr=1e-4, disc_accum=4)``。
+* **固定 229 对 448px 验收结果（9/9 书家全胜旧 ``v8-cont50``）**：
+  * ``IoU@0.5 = 0.6266 (+0.0134)``、``Macro9 = 0.6447 (+0.0126)``、``bF@2 = 0.4446 (+0.0125)``、``sk<8 = 0.4880 (+4.16pp)``
+  * ``MAE = 0.0915 (-0.0030)``、``LPIPS_VGG = 0.1508 (-0.0025)``、``PSNR = 12.58 dB (+0.23 dB)``、``SSIM = 0.8247 (+0.0034)``
+  * ``mid_gray = 0.82%``、``BF_match = 96.10% (漏阶段 105)``、``inkR = 1.0089``；零泄漏 ``lockbox(81) IoU = 0.6783 / Macro9 = 0.6999``。
+
+历史主锚点（旧版手工权重）：v8 / v8-cont50
+------------------------------------------
+
+2026-12-08 原定版主锚点，现保留为历史基线与核心 8 组单因子消融对照组。
+
+v9 探索（未采纳）：``d3180534`` / ``cb2d11a5`` 新增的末端细节损失、在线难样本重加权与墨迹尺寸/倾斜损失均默认关闭，关闭时目标函数与 ``a9a7293e`` 一致，不影响复现。
 
 权重身份
 --------
