@@ -1,15 +1,15 @@
 {
   "schema_version": "1.0",
-  "generated_at": "2026-12-17 03:02:07 UTC+8",
+  "generated_at": "2026-12-18 11:18:53 UTC+8",
   "google_account": "yimingmeng78@gmail.com",
   "root_folder_name": "Fontify_Archive",
   "root_folder_id": "1uRK4EVSPqUrVtjOGMDHES-aOwXQeTDD0",
   "root_folder_url": "https://drive.google.com/drive/folders/1uRK4EVSPqUrVtjOGMDHES-aOwXQeTDD0",
   "summary": {
-    "total_items": 77,
-    "total_source_files": 1329473,
-    "total_source_raw_bytes": 59808480165,
-    "total_cloud_bytes": 47680197936
+    "total_items": 87,
+    "total_source_files": 1329483,
+    "total_source_raw_bytes": 64674004045,
+    "total_cloud_bytes": 52545721816
   },
   "folders": {
     "": {
@@ -247,6 +247,42 @@
     "05_早期论文与实验大仓_calliphase": {
       "id": "1LyUz9IG9mn0U4DiBdNzvd4_rXtXbnuYD",
       "url": "https://drive.google.com/drive/folders/1LyUz9IG9mn0U4DiBdNzvd4_rXtXbnuYD"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组": {
+      "id": "1kqQgjuPSMq_R07eJJqeuCdwOR-nZAxRR",
+      "url": "https://drive.google.com/drive/folders/1kqQgjuPSMq_R07eJJqeuCdwOR-nZAxRR"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/A2_no_local_bf": {
+      "id": "1grxnkPL6G5EoVqjTZXgxx4nFG2ovODQo",
+      "url": "https://drive.google.com/drive/folders/1grxnkPL6G5EoVqjTZXgxx4nFG2ovODQo"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/A3_no_skeleton": {
+      "id": "1EzO-yymfrkkTf1yQsF6kATTHy8ev0WEB",
+      "url": "https://drive.google.com/drive/folders/1EzO-yymfrkkTf1yQsF6kATTHy8ev0WEB"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/A5_no_tolerance": {
+      "id": "1WNDqk1myNvG4yyTl7cDn4GeIUhSIGK8I",
+      "url": "https://drive.google.com/drive/folders/1WNDqk1myNvG4yyTl7cDn4GeIUhSIGK8I"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/A6_no_gan": {
+      "id": "1fUuE5icDvdqmD7t_ch7_A_giVjsOJk3M",
+      "url": "https://drive.google.com/drive/folders/1fUuE5icDvdqmD7t_ch7_A_giVjsOJk3M"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/B1_gt_static_bf": {
+      "id": "1j5cQJRg9Kb_lSzqzBB7fEqoH-H6sdAyO",
+      "url": "https://drive.google.com/drive/folders/1j5cQJRg9Kb_lSzqzBB7fEqoH-H6sdAyO"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/B2_sym_local_bf": {
+      "id": "1IWce-loDpkj6DApOH94nDs99FmnTMDjd",
+      "url": "https://drive.google.com/drive/folders/1IWce-loDpkj6DApOH94nDs99FmnTMDjd"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/B4_no_bf_no_skel": {
+      "id": "1-mN99Uv9KWNSH8Lp24l8Z1ga9MJCR0wk",
+      "url": "https://drive.google.com/drive/folders/1-mN99Uv9KWNSH8Lp24l8Z1ga9MJCR0wk"
+    },
+    "01_生成器权重_models/06_v8核心消融_130ep_8组/C1_linear_decoder": {
+      "id": "1P-vN6P8zCqXNUM9NYDe7Whv9N_zcrf4N",
+      "url": "https://drive.google.com/drive/folders/1P-vN6P8zCqXNUM9NYDe7Whv9N_zcrf4N"
     }
   },
   "roundtrip_checks": [
@@ -966,6 +1002,196 @@
       "local_dir": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C2_M0_D85_V2",
       "restore_path": "/Users/root1/Desktop/Fontify-v8-gen/models/v9_top3_weights/C2_M0_D85_V2/checkpoint-epoch-079.pth",
       "verified_at": "2026-12-17 02:34:17 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/A2_no_local_bf",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: A2_no_local_bf (best, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（去 Local BF 教师监督，Stage-2 ep49，229 对：SSIM 0.8175 / PSNR 11.94 dB / LPIPS 0.1571 / MAE 0.0966 / FID 71.54 / IoU 0.5980）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/A2_no_local_bf",
+      "cloud_name": "A2_no_local_bf_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/A2_no_local_bf/A2_no_local_bf_130ep_best.pth",
+      "drive_file_id": "1srEf_o17fCRJX9Ckp5XcCOO4ffOYvAYu",
+      "drive_url": "https://drive.google.com/file/d/1srEf_o17fCRJX9Ckp5XcCOO4ffOYvAYu/view?usp=drivesdk",
+      "size_bytes": 453786776,
+      "source_raw_bytes": 453786776,
+      "source_files_count": 1,
+      "sha256": "7ad35347a9b0a67a7474763bef3ec918267074d221268283df45c90d216e47c3",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A2_no_local_bf",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A2_no_local_bf/A2_no_local_bf_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/A3_no_skeleton",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: A3_no_skeleton (best, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（去 Skeleton，Stage-2 ep49，229 对：SSIM 0.8188 / PSNR 11.98 dB / LPIPS 0.1575 / MAE 0.0958 / FID 72.42 / IoU 0.5985）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/A3_no_skeleton",
+      "cloud_name": "A3_no_skeleton_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/A3_no_skeleton/A3_no_skeleton_130ep_best.pth",
+      "drive_file_id": "10cnSCLsz622zw3_12EFOshOTxmDMTA53",
+      "drive_url": "https://drive.google.com/file/d/10cnSCLsz622zw3_12EFOshOTxmDMTA53/view?usp=drivesdk",
+      "size_bytes": 453786776,
+      "source_raw_bytes": 453786776,
+      "source_files_count": 1,
+      "sha256": "249061104c5ad46dd56502ada8219bac8dd75f8893880addbdf3197a1c6cef1c",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A3_no_skeleton",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A3_no_skeleton/A3_no_skeleton_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/A5_no_tolerance",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: A5_no_tolerance (best, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（去 Tolerance，Stage-2 ep49，229 对：SSIM 0.8202 / PSNR 12.28 dB / LPIPS 0.1542 / MAE 0.0952 / FID 70.68 / IoU 0.6120）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/A5_no_tolerance",
+      "cloud_name": "A5_no_tolerance_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/A5_no_tolerance/A5_no_tolerance_130ep_best.pth",
+      "drive_file_id": "12ipA_CAjuY4OEGHT0vitanUPvAHH8IHi",
+      "drive_url": "https://drive.google.com/file/d/12ipA_CAjuY4OEGHT0vitanUPvAHH8IHi/view?usp=drivesdk",
+      "size_bytes": 453786776,
+      "source_raw_bytes": 453786776,
+      "source_files_count": 1,
+      "sha256": "ec881f3314fa834c9c94db15a8207f26b8552dd18330394d84a9a57d4b8faa81",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A5_no_tolerance",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A5_no_tolerance/A5_no_tolerance_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/A6_no_gan",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: A6_no_gan (best, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（去 PatchGAN，Stage-2 ep49，229 对：SSIM 0.8192 / PSNR 12.40 dB / LPIPS 0.1582 / MAE 0.0953 / FID 74.63 / IoU 0.6108）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/A6_no_gan",
+      "cloud_name": "A6_no_gan_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/A6_no_gan/A6_no_gan_130ep_best.pth",
+      "drive_file_id": "1YTDgM-yu4_yVjrN10advV3L2jWqZjXsJ",
+      "drive_url": "https://drive.google.com/file/d/1YTDgM-yu4_yVjrN10advV3L2jWqZjXsJ/view?usp=drivesdk",
+      "size_bytes": 453786776,
+      "source_raw_bytes": 453786776,
+      "source_files_count": 1,
+      "sha256": "1244aa94d53970ac5b7aad08ed96053c66616bfb54000ebb8ab6da4e5e07d0ab",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A6_no_gan",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/A6_no_gan/A6_no_gan_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/B1_gt_static_bf",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: B1_gt_static_bf (best, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（静态教师监督，Stage-2 ep49，229 对：SSIM 0.8215 / PSNR 12.44 dB / LPIPS 0.1524 / MAE 0.0945 / FID 71.48 / IoU 0.6243）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/B1_gt_static_bf",
+      "cloud_name": "B1_gt_static_bf_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/B1_gt_static_bf/B1_gt_static_bf_130ep_best.pth",
+      "drive_file_id": "1vq3RBLOqxlpvEgsJEeELjcW9jrJZt-YN",
+      "drive_url": "https://drive.google.com/file/d/1vq3RBLOqxlpvEgsJEeELjcW9jrJZt-YN/view?usp=drivesdk",
+      "size_bytes": 453786840,
+      "source_raw_bytes": 453786840,
+      "source_files_count": 1,
+      "sha256": "bae1a2c8e1da464f18d8b550bd3f5617da11178d8ca21090d2c509c80a112154",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B1_gt_static_bf",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B1_gt_static_bf/B1_gt_static_bf_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/B2_sym_local_bf",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: B2_sym_local_bf (best, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（Local BF 多墨少墨对称，Stage-2 ep49，229 对：SSIM 0.8218 / PSNR 12.28 dB / LPIPS 0.1536 / MAE 0.0938 / FID 71.11 / IoU 0.6122）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/B2_sym_local_bf",
+      "cloud_name": "B2_sym_local_bf_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/B2_sym_local_bf/B2_sym_local_bf_130ep_best.pth",
+      "drive_file_id": "1pnPdPQzPVNm32LQuU5CjTWhrkK5XzCrc",
+      "drive_url": "https://drive.google.com/file/d/1pnPdPQzPVNm32LQuU5CjTWhrkK5XzCrc/view?usp=drivesdk",
+      "size_bytes": 453786776,
+      "source_raw_bytes": 453786776,
+      "source_files_count": 1,
+      "sha256": "91ff4cd7bc126b95e384fd6ba2a961e7bf92a68400b33b394249008867626b9e",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B2_sym_local_bf",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B2_sym_local_bf/B2_sym_local_bf_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/B4_no_bf_no_skel",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: B4_no_bf_no_skel (best, ep47)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（双关 BF+Skel (best ep47)，Stage-2 ep47，229 对：SSIM 0.8140 / PSNR 11.54 dB / LPIPS 0.1619 / MAE 0.0992 / FID 73.57 / IoU 0.5762）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/B4_no_bf_no_skel",
+      "cloud_name": "B4_no_bf_no_skel_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/B4_no_bf_no_skel/B4_no_bf_no_skel_130ep_best.pth",
+      "drive_file_id": "1nLMoWfHbW-Mw0kp_8yhgHhRdAyyc1fuf",
+      "drive_url": "https://drive.google.com/file/d/1nLMoWfHbW-Mw0kp_8yhgHhRdAyyc1fuf/view?usp=drivesdk",
+      "size_bytes": 453786776,
+      "source_raw_bytes": 453786776,
+      "source_files_count": 1,
+      "sha256": "4036e086896226ed126c8a9f52b747662ceb0dd49dd93e2bd90d93da716e9825",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B4_no_bf_no_skel",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B4_no_bf_no_skel/B4_no_bf_no_skel_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/B4_no_bf_no_skel_ep49",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: B4_no_bf_no_skel (ep49, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（双关 BF+Skel (末轮 ep49)，Stage-2 ep49，229 对：SSIM 0.8138 / PSNR 11.55 dB / LPIPS 0.1620 / MAE 0.0993 / FID 73.27 / IoU 0.5775）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/B4_no_bf_no_skel",
+      "cloud_name": "B4_no_bf_no_skel_130ep_ep49.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/B4_no_bf_no_skel/B4_no_bf_no_skel_130ep_ep49.pth",
+      "drive_file_id": "1-oIXSxPyFy3ogmMG4HE5xldTDkRBEg1F",
+      "drive_url": "https://drive.google.com/file/d/1-oIXSxPyFy3ogmMG4HE5xldTDkRBEg1F/view?usp=drivesdk",
+      "size_bytes": 453786156,
+      "source_raw_bytes": 453786156,
+      "source_files_count": 1,
+      "sha256": "7ced1eff278d76e12b5bd5f1f9e33a73b68a6a07a7f5ca2adf9dfccf398d5617",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B4_no_bf_no_skel",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/B4_no_bf_no_skel/B4_no_bf_no_skel_130ep_ep49.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/C1_linear_decoder",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: C1_linear_decoder (best, ep48)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（线性解码头 (best ep48)，Stage-2 ep48，229 对：SSIM 0.8198 / PSNR 12.23 dB / LPIPS 0.1562 / MAE 0.0948 / FID 68.90 / IoU 0.6125）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/C1_linear_decoder",
+      "cloud_name": "C1_linear_decoder_130ep_best.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/C1_linear_decoder/C1_linear_decoder_130ep_best.pth",
+      "drive_file_id": "1ahVl_KCNTcJAzeIF7wo9iEHpv73mAi4j",
+      "drive_url": "https://drive.google.com/file/d/1ahVl_KCNTcJAzeIF7wo9iEHpv73mAi4j/view?usp=drivesdk",
+      "size_bytes": 617615374,
+      "source_raw_bytes": 617615374,
+      "source_files_count": 1,
+      "sha256": "f21fbf5233bef0c63414fa4530ace96c15725dfe801844fbd4bc84d174a03179",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/C1_linear_decoder",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/C1_linear_decoder/C1_linear_decoder_130ep_best.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
+    },
+    {
+      "id": "model/ablation_130ep/C1_linear_decoder_ep49",
+      "category": "01_生成器权重",
+      "title": "v8 核心消融 130ep: C1_linear_decoder (ep49, ep49)",
+      "description": "Run B v8 核心 8 组 130ep（80+50 续训）同预算消融权重（线性解码头 (末轮 ep49)，Stage-2 ep49，229 对：SSIM 0.8199 / PSNR 12.23 dB / LPIPS 0.1562 / MAE 0.0947 / FID 69.06 / IoU 0.6128）。",
+      "mode": "file",
+      "cloud_dir": "01_生成器权重_models/06_v8核心消融_130ep_8组/C1_linear_decoder",
+      "cloud_name": "C1_linear_decoder_130ep_ep49.pth",
+      "cloud_path": "01_生成器权重_models/06_v8核心消融_130ep_8组/C1_linear_decoder/C1_linear_decoder_130ep_ep49.pth",
+      "drive_file_id": "1j6ibMXlO1Cdtt7tweFO0vtdnlsD2FvcC",
+      "drive_url": "https://drive.google.com/file/d/1j6ibMXlO1Cdtt7tweFO0vtdnlsD2FvcC/view?usp=drivesdk",
+      "size_bytes": 617614854,
+      "source_raw_bytes": 617614854,
+      "source_files_count": 1,
+      "sha256": "e907b4829e8ba01fe0cbc5c421bfd1b5dcf533fa72c99a130e9035bc9606988b",
+      "local_dir": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/C1_linear_decoder",
+      "restore_path": "/Users/root1/Desktop/Fontify-main/models/v8-ablation-130ep/C1_linear_decoder/C1_linear_decoder_130ep_ep49.pth",
+      "verified_at": "2026-12-18 11:18:53 UTC+8"
     },
     {
       "id": "dataset/runb_reviewed",
