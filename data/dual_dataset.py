@@ -82,6 +82,9 @@ class DualDataset(Dataset):
         verify_sources=True,
         stroke_references=False,
         pixel_masking=False,
+        bf_unmasked_top=False,
+        bf_mask_policy="fixed",
+        bf_target_ink_ratio=0.65,
     ):
         self.stroke_references = stroke_references
         self.root = Path(root)
@@ -94,6 +97,15 @@ class DualDataset(Dataset):
         self.jieti_pool, self.jieti_valid_ink = jieti_pool, jieti_valid_ink
         self.crop_scale, self.crop_ratio = crop_scale, crop_ratio
         self.pixel_masking = bool(pixel_masking)
+        self.bf_unmasked_top = bool(bf_unmasked_top)
+        if bf_mask_policy not in ("fixed", "dynamic_ink"):
+            raise ValueError(f"Unknown bf_mask_policy: {bf_mask_policy!r}")
+        self.bf_mask_policy = str(bf_mask_policy)
+        self.bf_target_ink_ratio = float(bf_target_ink_ratio)
+        if not (0.0 < self.bf_target_ink_ratio < 1.0):
+            raise ValueError(
+                f"bf_target_ink_ratio must be in (0, 1), got {self.bf_target_ink_ratio}"
+            )
         if image_size != 448 or patch_size != 16:
             raise ValueError("Run B requires 448-square images and 16-pixel patches")
         if num_mask_annotations_bf < 1:
@@ -155,6 +167,7 @@ class DualDataset(Dataset):
         )
         self.native_geometry = cache_native_geometry(self._cache_metadata)
         relevant = self.pairs + list((self._fixed_pairs or {}).values())
+        self.bf_max_regions = int(self.num_mask_annotations_bf)
         if any(pair["has_bf"] for pair in relevant):
             from util.bf_geometry import AUDIT_SCHEMA
 
@@ -172,6 +185,9 @@ class DualDataset(Dataset):
                 if (entry.get("mask_path") != pair["bf_semantic_mask_path"]
                         or entry.get("native_geometry") != self.native_geometry):
                     raise ValueError("BF geometry audit does not cover this target")
+                ann_ids = entry.get("annotation_ids", ())
+                if len(ann_ids) > self.bf_max_regions:
+                    self.bf_max_regions = len(ann_ids)
         if sha256_file(cache_index_path) != self._cache_metadata["index_sha256"]:
             raise ValueError("Instance cache index hash mismatch")
         input_hashes = set(self._cache_metadata["input_sha256"].values())
@@ -236,13 +252,28 @@ class DualDataset(Dataset):
             )
         return image
 
-    def _bf_mask(self, pair, *, with_selection=False):
+    def _load_bf_layers(self, pair, *, with_ids=False):
         path = self.root / pair["bf_semantic_mask_path"]
         layers = np.load(path, allow_pickle=False)
         if layers.ndim != 3 or layers.shape[1:] != (self.image_size, self.image_size):
             raise ValueError(f"BF mask geometry mismatch: {path}: {layers.shape}")
         if layers.shape[0] == 0:
             raise ValueError(f"BF semantic source has no layers: {path}")
+        if not with_ids:
+            return layers
+        ids = self._cache_metadata["bf_coordinate_audit"]["records"][pair["target_path"]]["annotation_ids"]
+        if len(ids) != len(layers):
+            raise ValueError(f"Invalid BF layer/annotation mapping: {path}")
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"Repeated BF annotation ID: {path}")
+        return layers, list(ids)
+
+    def _bf_mask(self, pair, *, with_selection=False):
+        path = self.root / pair["bf_semantic_mask_path"]
+        if with_selection:
+            layers, ids = self._load_bf_layers(pair, with_ids=True)
+        else:
+            layers = self._load_bf_layers(pair, with_ids=False)
         selected = random.sample(
             range(len(layers)), min(self.num_mask_annotations_bf, len(layers))
         )
@@ -250,9 +281,7 @@ class DualDataset(Dataset):
         merged = drawn.any(axis=0).astype(np.uint8)
         if not with_selection:
             return merged
-        # The cache seals the native COCO annotation ID for each NPY layer.
-        ids = self._cache_metadata["bf_coordinate_audit"]["records"][pair["target_path"]]["annotation_ids"]
-        if len(ids) != len(layers) or not drawn.reshape(len(selected), -1).any(1).all():
+        if not drawn.reshape(len(selected), -1).any(1).all():
             raise ValueError(f"Invalid BF layer/annotation mapping: {path}")
         selected_ids = [ids[j] for j in selected]
         if len(set(selected_ids)) != len(selected):
@@ -365,6 +394,9 @@ class DualDataset(Dataset):
                 mask[grid:] = 1
             elif bottom["has_bf"]:
                 mask = self._semantic_mask(upper[2], lower[2])
+                if self.bf_unmasked_top:
+                    mask = mask.copy()
+                    mask[: mask.shape[0] // 2] = 0
             else:
                 mask = self._random_mask()
             expected = (

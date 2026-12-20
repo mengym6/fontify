@@ -8,7 +8,7 @@ from PIL import Image
 from tensorboard.compat.proto.summary_pb2 import Summary
 from torch.utils.tensorboard import SummaryWriter
 
-PARTS = ("RGB", "VGG Style", "Edge", "Local BF", "Skeleton", "Content", "Tolerance", "Adversarial", "Terminal", "Spread")
+PARTS = ("RGB", "VGG Style", "Edge", "Local BF", "Skeleton", "Content", "Tolerance", "Adversarial", "Terminal", "Spread", "Dice")
 TRAIN_SLOTS = 128
 TRAIN_TAG = "train_samples/sample"
 HISTORICAL_L1 = "historical/L1"
@@ -20,6 +20,7 @@ EXTRA_VAL_SCALARS = (
     ("BF_match_rate", "val/BF_match_rate"),
     ("ink_ratio", "val/ink_ratio"),
     ("mid_gray", "val/mid_gray"),
+    ("G_score", "val/G_score"),
 )
 
 
@@ -86,6 +87,9 @@ class Dashboard:
         for key, tag in EXTRA_VAL_SCALARS:
             if key in report["validation"]:
                 p.add_scalar(tag, report["validation"][key], epoch)
+        ema_val = report.get("ema_validation")
+        if isinstance(ema_val, dict) and "G_score" in ema_val:
+            p.add_scalar("val/G_score_ema", ema_val["G_score"], epoch)
         for k, writer in self.series.items():
             if report["train_components"] is not None:
                 writer.add_scalar("train/components", report["train_components"][k], epoch)

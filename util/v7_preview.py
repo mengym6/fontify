@@ -44,12 +44,13 @@ def card(batch, i, pred, domains, patch_size, *, caption="", large=False):
     def rgb(x):
         return np.rint(255 * rgb01(x[i : i + 1])[0].permute(1, 2, 0).cpu().numpy()).astype(np.uint8)
 
-    image, gt, gen = rgb(batch["image"]), rgb(batch["target"]), rgb(pred)
+    image, gt, raw_gen = rgb(batch["image"]), rgb(batch["target"]), rgb(pred)
     area = (
         pixel_domain(batch["mask"][i : i + 1], batch["target"][i : i + 1], patch_size)[0, 0]
         .cpu()
         .numpy()
     )
+    gen = np.where(area[..., None], raw_gen, gt)
     masked = gt.copy()
     masked[area] = (125, 145, 162)
     mode = batch.get("mode", ["FULL"] * len(pred))[i]
@@ -85,7 +86,10 @@ def card(batch, i, pred, domains, patch_size, *, caption="", large=False):
     label((margin, 3), f"{caption}{mode}   |   {ref}  /  {glyph}{component}", 20, "white")
     pct = 100 * area[len(gt) // 2 :].mean()
     if mode == "BF" and "bf_selected_ids" in batch:
-        selected = (batch["bf_selected_ids"][i] >= 0).sum(1).tolist()
+        if "bf_selected_lengths" in batch:
+            selected = batch["bf_selected_lengths"][i].tolist()
+        else:
+            selected = (batch["bf_selected_ids"][i] >= 0).sum(1).tolist()
         available = batch["bf_available"][i].tolist()
         metadata = (
             f"{author} {identity}   |   BF regions  ref {selected[0]}/{available[0]}, "

@@ -137,8 +137,8 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     args.output = tmp_path / "resumed"
     original = train.checkpoint
 
-    def interrupt(*a):
-        original(*a)
+    def interrupt(*a, **kw):
+        original(*a, **kw)
         if a[4].cursor == 64 and a[4].epoch == 0:
             raise InterruptedError("simulated stop after a committed optimizer step")
 
@@ -177,7 +177,7 @@ def test_training_state_roundtrip_after_mid_epoch_interrupt_and_exact_tb_tags(
     directory = args.output / DASHBOARD
     tb = EventAccumulator(str(directory), size_guidance={"images": 0}).Reload()
     expected_scalars = {"train/total", "val/total", HISTORICAL_L1} | {
-        tag for _, tag in EXTRA_VAL_SCALARS
+        tag for key, tag in EXTRA_VAL_SCALARS if key in right["validation"]
     }
     assert set(tb.Tags()["scalars"]) == expected_scalars
     assert set(tb.Tags()["images"]) == {TRAIN_TAG, "epoch:000/validation", "epoch:001/validation"}

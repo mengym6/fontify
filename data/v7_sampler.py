@@ -6,15 +6,101 @@ import hashlib
 import json
 import math
 import random
-from typing import NamedTuple
 
 
-class Draw(NamedTuple):
-    index: int
-    mode: str
-    seed: int
-    win_mode_count: int = 0
-    win_bf_active_count: int = 0
+class Draw(tuple):
+    """Single planned draw; stays a 5-tuple when ref is dynamic (legacy parity) and expands
+    to a 7-tuple when explicit `ref_index` / `ref_id` is pre-assigned."""
+
+    _fields = (
+        "index",
+        "mode",
+        "seed",
+        "win_mode_count",
+        "win_bf_active_count",
+        "ref_index",
+        "ref_id",
+    )
+
+    def __new__(
+        cls,
+        index,
+        mode,
+        seed,
+        win_mode_count=0,
+        win_bf_active_count=0,
+        ref_index=None,
+        ref_id=None,
+    ):
+        if ref_index is None and ref_id is None:
+            return super().__new__(cls, (index, mode, seed, win_mode_count, win_bf_active_count))
+        return super().__new__(
+            cls, (index, mode, seed, win_mode_count, win_bf_active_count, ref_index, ref_id)
+        )
+
+    def __getnewargs__(self):
+        return tuple(self)
+
+    @property
+    def index(self):
+        return self[0]
+
+    @property
+    def mode(self):
+        return self[1]
+
+    @property
+    def seed(self):
+        return self[2]
+
+    @property
+    def win_mode_count(self):
+        return self[3]
+
+    @property
+    def win_bf_active_count(self):
+        return self[4]
+
+    @property
+    def ref_index(self):
+        return self[5] if len(self) >= 6 else None
+
+    @property
+    def ref_id(self):
+        return self[6] if len(self) >= 7 else None
+
+    def _asdict(self):
+        return {
+            "index": self.index,
+            "mode": self.mode,
+            "seed": self.seed,
+            "win_mode_count": self.win_mode_count,
+            "win_bf_active_count": self.win_bf_active_count,
+            "ref_index": self.ref_index,
+            "ref_id": self.ref_id,
+        }
+
+    def _replace(self, **kwargs):
+        data = self._asdict()
+        for k, v in kwargs.items():
+            if k not in data:
+                raise ValueError(f"Got unexpected field names: {k!r}")
+            data[k] = v
+        return Draw(**data)
+
+    def __repr__(self):
+        if self.ref_index is None and self.ref_id is None:
+            return (
+                f"Draw(index={self.index!r}, mode={self.mode!r}, seed={self.seed!r}, "
+                f"win_mode_count={self.win_mode_count!r}, "
+                f"win_bf_active_count={self.win_bf_active_count!r})"
+            )
+        return (
+            f"Draw(index={self.index!r}, mode={self.mode!r}, seed={self.seed!r}, "
+            f"win_mode_count={self.win_mode_count!r}, "
+            f"win_bf_active_count={self.win_bf_active_count!r}, "
+            f"ref_index={self.ref_index!r}, ref_id={self.ref_id!r})"
+        )
 
 
 MODES = ("BF", "JT", "FULL")
@@ -22,6 +108,22 @@ SUBPOOLS = ("BF", "FULL", "JT_DUAL", "JT_ONLY")
 DEFAULT_MODE_CYCLE = ("BF", "BF", "JT", "BF", "BF", "BF", "FULL", "BF", "JT", "BF")
 DEFAULT_MODE_RATIOS = tuple(DEFAULT_MODE_CYCLE.count(m) / len(DEFAULT_MODE_CYCLE) for m in MODES)
 SAMPLER_VERSION = 2
+
+
+def is_mode_eligible(record, mode, allow_jt_only_full=False):
+    """Shared CalliPhase mode eligibility predicate used by samplers and datasets.
+
+    - BF: requires `has_bf`
+    - JT: requires `has_jt`
+    - FULL: all records when `allow_jt_only_full=True` (B1+: 1,040), else `has_bf` (B0: 846)
+    """
+    if mode == "BF":
+        return bool(record.get("has_bf", False))
+    if mode == "JT":
+        return bool(record.get("has_jt", False))
+    if mode == "FULL":
+        return True if allow_jt_only_full else bool(record.get("has_bf", False))
+    return False
 
 
 def _validate_mode_cycle(cycle):
@@ -70,6 +172,7 @@ class ModeSampler:
         update_size=64,
         author_balance_power=0.0,
         sampler_mode="v2",
+        allow_jt_only_full=False,
     ):
         self.rows = records
         self.ids = [r["record_id"] for r in records]
@@ -91,9 +194,14 @@ class ModeSampler:
         if sampler_mode not in ("v2", "naive_random"):
             raise ValueError(f"unknown sampler mode: {sampler_mode}")
         self.sampler_mode = sampler_mode
+        self.allow_jt_only_full = bool(allow_jt_only_full)
         self.mode_ratios = tuple(self.mode_cycle.count(m) / len(self.mode_cycle) for m in MODES)
         self.pools = {
-            m: [i for i, r in enumerate(records) if r["has_jt" if m == "JT" else "has_bf"]]
+            m: [
+                i
+                for i, r in enumerate(records)
+                if is_mode_eligible(r, m, allow_jt_only_full=self.allow_jt_only_full)
+            ]
             for m in MODES
         }
         if not all(self.pools[m] for m in self.mode_cycle):
@@ -128,6 +236,8 @@ class ModeSampler:
             signature["author_balance_power"] = self.author_balance_power
         if self.sampler_mode != "v2":
             signature["sampler_mode"] = self.sampler_mode
+        if self.allow_jt_only_full:
+            signature["allow_jt_only_full"] = True
         self.identity = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
         self.rng = random.Random(seed)
         self.queues = {sp: [] for sp in SUBPOOLS}
@@ -212,7 +322,8 @@ class ModeSampler:
             if size != len(self.plan):
                 raise ValueError("cannot resize an existing epoch")
             return
-        if epoch != self.epoch + 1 or self.cursor != len(self.plan) or size < 1:
+        first_start = self.epoch == -1 and self.cursor == 0 and not self.plan and epoch >= 0
+        if (not first_start and epoch != self.epoch + 1) or self.cursor != len(self.plan) or size < 1:
             raise ValueError("finish the current epoch before advancing")
         mb = self.microbatch_size
         if size % mb:
@@ -245,37 +356,42 @@ class ModeSampler:
             self.jt_drawn = total_jt_after
             self.jt_dual_drawn += n_jt_dual
 
-            win_bf_active = n_full + n_jt_dual
             mode_counts = {"BF": n_bf, "JT": n_jt, "FULL": n_full}
 
-            # BF homogeneous microbatches
-            bf_draws = [
-                Draw(self._pop_subpool("BF", seen_sp), "BF", self.rng.getrandbits(63), n_bf, win_bf_active)
+            # Sample all indices in the window first (preserving exact legacy RNG order),
+            # then compute exact `win_bf_active` from drawn JT/FULL records with `has_bf`.
+            bf_items = [
+                (self._pop_subpool("BF", seen_sp), self.rng.getrandbits(63))
                 for _ in range(n_bf)
             ]
-            # FULL homogeneous microbatches
-            full_draws = [
-                Draw(
-                    self._pop_subpool("FULL", seen_sp),
-                    "FULL",
-                    self.rng.getrandbits(63),
-                    n_full,
-                    win_bf_active,
-                )
+            full_items = [
+                (self._pop_subpool("FULL", seen_sp), self.rng.getrandbits(63))
                 for _ in range(n_full)
             ]
-            # JT homogeneous microbatches (stratified JT_DUAL + JT_ONLY mixed cleanly within JT)
             jt_tags = ["JT_DUAL"] * n_jt_dual + ["JT_ONLY"] * n_jt_only
             self.rng.shuffle(jt_tags)
-            jt_draws = [
-                Draw(
-                    self._pop_subpool(sp, seen_sp),
-                    "JT",
-                    self.rng.getrandbits(63),
-                    mode_counts["JT"],
-                    win_bf_active,
-                )
+            jt_items = [
+                (self._pop_subpool(sp, seen_sp), self.rng.getrandbits(63))
                 for sp in jt_tags
+            ]
+
+            win_bf_active = sum(
+                1 for idx, _ in full_items if self.rows[idx]["has_bf"]
+            ) + sum(
+                1 for idx, _ in jt_items if self.rows[idx]["has_bf"]
+            )
+
+            bf_draws = [
+                Draw(idx, "BF", draw_seed, n_bf, win_bf_active)
+                for idx, draw_seed in bf_items
+            ]
+            full_draws = [
+                Draw(idx, "FULL", draw_seed, n_full, win_bf_active)
+                for idx, draw_seed in full_items
+            ]
+            jt_draws = [
+                Draw(idx, "JT", draw_seed, mode_counts["JT"], win_bf_active)
+                for idx, draw_seed in jt_items
             ]
 
             # Interleave mode microbatches randomly within the window while preserving strict
@@ -373,7 +489,7 @@ class ModeSampler:
                 result[row[key]].append(i)
             return {name: summary(ix) for name, ix in result.items()}
 
-        return dict(
+        stats = dict(
             epoch=self.epoch,
             modes=dict(Counter(d.mode for d in self.plan)),
             records=summary(range(len(self.rows))),
@@ -382,3 +498,13 @@ class ModeSampler:
             by_author=groups("calligrapher"),
             cumulative_by_record=dict(zip(self.ids, self.counts)),
         )
+        if all("character" in r for r in self.rows):
+            char_groups = groups("character")
+            stats["by_character_summary"] = dict(
+                total_characters=len(char_groups),
+                epoch_unique_characters=sum(1 for v in char_groups.values() if v["uses"] > 0),
+                cumulative_unique_characters=sum(
+                    1 for v in char_groups.values() if v["cumulative_uses"] > 0
+                ),
+            )
+        return stats

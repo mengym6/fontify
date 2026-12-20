@@ -57,7 +57,7 @@ def _boundary(segmentation, height, width):
     return outline
 
 
-def _augmented_polygon(annotation, info, geometry, crop, side):
+def _augmented_polygon(annotation, info, geometry, crop, side, affine=None):
     h, w = info["height"], info["width"]
     points = _boundary(annotation["segmentation"], h, w)
     if geometry == "pad_square":
@@ -68,7 +68,13 @@ def _augmented_polygon(annotation, info, geometry, crop, side):
     else:
         raise ValueError(f"Unknown Calli geometry {geometry}")
     top, left, height, width = crop
-    return ((points - [left, top]) * [side / width, side / height]).tolist()
+    points = (points - [left, top]) * [side / width, side / height]
+    if affine is not None:
+        tx, ty, scale = float(affine[0]), float(affine[1]), float(affine[2])
+        if tx != 0.0 or ty != 0.0 or scale != 1.0:
+            center = side * 0.5
+            points = (points - center) * scale + center + np.array([tx, ty], dtype=np.float64)
+    return points.tolist()
 
 
 def _ink(image):
@@ -94,6 +100,8 @@ class FrozenStrokeRegions:
     def _references(self, meta, index, side):
         crop = meta["crop"][index].tolist()
         geometry = meta["geometry"][index]
+        affine_batch = meta.get("affine")
+        affine = affine_batch[index].tolist() if affine_batch is not None else None
         slots = {} if getattr(self, "bf_only", False) else {
             int(key): i
             for i, key in enumerate(meta["jt_ids"][index].tolist())
@@ -114,7 +122,7 @@ class FrozenStrokeRegions:
                 ref = {
                     "id": f"{level}:{key}",
                     "level": level,
-                    "polygon": _augmented_polygon(ann, info, geometry, crop, side),
+                    "polygon": _augmented_polygon(ann, info, geometry, crop, side, affine=affine),
                 }
                 if level == "BF":
                     stroke, phase = name.split("-")

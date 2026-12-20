@@ -104,14 +104,16 @@ def skeleton_recall_loss(
     ink_threshold=0.5,
     min_pixels=16,
     iters=48,
+    match_gt_gray=False,
 ):
     """Per-sample Skeleton Recall loss (Kirchhoff et al., ECCV 2024) on the GT ink skeleton.
 
     The tubed skeleton of the *full* GT glyph is restricted to the supervised `support`; the
-    loss is the mean predicted gray (clamped at 0 from below only, so whiter-than-white pixels
-    still receive gradient) along it. Every unit of stroke length counts equally regardless of
-    stroke width, so thin strokes are no longer outvoted by thick ones. The target is anchored
-    on fixed GT strokes (no teacher threshold cliff). support: bool [B,1,H,W]. Returns [B].
+    loss is the mean predicted gray (or `relu(gray - gt_gray)` when `match_gt_gray=True` so
+    soft-gray strokes are never crushed to pitch-black) along it. Every unit of stroke length
+    counts equally regardless of stroke width, so thin strokes are no longer outvoted by thick
+    ones. The target is anchored on fixed GT strokes (no teacher threshold cliff).
+    support: bool [B,1,H,W]. Returns [B].
     """
     with torch.autocast(device_type=pred.device.type, enabled=False):
         sup = support.bool()
@@ -123,9 +125,58 @@ def skeleton_recall_loss(
             tube = F.max_pool2d(tube, k, 1, int(tube_radius))
         tube = tube * ink * sup.float()
         n = tube.sum(dim=(1, 2, 3))
-        gray = linear_gray01(pred, clamp=False).clamp_min(0.0)
-        value = (gray * tube).sum(dim=(1, 2, 3)) / (n + EPS)
+        gray = linear_gray01(pred, clamp=False)
+        deficit = F.relu(gray - gt_gray) if match_gt_gray else gray.clamp_min(0.0)
+        value = (deficit * tube).sum(dim=(1, 2, 3)) / (n + EPS)
         return torch.where(n >= float(min_pixels), value, gray.new_zeros(()))
+
+
+def multiscale_soft_dice_loss(
+    pred,
+    target,
+    support,
+    *,
+    kernels=(1, 5, 11),
+    weights=(0.5, 0.25, 0.25),
+    beta=0.01,
+    eps=1e-4,
+    min_ink_mass=16.0,
+):
+    """Per-sample translation-invariant multi-scale continuous L1-Dice loss on ink density.
+
+    For binary masks this equals classical Dice loss `1 - 2|P∩G|/(|P|+|G|)`; for continuous
+    gray ink and multi-scale pooled maps `smooth_l1(p, g) / (clamp(p, 0, 1) + g)` has its
+    strict unique minimum at `p == g` (blocking all-white erasure, stroke bloating, over-
+    blackening below gray=0, and hard-threshold gray-ghost evasion). support: bool [B,1,H,W].
+    Returns [B].
+    """
+    if len(kernels) != len(weights) or not kernels:
+        raise ValueError("kernels and weights must be non-empty and match in length")
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        sup = support.bool()
+        gt_ink = (1.0 - linear_gray01(target.detach(), clamp=True)).clamp(0.0, 1.0)
+        pred_ink_raw = 1.0 - linear_gray01(pred, clamp=False)
+        comp_raw = torch.where(sup, pred_ink_raw, gt_ink)
+        comp_pos = torch.where(sup, pred_ink_raw.clamp(0.0, 1.0), gt_ink)
+        sup_f = sup.float()
+        gt_mass = (gt_ink * sup_f).sum(dim=(1, 2, 3))
+        w_norm = float(sum(weights))
+        total = pred_ink_raw.new_zeros((pred_ink_raw.shape[0],), dtype=torch.float32)
+        h, w = pred_ink_raw.shape[-2], pred_ink_raw.shape[-1]
+        for k, sw in zip(kernels, weights):
+            k_int = int(k)
+            if k_int > 1 and h >= k_int and w >= k_int:
+                pad = k_int // 2
+                ps_raw = F.avg_pool2d(comp_raw, k_int, 1, pad, count_include_pad=False)
+                ps_pos = F.avg_pool2d(comp_pos, k_int, 1, pad, count_include_pad=False)
+                gs = F.avg_pool2d(gt_ink, k_int, 1, pad, count_include_pad=False)
+                area = F.max_pool2d(sup_f, k_int, 1, pad)
+            else:
+                ps_raw, ps_pos, gs, area = comp_raw, comp_pos, gt_ink, sup_f
+            num = (F.smooth_l1_loss(ps_raw, gs, reduction="none", beta=beta) * area).sum(dim=(1, 2, 3))
+            denom = ((ps_pos + gs) * area).sum(dim=(1, 2, 3))
+            total = total + (float(sw) / w_norm) * (num / (denom + eps))
+        return torch.where(gt_mass >= float(min_ink_mass), total, pred_ink_raw.new_zeros(()))
 
 
 def terminal_region(ink, *, radius=6, spur_len=8, cc_frac=0.03, cc_min=10, cc_pad=3):
@@ -556,16 +607,91 @@ def local_bf_loss(
         return loss, (w_sum > 0)
 
 
-def vgg_style_per_sample(model, pred, target):
-    """Original YingXu124 full-canvas 896x448 -> 224x224 5-layer Gram L1 per sample."""
+STYLE_GEOMS = ("canvas_224", "canvas_448x224", "split_224", "lower_224", "lower_448")
+
+
+def vgg_style_per_sample(model, pred, target, *, geom=None):
+    """Per-sample 5-layer Gram L1 style loss with configurable input geometry.
+
+    Supported geometries (`geom`, default `getattr(model, "style_geom", "canvas_224")`):
+      - `canvas_224` (V0): original YingXu124 full-canvas 896x448 -> 224x224 Gram L1.
+      - `canvas_448x224` (V1): full canvas 896x448 -> 448x224 (224x224 per glyph).
+      - `split_224` (V2): split top/bottom rows, resize each to 224x224, average 0.5*(s_top+s_bot).
+      - `lower_224` (V2-L): lower row only 448x448 -> 224x224.
+      - `lower_448` (V3): lower row only at native 448x448 resolution.
+    """
+    eff_geom = getattr(model, "style_geom", "canvas_224") if geom is None else geom
+    if eff_geom not in STYLE_GEOMS:
+        raise ValueError(f"Unknown style_geom: {eff_geom!r}; expected one of {STYLE_GEOMS}")
     with torch.autocast(device_type=pred.device.type, enabled=False):
-        p224 = F.interpolate(
-            pred.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+        if eff_geom == "canvas_224":
+            p224 = F.interpolate(
+                pred.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            t224 = F.interpolate(
+                target.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            return model.vgg_loss(p224, t224, per_sample=True)
+        if eff_geom == "canvas_448x224":
+            p_in = F.interpolate(
+                pred.float(), size=(448, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            t_in = F.interpolate(
+                target.float(), size=(448, 224), mode="bilinear", align_corners=False, antialias=True
+            )
+            return model.vgg_loss(p_in, t_in, per_sample=True)
+        half = pred.shape[2] // 2
+        if eff_geom == "split_224":
+            p_top = F.interpolate(
+                pred[:, :, :half].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            t_top = F.interpolate(
+                target[:, :, :half].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            p_bot = F.interpolate(
+                pred[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            t_bot = F.interpolate(
+                target[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            s_top = model.vgg_loss(p_top, t_top, per_sample=True)
+            s_bot = model.vgg_loss(p_bot, t_bot, per_sample=True)
+            return 0.5 * (s_top + s_bot)
+        if eff_geom == "lower_224":
+            p_bot = F.interpolate(
+                pred[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            t_bot = F.interpolate(
+                target[:, :, half:].float(),
+                size=(224, 224),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            return model.vgg_loss(p_bot, t_bot, per_sample=True)
+        return model.vgg_loss(
+            pred[:, :, half:].float(), target[:, :, half:].float(), per_sample=True
         )
-        t224 = F.interpolate(
-            target.float(), size=(224, 224), mode="bilinear", align_corners=False, antialias=True
-        )
-        return model.vgg_loss(p224, t224, per_sample=True)
 
 
 def pixel_domain(mask, target, patch_size):

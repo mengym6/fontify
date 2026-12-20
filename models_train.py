@@ -104,13 +104,24 @@ class ProgressiveDecoder(nn.Module):
 
     def forward(self, x, fp32_head=False):
         x = x.permute(0, 3, 1, 2).contiguous()
+        _, _, h, w = x.shape
+        split_rows = h == 2 * w
+        if split_rows:
+            # Upsample upper (reference) and lower (target) glyphs independently so 3x3 convs
+            # never cross the y=448 seam between stacked characters.
+            x = torch.cat((x[:, :, :w], x[:, :, w:]), dim=0)
         x = self.proj(x)
         for stage in self.up:
             x = stage(x)
         if fp32_head:
             with torch.autocast(device_type=x.device.type, enabled=False):
-                return self.head(x.float())
-        return self.head(x)
+                x = self.head(x.float())
+        else:
+            x = self.head(x)
+        if split_rows:
+            top, bot = x.chunk(2, dim=0)
+            x = torch.cat((top, bot), dim=2)
+        return x
 
 
 class PerceptualLoss(nn.Module):
@@ -889,9 +900,11 @@ class Fontify(nn.Module):
             if not torch.equal(supplied, full_mask):
                 raise ValueError("Full inference mask must cover the lower half")
         if f1_only or not getattr(self, "dual_view", False):
-            return self.forward_decoder(
+            pred = self.forward_decoder(
                 self.forward_encoder(imgs, tgts, full_mask)
             )
+            lower = tgts.shape[2] // 2
+            return torch.cat((tgts[:, :, :lower].to(dtype=pred.dtype), pred[:, :, lower:]), dim=2)
         prediction, _, _ = self._dual_full_prediction(imgs, tgts)
         return prediction
 
@@ -1058,9 +1071,10 @@ class Fontify(nn.Module):
 
 
 def vit_large_patch16_input896x448_win_dec64_8glb_sl1(**kwargs):
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.1)
     model = Fontify(
         img_size=(896, 448), patch_size=16, embed_dim=1024, depth=24, num_heads=16,
-        drop_path_rate=0.1, window_size=14, qkv_bias=True,
+        drop_path_rate=drop_path_rate, window_size=14, qkv_bias=True,
         mlp_ratio=4, norm_layer=partial(nn.LayerNorm, eps=1e-6),
         window_block_indexes=(list(range(0, 2)) + list(range(3, 5)) + list(range(6, 8)) + list(range(9, 11)) + \
                                 list(range(12, 14)), list(range(15, 17)), list(range(18, 20)), list(range(21, 23))),
@@ -1071,9 +1085,10 @@ def vit_large_patch16_input896x448_win_dec64_8glb_sl1(**kwargs):
     return model
 
 def vit_base_patch16_input896x448_win_dec64_8glb_sl1(**kwargs):
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.1)
     model = Fontify(
         img_size=(896, 448), patch_size=16, embed_dim=768, depth=12, num_heads=12,
-        drop_path_rate=0.1, window_size=14, qkv_bias=True,
+        drop_path_rate=drop_path_rate, window_size=14, qkv_bias=True,
         mlp_ratio=4, norm_layer=partial(nn.LayerNorm, eps=1e-6),
         window_block_indexes=(list(range(0, 2)) + list(range(3, 5)) + list(range(6, 8)) + list(range(9, 11)) + \
                                 list(range(12, 14)), list(range(15, 17)), list(range(18, 20)), list(range(21, 23))),

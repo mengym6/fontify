@@ -139,14 +139,16 @@ def test_jt_decouples_teacher_composite_from_yingxu124_full_canvas_vgg_style():
     assert g_no_style[area.expand_as(g_no_style)].abs().sum() > 0
     assert not g_no_style[~area.expand_as(g_no_style)].any()
 
-    # 2) With style_weight>0, VGG Style follows YingXu124: raw full 896x448 canvas, identical to BF/FULL.
+    # 2) With style_weight>0, VGG Style composites unmasked pixels from GT so gradient outside mask stays strictly zero.
     m.style_weight = 14.73
     loss_with_style, _ = mixed_objective(m, p, gt, mask, valid, 30, meta(["JT"], [True]))
-    expected_style = 14.73 * vgg_style_per_sample(m, p, gt).mean()
+    style_comp = torch.where(area, p, gt.detach())
+    expected_style = 14.73 * vgg_style_per_sample(m, style_comp, gt).mean()
     torch.testing.assert_close(loss_with_style - loss_no_style, expected_style, rtol=1e-6, atol=1e-7)
     (g_style_only,) = torch.autograd.grad(loss_with_style - loss_no_style, p)
     (g_ref_style,) = torch.autograd.grad(expected_style, p)
     torch.testing.assert_close(g_style_only, g_ref_style, rtol=1e-6, atol=1e-7)
+    assert not g_style_only[~area.expand_as(g_style_only)].any()
 
 
 def test_uniform_rgb_loss_keeps_symmetric_fg_bg_weight_and_decouples_sample_area():
